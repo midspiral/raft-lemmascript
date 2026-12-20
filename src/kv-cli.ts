@@ -119,6 +119,16 @@ async function main() {
       }
     }
 
+    if (req.method === "POST" && url === "/cluster/peers") {
+      const parsed = JSON.parse(await readBody(req)) as { urls: Record<string, string> };
+      for (const [peerId, peerUrl] of Object.entries(parsed.urls ?? {})) {
+        transport.setPeerAddress(peerId, peerUrl);
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
     if (req.method === "POST" && url === "/cluster/reconfigure") {
       const parsed = JSON.parse(await readBody(req)) as { members: string[]; urls?: Record<string, string> };
       for (const [peerId, peerUrl] of Object.entries(parsed.urls ?? {})) {

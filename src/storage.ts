@@ -1,67 +1,17 @@
 /**
- * Pluggable durable storage for Raft nodes (`MemoryStorage` and crash-safe `FileStorage`).
- *
- * Raft §5.1 / Figure 2 requires `currentTerm`, `votedFor`, `log`, and any installed
- * snapshot metadata to be durably persisted BEFORE responding to RPCs.
- * `FileStorage` enforces crash-atomic writes via temp file + `fsync` + atomic `rename`
- * + directory `fsync`.
+ * Crash-safe Node.js `FileStorage` + re-exports of browser-safe storage primitives.
  */
 
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
-import type { LogEntry } from "./raft";
+import {
+  clonePersistedState,
+  type PersistedState,
+  type RaftStorage,
+} from "./storage-memory";
 
-export interface ClusterConfig {
-  oldMembers: string[];
-  newMembers: string[];
-  inJoint: boolean;
-}
-
-export interface PersistedState {
-  currentTerm: number;
-  votedFor: string;
-  snapshotIndex: number;
-  snapshotTerm: number;
-  snapshotData: string;
-  snapshotConfig: ClusterConfig;
-  log: LogEntry[];
-}
-
-export interface RaftStorage {
-  load(): Promise<PersistedState | null>;
-  save(state: PersistedState): Promise<void>;
-}
-
-export function clonePersistedState(s: PersistedState): PersistedState {
-  return {
-    currentTerm: s.currentTerm,
-    votedFor: s.votedFor,
-    snapshotIndex: s.snapshotIndex,
-    snapshotTerm: s.snapshotTerm,
-    snapshotData: s.snapshotData,
-    snapshotConfig: {
-      oldMembers: [...s.snapshotConfig.oldMembers],
-      newMembers: [...s.snapshotConfig.newMembers],
-      inJoint: s.snapshotConfig.inJoint,
-    },
-    log: s.log.map(e => ({ term: e.term, command: e.command })),
-  };
-}
-
-export class MemoryStorage implements RaftStorage {
-  private state: PersistedState | null = null;
-  saveCount = 0;
-
-  async load(): Promise<PersistedState | null> {
-    return this.state ? clonePersistedState(this.state) : null;
-  }
-
-  async save(state: PersistedState): Promise<void> {
-    this.state = clonePersistedState(state);
-    this.saveCount += 1;
-  }
-}
+export * from "./storage-memory";
 
 export class FileStorage implements RaftStorage {
   private readonly filePath: string;
@@ -99,7 +49,6 @@ export class FileStorage implements RaftStorage {
 
     await rename(tmpPath, this.filePath);
 
-    // Best-effort directory fsync to make rename durable across power loss.
     try {
       const dirFh = await open(this.dirPath, "r");
       try {
@@ -108,7 +57,7 @@ export class FileStorage implements RaftStorage {
         await dirFh.close();
       }
     } catch {
-      // Some platforms/filesystems disallow fsync on directory fds; ignore.
+      // Some filesystems disallow fsync on directory fds.
     }
 
     this.saveCount += 1;

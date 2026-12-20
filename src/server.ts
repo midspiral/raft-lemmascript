@@ -18,8 +18,8 @@ import {
   type NodeReady,
   type RaftMessage,
 } from "./node";
-import type { ClusterConfig, RaftStorage } from "./storage";
-import type { RaftTransport } from "./transport";
+import type { ClusterConfig, RaftStorage } from "./storage-memory";
+import type { RaftTransport } from "./transport-memory";
 
 export interface RaftServerOptions<R = unknown> {
   id: string;

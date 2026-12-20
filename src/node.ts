@@ -36,7 +36,7 @@ import {
   type LogEntry,
   type Role,
 } from "./raft";
-import { clonePersistedState, type ClusterConfig, type PersistedState } from "./storage";
+import { clonePersistedState, type ClusterConfig, type PersistedState } from "./storage-memory";
 
 export const CONFIG_CMD_PREFIX = "__raft_cfg__:";
 

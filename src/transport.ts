@@ -1,107 +1,19 @@
 /**
- * Pluggable network transport for Raft nodes:
- *   - `InMemoryTransport` / `InMemoryNetwork`: deterministic in-process router with
- *     programmable partitions, node isolation, and message dropping.
- *   - `HttpTransport`: real `node:http` JSON RPC server & client over TCP sockets
- *     so independent OS processes can run a replicated Raft cluster.
+ * Real HTTP/TCP Transport (`node:http`) + re-exports of browser-safe in-memory transport.
  */
 
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { RaftMessage } from "./node";
+import type { MessageHandler, RaftTransport } from "./transport-memory";
 
-export type MessageHandler = (msg: RaftMessage) => void | Promise<void>;
-
-export interface RaftTransport {
-  readonly id: string;
-  start(onMessage: MessageHandler): Promise<void>;
-  stop(): Promise<void>;
-  send(msg: RaftMessage): Promise<void>;
-  setPeerAddress?(peerId: string, address: string): void;
-}
-
-// ── In-Memory Network with Partitions & Fault Injection ───────
-
-export class InMemoryNetwork {
-  private readonly handlers = new Map<string, MessageHandler>();
-  private readonly blockedPairs = new Set<string>();
-  dropRate = 0;
-
-  register(id: string, handler: MessageHandler): void {
-    this.handlers.set(id, handler);
-  }
-
-  unregister(id: string): void {
-    this.handlers.delete(id);
-  }
-
-  block(from: string, to: string): void {
-    this.blockedPairs.add(`${from}->${to}`);
-  }
-
-  unblock(from: string, to: string): void {
-    this.blockedPairs.delete(`${from}->${to}`);
-  }
-
-  isolate(id: string): void {
-    for (const other of this.handlers.keys()) {
-      if (other !== id) {
-        this.block(id, other);
-        this.block(other, id);
-      }
-    }
-  }
-
-  heal(): void {
-    this.blockedPairs.clear();
-  }
-
-  isBlocked(from: string, to: string): boolean {
-    return this.blockedPairs.has(`${from}->${to}`);
-  }
-
-  deliver(msg: RaftMessage): void {
-    if (this.isBlocked(msg.from, msg.to)) return;
-    if (this.dropRate > 0 && Math.random() < this.dropRate) return;
-    const handler = this.handlers.get(msg.to);
-    if (!handler) return;
-    queueMicrotask(() => {
-      void handler(msg);
-    });
-  }
-}
-
-export class InMemoryTransport implements RaftTransport {
-  private handler: MessageHandler | null = null;
-
-  constructor(
-    readonly id: string,
-    private readonly network: InMemoryNetwork,
-  ) {}
-
-  async start(onMessage: MessageHandler): Promise<void> {
-    this.handler = onMessage;
-    this.network.register(this.id, onMessage);
-  }
-
-  async stop(): Promise<void> {
-    this.handler = null;
-    this.network.unregister(this.id);
-  }
-
-  async send(msg: RaftMessage): Promise<void> {
-    if (!this.handler) return;
-    this.network.deliver(msg);
-  }
-}
-
-// ── Real HTTP/TCP Transport (`node:http`) ─────────────────────
+export * from "./transport-memory";
 
 export interface HttpTransportOptions {
   id: string;
   host?: string;
   port?: number;
-  peers: Record<string, string>; // peerId -> "http://127.0.0.1:PORT"
+  peers: Record<string, string>;
   rpcTimeoutMs?: number;
 }
 

@@ -14,9 +14,28 @@ Covers all four capabilities tracked on [`raft.github.io/#implementations`](http
 
 Read [DESIGN.md](DESIGN.md) for the full four-layer architecture, the three-bug automated mutation table (Figure 8, §6 Split-Brain, §7 Uncommitted Compaction), and the explicit trust boundary, and [RETROSPECTIVE.md](RETROSPECTIVE.md) for an honest account of what each layer actually caught (and what slipped into integration tests).
 
-## Run a Real 3-Process Replicated KV Cluster
+## Two Live Demos
 
-Open three terminals:
+### 1. Interactive Browser Demo (Live Replicated KV Cluster + Figure 8 Mutant)
+
+```sh
+npm install
+npm run dev
+```
+
+Open the local URL printed by Vite for two tabs:
+- **Live Replicated KV Cluster:** Runs real async [`RaftServer`](src/server.ts) + [`RaftNode`](src/node.ts) + [`KVStateMachine`](src/kv.ts) nodes directly in the browser with real election timers, `PUT`/`DEL`/burst writes, **Kill / Restart from WAL**, **Isolate / Heal Partitions**, automatic **§7 Snapshot Compaction + `InstallSnapshot`**, and 1-click **§6 Joint-Consensus Reconfiguration** (`{s2,s3,s4}` or 5-node scale-out).
+- **Protocol Proof Playbooks:** Step through **Raft Figure 8 (§5.4.2)** with a live **`Figure 8 Rule: ON / OFF`** toggle to watch `Leader Completeness` and `State Machine Safety` break in real time, plus **Reordered AppendEntries (§5.3)** and **Stale Leader Fencing**.
+
+### 2. Real Multi-Process OS Cluster Demo (`SIGKILL`, Disk WAL, §7 Snapshots, §6 Reconfiguration)
+
+Run a single command to spawn **4 real Node.js OS processes** communicating over loopback TCP/HTTP with `FileStorage` WAL files on disk, `SIGKILL` the leader process, watch failover & disk-WAL recovery, and dynamically reconfigure `{s1,s2,s3} → {s2,s3,s4}` live:
+
+```sh
+npm run demo:cluster
+```
+
+Or run nodes manually in separate terminals:
 
 ```sh
 npm run kv:node -- --id=s1 --port=7001 --client-port=8001 --peers=s2=http://127.0.0.1:7002,s3=http://127.0.0.1:7003 --data=.data/s1.raft.json
@@ -32,15 +51,6 @@ curl -X PUT http://127.0.0.1:8001/kv/greeting -d "hello-raft"
 curl http://127.0.0.1:8002/kv/greeting
 curl -X POST http://127.0.0.1:8001/cluster/reconfigure -d '{"members":["s2","s3","s4"],"urls":{"s4":"http://127.0.0.1:7004"}}'
 ```
-
-## Try the Interactive Cluster & Figure 8 Visualizer
-
-```sh
-npm install
-npm run dev
-```
-
-Step through **Raft Figure 8 (§5.4.2)** (with a live **`Figure 8 Rule: ON / OFF`** toggle), **Reordered AppendEntries (§5.3)**, and **Stale Leader Fencing** right in the browser.
 
 ## Verification Highlights
 
