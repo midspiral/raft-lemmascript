@@ -82,9 +82,9 @@ export function App() {
           </p>
         </div>
         <div className="badges">
-          <span className="badge ok">68 Dafny VCs · 0 errors</span>
-          <span className="badge ok">Quint + MBT verified</span>
-          <span className="badge ok">Figure 8 mutation-tested</span>
+          <span className="badge ok">107 Dafny VCs · 0 errors</span>
+          <span className="badge ok">§5 + §6 + §7 Quint + MBT</span>
+          <span className="badge ok">Figure 8 + Split-Brain + Snapshot mutations</span>
         </div>
       </header>
 

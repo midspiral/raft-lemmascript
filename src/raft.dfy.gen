@@ -417,6 +417,266 @@ lemma advanceFollowerCommit_ensures(currentCommit: int, leaderCommit: int, logLe
 {
 }
 
+function snapLastLogIndex(snapshotIndex: int, log: seq<LogEntry>): int
+  requires (snapshotIndex >= 0)
+{
+  (snapshotIndex + |log|)
+}
+
+lemma snapLastLogIndex_ensures(snapshotIndex: int, log: seq<LogEntry>)
+  requires (snapshotIndex >= 0)
+  ensures (snapLastLogIndex(snapshotIndex, log) == (snapshotIndex + |log|))
+{
+}
+
+function snapLastLogTerm(snapshotIndex: int, snapshotTerm: int, log: seq<LogEntry>): int
+  requires (snapshotIndex >= 0)
+  requires (snapshotTerm >= 0)
+{
+  if (|log| == 0) then
+    snapshotTerm
+  else
+    log[(|log| - 1)].term
+}
+
+lemma snapLastLogTerm_ensures(snapshotIndex: int, snapshotTerm: int, log: seq<LogEntry>)
+  requires (snapshotIndex >= 0)
+  requires (snapshotTerm >= 0)
+  ensures (snapLastLogTerm(snapshotIndex, snapshotTerm, log) == (if (|log| == 0) then snapshotTerm else log[(|log| - 1)].term))
+{
+}
+
+function snapTermAt(snapshotIndex: int, snapshotTerm: int, log: seq<LogEntry>, index: int): int
+  requires (snapshotIndex >= 0)
+  requires (snapshotTerm >= 0)
+{
+  if (index < snapshotIndex) then
+    -1
+  else
+    if (index == snapshotIndex) then
+      snapshotTerm
+    else
+      if (index <= (snapshotIndex + |log|)) then
+        log[((index - snapshotIndex) - 1)].term
+      else
+        -1
+}
+
+lemma snapTermAt_ensures(snapshotIndex: int, snapshotTerm: int, log: seq<LogEntry>, index: int)
+  requires (snapshotIndex >= 0)
+  requires (snapshotTerm >= 0)
+  ensures (snapTermAt(snapshotIndex, snapshotTerm, log, index) == (if (index < snapshotIndex) then -1 else (if (index == snapshotIndex) then snapshotTerm else (if (index <= (snapshotIndex + |log|)) then log[((index - snapshotIndex) - 1)].term else -1))))
+{
+}
+
+function snapPrevLogMatches(snapshotIndex: int, snapshotTerm: int, log: seq<LogEntry>, prevLogIndex: int, prevLogTerm: int): bool
+  requires (snapshotIndex >= 0)
+  requires (snapshotTerm >= 0)
+  requires (prevLogIndex >= 0)
+{
+  ((prevLogIndex == 0) || (if (prevLogIndex == snapshotIndex) then (snapshotTerm == prevLogTerm) else (((prevLogIndex > snapshotIndex) && (prevLogIndex <= (snapshotIndex + |log|))) && (log[((prevLogIndex - snapshotIndex) - 1)].term == prevLogTerm))))
+}
+
+lemma snapPrevLogMatches_ensures(snapshotIndex: int, snapshotTerm: int, log: seq<LogEntry>, prevLogIndex: int, prevLogTerm: int)
+  requires (snapshotIndex >= 0)
+  requires (snapshotTerm >= 0)
+  requires (prevLogIndex >= 0)
+  ensures (snapPrevLogMatches(snapshotIndex, snapshotTerm, log, prevLogIndex, prevLogTerm) == (((prevLogIndex == 0) || ((prevLogIndex == snapshotIndex) && (snapshotTerm == prevLogTerm))) || (((prevLogIndex > snapshotIndex) && (prevLogIndex <= (snapshotIndex + |log|))) && (log[((prevLogIndex - snapshotIndex) - 1)].term == prevLogTerm))))
+{
+}
+
+function canCompactLog(snapshotIndex: int, commitIndex: int, log: seq<LogEntry>, compactTo: int): bool
+  requires (snapshotIndex >= 0)
+  requires (commitIndex >= snapshotIndex)
+  requires (commitIndex <= (snapshotIndex + |log|))
+{
+  ((compactTo > snapshotIndex) && (compactTo <= commitIndex))
+}
+
+lemma canCompactLog_ensures(snapshotIndex: int, commitIndex: int, log: seq<LogEntry>, compactTo: int)
+  requires (snapshotIndex >= 0)
+  requires (commitIndex >= snapshotIndex)
+  requires (commitIndex <= (snapshotIndex + |log|))
+  ensures (canCompactLog(snapshotIndex, commitIndex, log, compactTo) == ((compactTo > snapshotIndex) && (compactTo <= commitIndex)))
+{
+}
+
+function compactLogSuffix(snapshotIndex: int, log: seq<LogEntry>, compactTo: int): seq<LogEntry>
+  requires (snapshotIndex >= 0)
+  requires (snapshotIndex <= compactTo)
+  requires (compactTo <= (snapshotIndex + |log|))
+{
+  sliceFrom(log, (compactTo - snapshotIndex))
+}
+
+lemma compactLogSuffix_ensures(snapshotIndex: int, log: seq<LogEntry>, compactTo: int)
+  requires (snapshotIndex >= 0)
+  requires (snapshotIndex <= compactTo)
+  requires (compactTo <= (snapshotIndex + |log|))
+  ensures (|compactLogSuffix(snapshotIndex, log, compactTo)| == ((snapshotIndex + |log|) - compactTo))
+  ensures forall i: int :: ((0 <= i) ==> (i < |compactLogSuffix(snapshotIndex, log, compactTo)|) ==> (compactLogSuffix(snapshotIndex, log, compactTo)[i] == log[((compactTo - snapshotIndex) + i)]))
+{
+}
+
+function canAcceptSnapshot(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int): bool
+  requires (currentTerm >= 0)
+  requires (reqTerm >= 0)
+  requires (snapshotIndex >= 0)
+  requires (commitIndex >= snapshotIndex)
+  requires (lastIncludedIndex >= 0)
+{
+  (((reqTerm >= currentTerm) && (lastIncludedIndex > snapshotIndex)) && (lastIncludedIndex > commitIndex))
+}
+
+lemma canAcceptSnapshot_ensures(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int)
+  requires (currentTerm >= 0)
+  requires (reqTerm >= 0)
+  requires (snapshotIndex >= 0)
+  requires (commitIndex >= snapshotIndex)
+  requires (lastIncludedIndex >= 0)
+  ensures (canAcceptSnapshot(currentTerm, reqTerm, snapshotIndex, commitIndex, lastIncludedIndex) == (((reqTerm >= currentTerm) && (lastIncludedIndex > snapshotIndex)) && (lastIncludedIndex > commitIndex)))
+{
+}
+
+function installSnapshotSuffix(snapshotIndex: int, log: seq<LogEntry>, lastIncludedIndex: int, lastIncludedTerm: int): seq<LogEntry>
+  requires (snapshotIndex >= 0)
+  requires (lastIncludedIndex > snapshotIndex)
+{
+  if ((lastIncludedIndex <= (snapshotIndex + |log|)) && (log[((lastIncludedIndex - snapshotIndex) - 1)].term == lastIncludedTerm)) then
+    sliceFrom(log, (lastIncludedIndex - snapshotIndex))
+  else
+    []
+}
+
+lemma installSnapshotSuffix_ensures(snapshotIndex: int, log: seq<LogEntry>, lastIncludedIndex: int, lastIncludedTerm: int)
+  requires (snapshotIndex >= 0)
+  requires (lastIncludedIndex > snapshotIndex)
+  ensures ((lastIncludedIndex <= (snapshotIndex + |log|)) ==> (log[((lastIncludedIndex - snapshotIndex) - 1)].term == lastIncludedTerm) ==> ((|installSnapshotSuffix(snapshotIndex, log, lastIncludedIndex, lastIncludedTerm)| == ((snapshotIndex + |log|) - lastIncludedIndex)) && forall i: int :: ((0 <= i) ==> (i < |installSnapshotSuffix(snapshotIndex, log, lastIncludedIndex, lastIncludedTerm)|) ==> (installSnapshotSuffix(snapshotIndex, log, lastIncludedIndex, lastIncludedTerm)[i] == log[((lastIncludedIndex - snapshotIndex) + i)]))))
+  ensures (!(((lastIncludedIndex <= (snapshotIndex + |log|)) && (log[((lastIncludedIndex - snapshotIndex) - 1)].term == lastIncludedTerm))) ==> (|installSnapshotSuffix(snapshotIndex, log, lastIncludedIndex, lastIncludedTerm)| == 0))
+{
+}
+
+function nextIndexOnReject(currentNext: int, conflictTerm: int, conflictIndex: int): int
+  requires (currentNext >= 1)
+  requires (conflictIndex >= 1)
+{
+  if ((conflictTerm > 0) && (conflictIndex < currentNext)) then
+    conflictIndex
+  else
+    if (currentNext > 1) then
+      (currentNext - 1)
+    else
+      1
+}
+
+lemma nextIndexOnReject_ensures(currentNext: int, conflictTerm: int, conflictIndex: int)
+  requires (currentNext >= 1)
+  requires (conflictIndex >= 1)
+  ensures (nextIndexOnReject(currentNext, conflictTerm, conflictIndex) == (if ((conflictTerm > 0) && (conflictIndex < currentNext)) then conflictIndex else (if (currentNext > 1) then (currentNext - 1) else 1)))
+{
+}
+
+function isJointQuorum(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool): bool
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+{
+  (isQuorum(oldVotes, oldSize) && (!(inJoint) || isQuorum(newVotes, newSize)))
+}
+
+lemma isJointQuorum_ensures(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool)
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+  ensures (isJointQuorum(oldVotes, oldSize, newVotes, newSize, inJoint) == (isQuorum(oldVotes, oldSize) && (!(inJoint) || isQuorum(newVotes, newSize))))
+{
+}
+
+function canStartConfigChange(isLeader: bool, inJoint: bool, commitIndex: int, lastConfigIndex: int): bool
+  requires (commitIndex >= 0)
+  requires (lastConfigIndex >= 0)
+{
+  ((isLeader && !(inJoint)) && (commitIndex >= lastConfigIndex))
+}
+
+lemma canStartConfigChange_ensures(isLeader: bool, inJoint: bool, commitIndex: int, lastConfigIndex: int)
+  requires (commitIndex >= 0)
+  requires (lastConfigIndex >= 0)
+  ensures (canStartConfigChange(isLeader, inJoint, commitIndex, lastConfigIndex) == ((isLeader && !(inJoint)) && (commitIndex >= lastConfigIndex)))
+{
+}
+
+function canCommitJointIndex(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+  requires (currentCommit >= 0)
+  requires (1 <= idx)
+  requires (idx <= |log|)
+{
+  (((idx > currentCommit) && (log[(idx - 1)].term == currentTerm)) && isJointQuorum(countReplicatedAt(oldMatchIndices, idx), oldSize, countReplicatedAt(newMatchIndices, idx), newSize, inJoint))
+}
+
+lemma canCommitJointIndex_ensures(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int)
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+  requires (currentCommit >= 0)
+  requires (1 <= idx)
+  requires (idx <= |log|)
+  ensures (canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) == (((idx > currentCommit) && (log[(idx - 1)].term == currentTerm)) && isJointQuorum(countReplicatedAt(oldMatchIndices, idx), oldSize, countReplicatedAt(newMatchIndices, idx), newSize, inJoint)))
+{
+}
+
+function computeJointCommitIndexFrom(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): int
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+  requires (0 <= currentCommit)
+  requires (currentCommit <= |log|)
+  requires (currentCommit <= idx)
+  requires (idx <= |log|)
+  decreases (idx - currentCommit)
+{
+  if (idx == currentCommit) then
+    currentCommit
+  else
+    if canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) then
+      idx
+    else
+      computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, (idx - 1))
+}
+
+lemma computeJointCommitIndexFrom_ensures(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int)
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+  requires (0 <= currentCommit)
+  requires (currentCommit <= |log|)
+  requires (currentCommit <= idx)
+  requires (idx <= |log|)
+  ensures (currentCommit <= computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx))
+  ensures (computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) <= idx)
+  ensures ((computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) > currentCommit) ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx)))
+  ensures forall k: int :: ((computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) < k) ==> (k <= idx) ==> !(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))
+{
+}
+
+function computeJointCommitIndex(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): int
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+  requires (0 <= currentCommit)
+  requires (currentCommit <= |log|)
+{
+  computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, |log|)
+}
+
+lemma computeJointCommitIndex_ensures(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int)
+  requires (oldSize >= 1)
+  requires (newSize >= 1)
+  requires (0 <= currentCommit)
+  requires (currentCommit <= |log|)
+  ensures (currentCommit <= computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit))
+  ensures (computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) <= |log|)
+  ensures ((computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) > currentCommit) ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit)))
+  ensures forall k: int :: ((computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) < k) ==> (k <= |log|) ==> !(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))
+{
+}
+
 method isTermMonotonic(log: seq<LogEntry>) returns (res: bool)
   ensures (res == forall i: int :: ((0 <= i) ==> ((i + 1) < |log|) ==> (log[i].term <= log[(i + 1)].term)))
 {

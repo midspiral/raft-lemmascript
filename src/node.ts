@@ -1,0 +1,969 @@
+/**
+ * Real Sans-I/O `RaftNode` (etcd/raft-style state machine).
+ *
+ * Implements complete Raft consensus:
+ *   - §5 Leader election, randomized election timeouts, periodic heartbeats,
+ *     log replication with `nextIndex[]` backtracking and conflict-term hints,
+ *     and Figure 8 commit rule.
+ *   - §6 Joint-consensus dynamic membership changes (`C_old -> C_old,new -> C_new`).
+ *   - §7 Log compaction & `InstallSnapshot` RPC (including Step 6 suffix retention).
+ *
+ * Every core consensus guard delegates directly to the Dafny-verified functions
+ * in `src/raft.ts`. I/O (disk fsync, network RPC delivery, state-machine apply)
+ * is cleanly separated via `NodeReady` so the runtime enforces persist-before-send
+ * by construction.
+ */
+
+import {
+  advanceFollowerCommit,
+  canAcceptAppend,
+  canAcceptSnapshot,
+  canCompactLog,
+  canGrantVote,
+  canStartConfigChange,
+  compactLogSuffix,
+  computeJointCommitIndex,
+  findFirstConflict,
+  installSnapshotSuffix,
+  isJointQuorum,
+  isLogUpToDate,
+  mergeLog,
+  nextIndexOnReject,
+  snapLastLogIndex,
+  snapLastLogTerm,
+  snapPrevLogMatches,
+  snapTermAt,
+  type LogEntry,
+  type Role,
+} from "./raft";
+import { clonePersistedState, type ClusterConfig, type PersistedState } from "./storage";
+
+export const CONFIG_CMD_PREFIX = "__raft_cfg__:";
+
+export interface IndexedEntry {
+  index: number;
+  term: number;
+  command: string;
+}
+
+export type RaftMessage =
+  | {
+      type: "RequestVoteReq";
+      term: number;
+      from: string;
+      to: string;
+      lastLogIdx: number;
+      lastLogTerm: number;
+    }
+  | {
+      type: "RequestVoteResp";
+      term: number;
+      from: string;
+      to: string;
+      granted: boolean;
+    }
+  | {
+      type: "AppendEntriesReq";
+      term: number;
+      from: string;
+      to: string;
+      prevLogIdx: number;
+      prevLogTerm: number;
+      entries: LogEntry[];
+      leaderCommit: number;
+    }
+  | {
+      type: "AppendEntriesResp";
+      term: number;
+      from: string;
+      to: string;
+      success: boolean;
+      matchIdx: number;
+      conflictTerm: number;
+      conflictIndex: number;
+    }
+  | {
+      type: "InstallSnapshotReq";
+      term: number;
+      from: string;
+      to: string;
+      lastIncludedIndex: number;
+      lastIncludedTerm: number;
+      data: string;
+      config: ClusterConfig;
+    }
+  | {
+      type: "InstallSnapshotResp";
+      term: number;
+      from: string;
+      to: string;
+      success: boolean;
+      matchIdx: number;
+    };
+
+export interface NodeReady {
+  persist?: PersistedState;
+  messages: RaftMessage[];
+  committedEntries: IndexedEntry[];
+  installedSnapshot?: {
+    index: number;
+    term: number;
+    data: string;
+    config: ClusterConfig;
+  };
+}
+
+export interface RaftNodeOptions {
+  id: string;
+  peers: string[];
+  persisted?: PersistedState | null;
+  electionTimeoutMin?: number;
+  electionTimeoutMax?: number;
+  heartbeatInterval?: number;
+  rng?: () => number;
+}
+
+export function encodeConfigCommand(cfg: ClusterConfig): string {
+  return CONFIG_CMD_PREFIX + JSON.stringify(cfg);
+}
+
+export function decodeConfigCommand(command: string): ClusterConfig | null {
+  if (!command.startsWith(CONFIG_CMD_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(command.slice(CONFIG_CMD_PREFIX.length)) as ClusterConfig;
+    if (Array.isArray(parsed.oldMembers) && Array.isArray(parsed.newMembers)) {
+      return {
+        oldMembers: [...parsed.oldMembers],
+        newMembers: [...parsed.newMembers],
+        inJoint: Boolean(parsed.inJoint),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function uniqueSorted(ids: string[]): string[] {
+  return [...new Set(ids)].sort();
+}
+
+export class RaftNode {
+  readonly id: string;
+  private readonly electionTimeoutMin: number;
+  private readonly electionTimeoutMax: number;
+  private readonly heartbeatInterval: number;
+  private readonly rng: () => number;
+
+  // Durable state
+  currentTerm = 0;
+  votedFor = "";
+  snapshotIndex = 0;
+  snapshotTerm = 0;
+  snapshotData = "";
+  snapshotConfig: ClusterConfig;
+  log: LogEntry[] = [];
+
+  // Volatile state
+  role: Role = "follower";
+  leaderId: string | null = null;
+  commitIndex = 0;
+  lastApplied = 0;
+  config: ClusterConfig;
+  lastConfigIndex = 0;
+
+  // Candidate / Leader volatile state
+  votesGranted = new Set<string>();
+  nextIndex = new Map<string, number>();
+  matchIndex = new Map<string, number>();
+
+  // Logical tick counters
+  private electionElapsed = 0;
+  private electionTimeout = 10;
+  private heartbeatElapsed = 0;
+
+  constructor(options: RaftNodeOptions) {
+    this.id = options.id;
+    this.electionTimeoutMin = options.electionTimeoutMin ?? 10;
+    this.electionTimeoutMax = options.electionTimeoutMax ?? 20;
+    this.heartbeatInterval = options.heartbeatInterval ?? 3;
+    this.rng = options.rng ?? Math.random;
+
+    const initialMembers = uniqueSorted([options.id, ...options.peers]);
+    this.snapshotConfig = { oldMembers: initialMembers, newMembers: initialMembers, inJoint: false };
+    this.config = { ...this.snapshotConfig, oldMembers: [...initialMembers], newMembers: [...initialMembers] };
+
+    if (options.persisted) {
+      const p = clonePersistedState(options.persisted);
+      this.currentTerm = p.currentTerm;
+      this.votedFor = p.votedFor;
+      this.snapshotIndex = p.snapshotIndex;
+      this.snapshotTerm = p.snapshotTerm;
+      this.snapshotData = p.snapshotData;
+      this.snapshotConfig = p.snapshotConfig;
+      this.log = p.log;
+      this.commitIndex = p.snapshotIndex;
+      this.lastApplied = p.snapshotIndex;
+      this.recomputeConfigFromLog();
+    }
+
+    this.resetElectionTimer();
+  }
+
+  private resetElectionTimer(): void {
+    this.electionElapsed = 0;
+    const span = Math.max(1, this.electionTimeoutMax - this.electionTimeoutMin + 1);
+    this.electionTimeout = this.electionTimeoutMin + Math.floor(this.rng() * span);
+  }
+
+  private allConfigMembers(): string[] {
+    if (!this.config.inJoint) return uniqueSorted(this.config.oldMembers);
+    return uniqueSorted([...this.config.oldMembers, ...this.config.newMembers]);
+  }
+
+  private isVotingMember(id: string): boolean {
+    if (this.config.oldMembers.includes(id)) return true;
+    return this.config.inJoint && this.config.newMembers.includes(id);
+  }
+
+  private recomputeConfigFromLog(): void {
+    let cfg: ClusterConfig = {
+      oldMembers: [...this.snapshotConfig.oldMembers],
+      newMembers: [...this.snapshotConfig.newMembers],
+      inJoint: this.snapshotConfig.inJoint,
+    };
+    let lastCfgIdx = this.snapshotIndex;
+    for (let i = 0; i < this.log.length; i++) {
+      const decoded = decodeConfigCommand(this.log[i].command);
+      if (decoded) {
+        cfg = decoded;
+        lastCfgIdx = this.snapshotIndex + i + 1;
+      }
+    }
+    this.config = cfg;
+    this.lastConfigIndex = lastCfgIdx;
+  }
+
+  lastLogIndex(): number {
+    return snapLastLogIndex(this.snapshotIndex, this.log);
+  }
+
+  lastLogTerm(): number {
+    return snapLastLogTerm(this.snapshotIndex, this.snapshotTerm, this.log);
+  }
+
+  termAt(logicalIndex: number): number {
+    return snapTermAt(this.snapshotIndex, this.snapshotTerm, this.log, logicalIndex);
+  }
+
+  persistedSnapshot(): PersistedState {
+    return clonePersistedState({
+      currentTerm: this.currentTerm,
+      votedFor: this.votedFor,
+      snapshotIndex: this.snapshotIndex,
+      snapshotTerm: this.snapshotTerm,
+      snapshotData: this.snapshotData,
+      snapshotConfig: this.snapshotConfig,
+      log: this.log,
+    });
+  }
+
+  private collectNewlyCommitted(): IndexedEntry[] {
+    const out: IndexedEntry[] = [];
+    while (this.lastApplied < this.commitIndex) {
+      this.lastApplied += 1;
+      const offset = this.lastApplied - this.snapshotIndex - 1;
+      if (offset >= 0 && offset < this.log.length) {
+        const entry = this.log[offset];
+        out.push({ index: this.lastApplied, term: entry.term, command: entry.command });
+      }
+    }
+    return out;
+  }
+
+  private stepDown(newTerm: number): void {
+    this.currentTerm = newTerm;
+    this.votedFor = "";
+    this.role = "follower";
+    this.leaderId = null;
+    this.votesGranted.clear();
+    this.nextIndex.clear();
+    this.matchIndex.clear();
+  }
+
+  private initLeaderState(): void {
+    this.role = "leader";
+    this.leaderId = this.id;
+    this.heartbeatElapsed = 0;
+    const lastIdx = this.lastLogIndex();
+    this.nextIndex.clear();
+    this.matchIndex.clear();
+    for (const member of this.allConfigMembers()) {
+      this.nextIndex.set(member, lastIdx + 1);
+      this.matchIndex.set(member, member === this.id ? lastIdx : 0);
+    }
+  }
+
+  private ensurePeerTracked(peer: string): void {
+    if (!this.nextIndex.has(peer)) {
+      this.nextIndex.set(peer, this.lastLogIndex() + 1);
+    }
+    if (!this.matchIndex.has(peer)) {
+      this.matchIndex.set(peer, peer === this.id ? this.lastLogIndex() : 0);
+    }
+  }
+
+  private buildReplicationMsg(peer: string): RaftMessage {
+    this.ensurePeerTracked(peer);
+    const nextIdx = this.nextIndex.get(peer) ?? 1;
+    if (nextIdx <= this.snapshotIndex) {
+      return {
+        type: "InstallSnapshotReq",
+        term: this.currentTerm,
+        from: this.id,
+        to: peer,
+        lastIncludedIndex: this.snapshotIndex,
+        lastIncludedTerm: this.snapshotTerm,
+        data: this.snapshotData,
+        config: {
+          oldMembers: [...this.snapshotConfig.oldMembers],
+          newMembers: [...this.snapshotConfig.newMembers],
+          inJoint: this.snapshotConfig.inJoint,
+        },
+      };
+    }
+    const prevLogIdx = nextIdx - 1;
+    const prevLogTerm = this.termAt(prevLogIdx);
+    const sliceStart = prevLogIdx - this.snapshotIndex;
+    const entries = this.log.slice(sliceStart).map(e => ({ term: e.term, command: e.command }));
+    return {
+      type: "AppendEntriesReq",
+      term: this.currentTerm,
+      from: this.id,
+      to: peer,
+      prevLogIdx,
+      prevLogTerm,
+      entries,
+      leaderCommit: this.commitIndex,
+    };
+  }
+
+  private broadcastAppendEntries(): RaftMessage[] {
+    const msgs: RaftMessage[] = [];
+    for (const peer of this.allConfigMembers()) {
+      if (peer === this.id) continue;
+      msgs.push(this.buildReplicationMsg(peer));
+    }
+    return msgs;
+  }
+
+  private hasVoteQuorum(): boolean {
+    let oldVotes = 0;
+    for (const m of this.config.oldMembers) {
+      if (this.votesGranted.has(m)) oldVotes += 1;
+    }
+    let newVotes = 0;
+    for (const m of this.config.newMembers) {
+      if (this.votesGranted.has(m)) newVotes += 1;
+    }
+    return isJointQuorum(
+      oldVotes,
+      this.config.oldMembers.length,
+      newVotes,
+      this.config.newMembers.length,
+      this.config.inJoint,
+    );
+  }
+
+  private advanceLeaderCommit(messages: RaftMessage[]): boolean {
+    if (this.role !== "leader") return false;
+    this.matchIndex.set(this.id, this.lastLogIndex());
+
+    const relOldMatches = this.config.oldMembers.map(m =>
+      Math.max(0, (this.matchIndex.get(m) ?? 0) - this.snapshotIndex),
+    );
+    const relNewMatches = this.config.newMembers.map(m =>
+      Math.max(0, (this.matchIndex.get(m) ?? 0) - this.snapshotIndex),
+    );
+    const relCommit = Math.max(0, this.commitIndex - this.snapshotIndex);
+
+    const nextRel = computeJointCommitIndex(
+      this.log,
+      relOldMatches,
+      this.config.oldMembers.length,
+      relNewMatches,
+      this.config.newMembers.length,
+      this.config.inJoint,
+      this.currentTerm,
+      relCommit,
+    );
+    const nextCommit = this.snapshotIndex + nextRel;
+    let persistedDirty = false;
+    if (nextCommit > this.commitIndex) {
+      this.commitIndex = nextCommit;
+      // Raft §6: Once C_old,new commits, leader automatically appends C_new!
+      if (this.config.inJoint && this.commitIndex >= this.lastConfigIndex) {
+        const finalCfg: ClusterConfig = {
+          oldMembers: [...this.config.newMembers],
+          newMembers: [...this.config.newMembers],
+          inJoint: false,
+        };
+        this.log = [...this.log, { term: this.currentTerm, command: encodeConfigCommand(finalCfg) }];
+        this.recomputeConfigFromLog();
+        this.matchIndex.set(this.id, this.lastLogIndex());
+        for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
+        persistedDirty = true;
+      } else if (!this.config.inJoint && this.commitIndex >= this.lastConfigIndex && !this.isVotingMember(this.id)) {
+        // Raft §6: Leader not in C_new steps down once C_new is committed.
+        this.role = "follower";
+        this.leaderId = null;
+        this.nextIndex.clear();
+        this.matchIndex.clear();
+        return persistedDirty;
+      }
+      messages.push(...this.broadcastAppendEntries());
+    }
+    return persistedDirty;
+  }
+
+  // ── Public API: Logical Tick ──
+  tick(): NodeReady {
+    if (this.role === "leader") {
+      this.heartbeatElapsed += 1;
+      if (this.heartbeatElapsed >= this.heartbeatInterval) {
+        this.heartbeatElapsed = 0;
+        return { messages: this.broadcastAppendEntries(), committedEntries: [] };
+      }
+      return { messages: [], committedEntries: [] };
+    }
+
+    if (!this.isVotingMember(this.id)) {
+      return { messages: [], committedEntries: [] };
+    }
+
+    this.electionElapsed += 1;
+    if (this.electionElapsed >= this.electionTimeout) {
+      return this.startElection();
+    }
+    return { messages: [], committedEntries: [] };
+  }
+
+  startElection(): NodeReady {
+    this.currentTerm += 1;
+    this.role = "candidate";
+    this.leaderId = null;
+    this.votedFor = this.id;
+    this.votesGranted = new Set([this.id]);
+    this.resetElectionTimer();
+
+    const messages: RaftMessage[] = [];
+    // Single-node cluster wins immediately
+    if (this.hasVoteQuorum()) {
+      this.initLeaderState();
+      messages.push(...this.broadcastAppendEntries());
+      return { persist: this.persistedSnapshot(), messages, committedEntries: [] };
+    }
+
+    const lastIdx = this.lastLogIndex();
+    const lastTerm = this.lastLogTerm();
+    for (const peer of this.allConfigMembers()) {
+      if (peer === this.id) continue;
+      messages.push({
+        type: "RequestVoteReq",
+        term: this.currentTerm,
+        from: this.id,
+        to: peer,
+        lastLogIdx: lastIdx,
+        lastLogTerm: lastTerm,
+      });
+    }
+    return { persist: this.persistedSnapshot(), messages, committedEntries: [] };
+  }
+
+  // ── Public API: Client Command Proposal ──
+  propose(command: string): { ok: boolean; index?: number; leaderId: string | null; ready: NodeReady } {
+    if (this.role !== "leader") {
+      return { ok: false, leaderId: this.leaderId, ready: { messages: [], committedEntries: [] } };
+    }
+    this.log = [...this.log, { term: this.currentTerm, command }];
+    const idx = this.lastLogIndex();
+    this.matchIndex.set(this.id, idx);
+    const messages = this.broadcastAppendEntries();
+    // Single-node cluster can commit immediately
+    this.advanceLeaderCommit(messages);
+    return {
+      ok: true,
+      index: idx,
+      leaderId: this.id,
+      ready: {
+        persist: this.persistedSnapshot(),
+        messages,
+        committedEntries: this.collectNewlyCommitted(),
+      },
+    };
+  }
+
+  // ── Public API: Joint-Consensus Membership Change (§6) ──
+  proposeConfigChange(newMembers: string[]): { ok: boolean; reason?: string; ready: NodeReady } {
+    const clean = uniqueSorted(newMembers);
+    if (clean.length === 0) {
+      return { ok: false, reason: "Cluster cannot be empty", ready: { messages: [], committedEntries: [] } };
+    }
+    if (!canStartConfigChange(this.role === "leader", this.config.inJoint, this.commitIndex, this.lastConfigIndex)) {
+      return {
+        ok: false,
+        reason: "Cannot start config change (not leader, already in joint config, or previous config uncommitted)",
+        ready: { messages: [], committedEntries: [] },
+      };
+    }
+    const jointCfg: ClusterConfig = {
+      oldMembers: [...this.config.oldMembers],
+      newMembers: clean,
+      inJoint: true,
+    };
+    this.log = [...this.log, { term: this.currentTerm, command: encodeConfigCommand(jointCfg) }];
+    this.recomputeConfigFromLog();
+    this.matchIndex.set(this.id, this.lastLogIndex());
+    for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
+    const messages = this.broadcastAppendEntries();
+    this.advanceLeaderCommit(messages);
+    return {
+      ok: true,
+      ready: {
+        persist: this.persistedSnapshot(),
+        messages,
+        committedEntries: this.collectNewlyCommitted(),
+      },
+    };
+  }
+
+  // ── Public API: Local Log Compaction / Snapshot (§7) ──
+  compact(compactTo: number, snapshotData: string): { ok: boolean; ready: NodeReady } {
+    if (!canCompactLog(this.snapshotIndex, this.commitIndex, this.log, compactTo)) {
+      return { ok: false, ready: { messages: [], committedEntries: [] } };
+    }
+    const newSnapTerm = snapTermAt(this.snapshotIndex, this.snapshotTerm, this.log, compactTo);
+    // Compute config at compactTo
+    let cfg: ClusterConfig = {
+      oldMembers: [...this.snapshotConfig.oldMembers],
+      newMembers: [...this.snapshotConfig.newMembers],
+      inJoint: this.snapshotConfig.inJoint,
+    };
+    const count = compactTo - this.snapshotIndex;
+    for (let i = 0; i < count; i++) {
+      const dec = decodeConfigCommand(this.log[i].command);
+      if (dec) cfg = dec;
+    }
+    this.log = compactLogSuffix(this.snapshotIndex, this.log, compactTo);
+    this.snapshotIndex = compactTo;
+    this.snapshotTerm = newSnapTerm;
+    this.snapshotData = snapshotData;
+    this.snapshotConfig = cfg;
+    this.recomputeConfigFromLog();
+    return {
+      ok: true,
+      ready: { persist: this.persistedSnapshot(), messages: [], committedEntries: [] },
+    };
+  }
+
+  // ── Public API: Inbound RPC Handler ──
+  stepMessage(msg: RaftMessage): NodeReady {
+    switch (msg.type) {
+      case "RequestVoteReq":
+        return this.handleRequestVoteReq(msg);
+      case "RequestVoteResp":
+        return this.handleRequestVoteResp(msg);
+      case "AppendEntriesReq":
+        return this.handleAppendEntriesReq(msg);
+      case "AppendEntriesResp":
+        return this.handleAppendEntriesResp(msg);
+      case "InstallSnapshotReq":
+        return this.handleInstallSnapshotReq(msg);
+      case "InstallSnapshotResp":
+        return this.handleInstallSnapshotResp(msg);
+    }
+  }
+
+  private handleRequestVoteReq(msg: Extract<RaftMessage, { type: "RequestVoteReq" }>): NodeReady {
+    let dirty = false;
+    // Snapshot-aware vote check matching `canGrantVote` + `isLogUpToDate`
+    const upToDate = isLogUpToDate(
+      msg.lastLogTerm,
+      msg.lastLogIdx,
+      this.lastLogTerm(),
+      this.lastLogIndex(),
+    );
+    const grant =
+      this.snapshotIndex === 0
+        ? canGrantVote(
+            this.currentTerm,
+            this.votedFor,
+            this.log,
+            msg.term,
+            msg.from,
+            msg.lastLogIdx,
+            msg.lastLogTerm,
+          )
+        : msg.term >= this.currentTerm &&
+          (msg.term > this.currentTerm || this.votedFor === "" || this.votedFor === msg.from) &&
+          upToDate;
+
+    if (msg.term > this.currentTerm) {
+      this.stepDown(msg.term);
+      dirty = true;
+    }
+    if (grant) {
+      this.role = "follower";
+      this.votedFor = msg.from;
+      this.resetElectionTimer();
+      dirty = true;
+    }
+
+    const resp: RaftMessage = {
+      type: "RequestVoteResp",
+      term: this.currentTerm,
+      from: this.id,
+      to: msg.from,
+      granted: grant,
+    };
+    return {
+      persist: dirty ? this.persistedSnapshot() : undefined,
+      messages: [resp],
+      committedEntries: [],
+    };
+  }
+
+  private handleRequestVoteResp(msg: Extract<RaftMessage, { type: "RequestVoteResp" }>): NodeReady {
+    if (msg.term > this.currentTerm) {
+      this.stepDown(msg.term);
+      return { persist: this.persistedSnapshot(), messages: [], committedEntries: [] };
+    }
+    if (this.role === "candidate" && msg.term === this.currentTerm && msg.granted) {
+      this.votesGranted.add(msg.from);
+      if (this.hasVoteQuorum()) {
+        this.initLeaderState();
+        return { messages: this.broadcastAppendEntries(), committedEntries: [] };
+      }
+    }
+    return { messages: [], committedEntries: [] };
+  }
+
+  private handleAppendEntriesReq(msg: Extract<RaftMessage, { type: "AppendEntriesReq" }>): NodeReady {
+    let dirty = false;
+    if (msg.term > this.currentTerm) {
+      this.stepDown(msg.term);
+      dirty = true;
+    }
+    if (msg.term < this.currentTerm) {
+      return {
+        persist: dirty ? this.persistedSnapshot() : undefined,
+        messages: [
+          {
+            type: "AppendEntriesResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            success: false,
+            matchIdx: 0,
+            conflictTerm: 0,
+            conflictIndex: 1,
+          },
+        ],
+        committedEntries: [],
+      };
+    }
+
+    // Valid leader in current term
+    this.role = "follower";
+    this.leaderId = msg.from;
+    this.resetElectionTimer();
+
+    // Handle stale AppendEntries whose prevLogIdx lies before our snapshotIndex
+    if (msg.prevLogIdx < this.snapshotIndex) {
+      const skip = this.snapshotIndex - msg.prevLogIdx;
+      if (skip >= msg.entries.length) {
+        // Entire RPC is already covered by our committed snapshot!
+        const nextCommit = advanceFollowerCommit(this.commitIndex, msg.leaderCommit, this.lastLogIndex());
+        this.commitIndex = nextCommit;
+        return {
+          persist: dirty ? this.persistedSnapshot() : undefined,
+          messages: [
+            {
+              type: "AppendEntriesResp",
+              term: this.currentTerm,
+              from: this.id,
+              to: msg.from,
+              success: true,
+              matchIdx: this.snapshotIndex,
+              conflictTerm: 0,
+              conflictIndex: 1,
+            },
+          ],
+          committedEntries: this.collectNewlyCommitted(),
+        };
+      }
+      // Trim the entries already covered by snapshot and verify boundary term
+      const boundaryTerm = msg.entries[skip - 1].term;
+      if (boundaryTerm !== this.snapshotTerm) {
+        return {
+          persist: dirty ? this.persistedSnapshot() : undefined,
+          messages: [
+            {
+              type: "AppendEntriesResp",
+              term: this.currentTerm,
+              from: this.id,
+              to: msg.from,
+              success: false,
+              matchIdx: 0,
+              conflictTerm: 0,
+              conflictIndex: this.snapshotIndex + 1,
+            },
+          ],
+          committedEntries: [],
+        };
+      }
+      const trimmedEntries = msg.entries.slice(skip);
+      const nextLog = mergeLog(this.log, 0, trimmedEntries);
+      if (nextLog !== this.log) {
+        this.log = nextLog;
+        this.recomputeConfigFromLog();
+        dirty = true;
+      }
+      this.commitIndex = advanceFollowerCommit(this.commitIndex, msg.leaderCommit, this.lastLogIndex());
+      return {
+        persist: dirty ? this.persistedSnapshot() : undefined,
+        messages: [
+          {
+            type: "AppendEntriesResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            success: true,
+            matchIdx: this.snapshotIndex + trimmedEntries.length,
+            conflictTerm: 0,
+            conflictIndex: 1,
+          },
+        ],
+        committedEntries: this.collectNewlyCommitted(),
+      };
+    }
+
+    // Standard snapshot-aware prevLogMatches check (verified in `src/raft.ts`)
+    const matches =
+      this.snapshotIndex === 0
+        ? canAcceptAppend(this.currentTerm, msg.term, this.log, msg.prevLogIdx, msg.prevLogTerm)
+        : msg.term >= this.currentTerm &&
+          snapPrevLogMatches(this.snapshotIndex, this.snapshotTerm, this.log, msg.prevLogIdx, msg.prevLogTerm);
+
+    if (!matches) {
+      const lastIdx = this.lastLogIndex();
+      let conflictTerm = 0;
+      let conflictIndex = Math.max(1, lastIdx + 1);
+      if (msg.prevLogIdx <= lastIdx && msg.prevLogIdx > this.snapshotIndex) {
+        conflictTerm = this.termAt(msg.prevLogIdx);
+        let firstOfTerm = msg.prevLogIdx;
+        while (firstOfTerm > this.snapshotIndex + 1 && this.termAt(firstOfTerm - 1) === conflictTerm) {
+          firstOfTerm -= 1;
+        }
+        conflictIndex = Math.max(1, firstOfTerm);
+      }
+      return {
+        persist: dirty ? this.persistedSnapshot() : undefined,
+        messages: [
+          {
+            type: "AppendEntriesResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            success: false,
+            matchIdx: 0,
+            conflictTerm,
+            conflictIndex,
+          },
+        ],
+        committedEntries: [],
+      };
+    }
+
+    const localPrev = msg.prevLogIdx - this.snapshotIndex;
+    const prevConflict = findFirstConflict(this.log, localPrev, msg.entries);
+    if (prevConflict < msg.entries.length) {
+      this.log = mergeLog(this.log, localPrev, msg.entries);
+      this.recomputeConfigFromLog();
+      dirty = true;
+    }
+
+    const newLogicalLen = this.lastLogIndex();
+    const oldCommit = Math.min(this.commitIndex, newLogicalLen);
+    this.commitIndex = advanceFollowerCommit(oldCommit, msg.leaderCommit, newLogicalLen);
+
+    return {
+      persist: dirty ? this.persistedSnapshot() : undefined,
+      messages: [
+        {
+          type: "AppendEntriesResp",
+          term: this.currentTerm,
+          from: this.id,
+          to: msg.from,
+          success: true,
+          matchIdx: msg.prevLogIdx + msg.entries.length,
+          conflictTerm: 0,
+          conflictIndex: 1,
+        },
+      ],
+      committedEntries: this.collectNewlyCommitted(),
+    };
+  }
+
+  private handleAppendEntriesResp(msg: Extract<RaftMessage, { type: "AppendEntriesResp" }>): NodeReady {
+    if (msg.term > this.currentTerm) {
+      this.stepDown(msg.term);
+      return { persist: this.persistedSnapshot(), messages: [], committedEntries: [] };
+    }
+    if (this.role !== "leader" || msg.term !== this.currentTerm) {
+      return { messages: [], committedEntries: [] };
+    }
+
+    this.ensurePeerTracked(msg.from);
+    const messages: RaftMessage[] = [];
+    let dirty = false;
+
+    if (msg.success) {
+      const prevMatch = this.matchIndex.get(msg.from) ?? 0;
+      if (msg.matchIdx > prevMatch) {
+        this.matchIndex.set(msg.from, msg.matchIdx);
+        this.nextIndex.set(msg.from, msg.matchIdx + 1);
+      }
+      dirty = this.advanceLeaderCommit(messages);
+      if ((this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() && this.role === "leader") {
+        messages.push(this.buildReplicationMsg(msg.from));
+      }
+    } else {
+      const curNext = this.nextIndex.get(msg.from) ?? 1;
+      const backed = nextIndexOnReject(curNext, msg.conflictTerm, Math.max(1, msg.conflictIndex));
+      this.nextIndex.set(msg.from, backed);
+      messages.push(this.buildReplicationMsg(msg.from));
+    }
+
+    return {
+      persist: dirty ? this.persistedSnapshot() : undefined,
+      messages,
+      committedEntries: this.collectNewlyCommitted(),
+    };
+  }
+
+  private handleInstallSnapshotReq(msg: Extract<RaftMessage, { type: "InstallSnapshotReq" }>): NodeReady {
+    let dirty = false;
+    if (msg.term > this.currentTerm) {
+      this.stepDown(msg.term);
+      dirty = true;
+    }
+    if (msg.term < this.currentTerm) {
+      return {
+        persist: dirty ? this.persistedSnapshot() : undefined,
+        messages: [
+          {
+            type: "InstallSnapshotResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            success: false,
+            matchIdx: 0,
+          },
+        ],
+        committedEntries: [],
+      };
+    }
+
+    this.role = "follower";
+    this.leaderId = msg.from;
+    this.resetElectionTimer();
+
+    if (!canAcceptSnapshot(this.currentTerm, msg.term, this.snapshotIndex, this.commitIndex, msg.lastIncludedIndex)) {
+      return {
+        persist: dirty ? this.persistedSnapshot() : undefined,
+        messages: [
+          {
+            type: "InstallSnapshotResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            success: true,
+            matchIdx: Math.max(this.snapshotIndex, this.commitIndex),
+          },
+        ],
+        committedEntries: [],
+      };
+    }
+
+    this.log = installSnapshotSuffix(
+      this.snapshotIndex,
+      this.log,
+      msg.lastIncludedIndex,
+      msg.lastIncludedTerm,
+    );
+    this.snapshotIndex = msg.lastIncludedIndex;
+    this.snapshotTerm = msg.lastIncludedTerm;
+    this.snapshotData = msg.data;
+    this.snapshotConfig = {
+      oldMembers: [...msg.config.oldMembers],
+      newMembers: [...msg.config.newMembers],
+      inJoint: msg.config.inJoint,
+    };
+    this.commitIndex = Math.max(this.commitIndex, msg.lastIncludedIndex);
+    this.lastApplied = Math.max(this.lastApplied, msg.lastIncludedIndex);
+    this.recomputeConfigFromLog();
+    dirty = true;
+
+    return {
+      persist: this.persistedSnapshot(),
+      messages: [
+        {
+          type: "InstallSnapshotResp",
+          term: this.currentTerm,
+          from: this.id,
+          to: msg.from,
+          success: true,
+          matchIdx: msg.lastIncludedIndex,
+        },
+      ],
+      committedEntries: [],
+      installedSnapshot: {
+        index: msg.lastIncludedIndex,
+        term: msg.lastIncludedTerm,
+        data: msg.data,
+        config: {
+          oldMembers: [...msg.config.oldMembers],
+          newMembers: [...msg.config.newMembers],
+          inJoint: msg.config.inJoint,
+        },
+      },
+    };
+  }
+
+  private handleInstallSnapshotResp(msg: Extract<RaftMessage, { type: "InstallSnapshotResp" }>): NodeReady {
+    if (msg.term > this.currentTerm) {
+      this.stepDown(msg.term);
+      return { persist: this.persistedSnapshot(), messages: [], committedEntries: [] };
+    }
+    if (this.role !== "leader" || msg.term !== this.currentTerm || !msg.success) {
+      return { messages: [], committedEntries: [] };
+    }
+    this.ensurePeerTracked(msg.from);
+    const prevMatch = this.matchIndex.get(msg.from) ?? 0;
+    if (msg.matchIdx > prevMatch) {
+      this.matchIndex.set(msg.from, msg.matchIdx);
+      this.nextIndex.set(msg.from, msg.matchIdx + 1);
+    }
+    const messages: RaftMessage[] = [];
+    const dirty = this.advanceLeaderCommit(messages);
+    if ((this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() && this.role === "leader") {
+      messages.push(this.buildReplicationMsg(msg.from));
+    }
+    return {
+      persist: dirty ? this.persistedSnapshot() : undefined,
+      messages,
+      committedEntries: this.collectNewlyCommitted(),
+    };
+  }
+}

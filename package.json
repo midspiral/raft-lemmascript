@@ -13,8 +13,9 @@
     "quint:check": "node scripts/quint-check.mjs",
     "quint:verify": "node scripts/verify.mjs quint-verify",
     "test": "tsx --test test/*.test.ts",
-    "test:mbt": "tsx test/mbt.ts",
+    "test:mbt": "tsx test/mbt.ts && tsx test/mbt-node.ts",
     "test:mutate": "node scripts/mutate.mjs",
+    "kv:node": "tsx src/kv-cli.ts",
     "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm test && npm run test:mbt && npm run test:mutate"
   },
   "dependencies": {

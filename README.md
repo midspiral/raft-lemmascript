@@ -1,8 +1,37 @@
-# `raft-lemmascript` — Verified Raft Consensus in Runnable TypeScript
+# `raft-lemmascript` — Verified Raft Consensus Implementation in TypeScript
 
-A consensus case study built on [**LemmaScript**](https://github.com/midspiral/LemmaScript) + [**`lemmascript-quint`**](https://github.com/midspiral/lemmascript-quint) + [**Quint**](https://quint-lang.org/), proving the unbounded core of the Raft consensus algorithm (Section 5 of Ongaro & Ousterhout) in runnable TypeScript, checking all Raft Figure 3 safety invariants under adversarial RPC networks, locking the production `RaftCluster` engine step-by-step via `quint-connect` MBT, and **automatically rediscovering the Raft Figure 8 safety bug via contract mutation testing**.
+A complete, runnable TypeScript Raft consensus library and replicated KV store built on [**LemmaScript**](https://github.com/midspiral/LemmaScript) + [**`lemmascript-quint`**](https://github.com/midspiral/lemmascript-quint) + [**Quint**](https://quint-lang.org/).
 
-Read [DESIGN.md](DESIGN.md) for the four-layer verification architecture, the two-level Quint protocol (`raft_abstract` + `raft`), the full contract-mutation table (including the automated Figure 8 counterexample), and the explicit trust boundary.
+Covers all four capabilities tracked on [`raft.github.io/#implementations`](https://raft.github.io/#implementations):
+
+| Capability | Status | Implementation & Verification |
+|---|---|---|
+| **Leader Election & Log Replication (§5)** | ✅ Complete | Sans-I/O [`RaftNode`](src/node.ts) (`nextIndex[]` conflict backtracking, randomized timeouts, heartbeats, `lastApplied`, Figure 8 commit rule) backed by Dafny-verified [`src/raft.ts`](src/raft.ts) |
+| **Persistence (Crash-Safe Storage)** | ✅ Complete | Pluggable [`RaftStorage`](src/storage.ts) + atomic [`FileStorage`](src/storage.ts) (`tmp` + `fsync` + `rename` + dir `fsync`), strictly enforcing **persist-before-send** in [`RaftServer`](src/server.ts) |
+| **Log Compaction / Snapshots (§7)** | ✅ Complete | Verified offset-translated log math (`compactLogSuffix`, `canCompactLog`, `canAcceptSnapshot`, `installSnapshotSuffix` Step 6 retention) + [`InstallSnapshot`](src/node.ts) + [`specs/raft_snapshot.qnt`](specs/raft_snapshot.qnt) |
+| **Dynamic Membership Changes (§6)** | ✅ Complete | Verified Joint Consensus ($C_{\text{old}} \to C_{\text{old,new}} \to C_{\text{new}}$) dual-quorum math (`isJointQuorum`, `canStartConfigChange`, `computeJointCommitIndex`) + [`specs/raft_membership.qnt`](specs/raft_membership.qnt) |
+| **Real Networking & Replicated KV** | ✅ Complete | Zero-dependency [`HttpTransport`](src/transport.ts) (`node:http`), [`KVStateMachine`](src/kv.ts) (`set`/`del`/`cas`), and runnable multi-process CLI ([`src/kv-cli.ts`](src/kv-cli.ts)) |
+
+Read [DESIGN.md](DESIGN.md) for the full four-layer architecture, the three-bug automated mutation table (Figure 8, §6 Split-Brain, §7 Uncommitted Compaction), and the explicit trust boundary.
+
+## Run a Real 3-Process Replicated KV Cluster
+
+Open three terminals:
+
+```sh
+npm run kv:node -- --id=s1 --port=7001 --client-port=8001 --peers=s2=http://127.0.0.1:7002,s3=http://127.0.0.1:7003 --data=.data/s1.raft.json
+npm run kv:node -- --id=s2 --port=7002 --client-port=8002 --peers=s1=http://127.0.0.1:7001,s3=http://127.0.0.1:7003 --data=.data/s2.raft.json
+npm run kv:node -- --id=s3 --port=7003 --client-port=8003 --peers=s1=http://127.0.0.1:7001,s2=http://127.0.0.1:7002 --data=.data/s3.raft.json
+```
+
+Check status, write to the leader, `kill -9` the leader, restart it from its WAL file, or dynamically reconfigure membership:
+
+```sh
+curl http://127.0.0.1:8001/status
+curl -X PUT http://127.0.0.1:8001/kv/greeting -d "hello-raft"
+curl http://127.0.0.1:8002/kv/greeting
+curl -X POST http://127.0.0.1:8001/cluster/reconfigure -d '{"members":["s2","s3","s4"],"urls":{"s4":"http://127.0.0.1:7004"}}'
+```
 
 ## Try the Interactive Cluster & Figure 8 Visualizer
 
@@ -11,32 +40,32 @@ npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite to step through **Raft Figure 8 (§5.4.2)**, **Reordered AppendEntries (§5.3)**, and **Stale Leader & Log Up-To-Date Fencing** — or toggle **`Figure 8 Rule: OFF (Buggy Mutant)`** to watch `Leader Completeness` and `State Machine Safety` fail live on the real `RaftCluster` engine.
+Step through **Raft Figure 8 (§5.4.2)** (with a live **`Figure 8 Rule: ON / OFF`** toggle), **Reordered AppendEntries (§5.3)**, and **Stale Leader Fencing** right in the browser.
 
-## Division of Labor
+## Verification Highlights
 
-1. **Unbounded Consensus Core ([src/raft.ts](src/raft.ts) → LemmaScript / Dafny, 68 VCs, 0 errors):**
-   - **Constructive Unbounded Quorum Intersection (`findQuorumOverlap` + `countBothVotes`):** proves for *all* cluster sizes $N \ge 1$ that any two strict majorities share at least one voting node, returning the leftmost overlap witness.
-   - **Election Safety & Log Up-To-Date Guard (`isLogUpToDate`, `canGrantVote`):** term monotonicity, single-vote-per-term guard, and §5.4.1 log-freshness comparison.
-   - **Safe AppendEntries Reconciliation (`prevLogMatches`, `canAcceptAppend`, `findFirstConflict`, `mergeLog` + `mergeLog_preserves_committed`):** proved for all log lengths $L \ge 0$ to preserve already-matching suffixes on reordered RPCs (§5.3) and never overwrite committed prefixes.
-   - **Raft Figure 8 Commit Rule (`canCommitIndex`, `computeCommitIndex`, `advanceFollowerCommit`):** only advances `commitIndex` for majority-replicated entries created in `currentTerm`.
-2. **Generated Quint Contract Seam ([src/raft.contracts.qnt](src/raft.contracts.qnt) via `lemmascript-quint`):**
-   - Zero duplicated Raft math in Quint: exports `LogEntry`, structural `foldl` counters (`countVotes`, `countReplicatedAt`), `*_requires` / `*_ensures`, and bounded nondeterministic oracles (`canGrantVote_valid`, `isQuorum_valid`, `canAcceptAppend_valid`, `findFirstConflict_valid`, `computeCommitIndex_valid`).
-3. **Two-Level Multi-Node Protocol ([specs/raft.qnt](specs/raft.qnt) → Quint):**
-   - **Level 0 (`raft_abstract`):** quorum-step Raft where multi-term failure scenarios like Raft Figure 8 sit at depth 8 — enabling `lemmascript-quint mutate` to kill all core safety clauses, including automatically rediscovering the **Raft Figure 8 bug** (`canCommitIndex[0.1]`) in a 15-state counterexample.
-   - **Level 1 (`raft`):** full 9-action asynchronous RPC protocol (reordering, delay, duplication, crash/restart) checking `ElectionSafetyInv`, `LogMatchingInv`, `LeaderCompletenessInv`, and `StateMachineSafetyInv` with 3/3 `quint test` scenarios and 6/6 non-vacuity witnesses (`electedLeaderWitness`, `committedEntryWitness`, `conflictOverwriteWitness`, `staleLeaderRejectedWitness`, `reorderedAppendWitness`, `figure8GuardedWitness`).
-4. **Runnable Cluster Engine ([src/cluster.ts](src/cluster.ts)) + Lossless MBT ([test/mbt.ts](test/mbt.ts)):**
-   - Replays **60 Quint `--mbt` traces (2,160 verified steps)** step-by-step against the real TypeScript `RaftCluster` + `src/raft.ts` with 0 mismatches and 100% action coverage across all 10 actions (`init` + 9 Raft transitions), plus unit tests scaling up to 51-node quorum intersection and 7-node / 250-entry logs.
+1. **Unbounded Dafny Proofs ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) — `107 verified, 0 errors`, zero axioms):**
+   - Constructive Unbounded Quorum Intersection (`findQuorumOverlap`) and Joint-Quorum Intersection (`jointQuorum_intersects_both`) for all $N \ge 1$.
+   - Safe `AppendEntries` reconciliation (`mergeLog` + `mergeLog_preserves_committed`) for all $L \ge 0$.
+   - Snapshot offset indexing, compaction bounds, Step 6 suffix retention, `nextIndex` backtracking, and Figure 8 + Joint-Consensus commit rules.
+2. **Three Multi-Node Quint Specs ([`specs/raft.qnt`](specs/raft.qnt), [`specs/raft_snapshot.qnt`](specs/raft_snapshot.qnt), [`specs/raft_membership.qnt`](specs/raft_membership.qnt)):**
+   - 5/5 `quint test` scenarios, 3,200 simulated traces across 4 protocol modules, 0 violations, **12/12 non-vacuity witnesses** reached.
+3. **Contract Mutation Suite (`npm run test:mutate` — 18 safety clauses killed, 0 runtime errors):**
+   - Automatically rediscovers **Raft Figure 8 (§5.4.2)** (`canCommitIndex[0.1]` & `canCommitJointIndex[0.1]`), **§6 Disjoint-Majorities Split Brain** (`isJointQuorum[0.0]` & `[0.1]`), and **§7 Uncommitted Compaction & Stale Snapshots** (`canCompactLog[0.1]`, `canAcceptSnapshot[0.0]` & `[0.2]`).
+4. **Dual `quint-connect` MBT + Real Multi-Node Integration Tests:**
+   - `test/mbt.ts`: 60 traces / **2,160 steps** against `RaftCluster`.
+   - `test/mbt-node.ts`: 60 traces / **2,160 steps** against 3 real sans-I/O `RaftNode` + `MemoryStorage` instances (reloading from storage on every `restart`).
+   - `test/integration.test.ts`: Real `FileStorage` + `HttpTransport` (`node:http`) 3-node & 4-node KV cluster surviving leader crashes, disk reload, partitions, automatic §7 snapshotting + `InstallSnapshot`, live §6 joint-consensus reconfiguration, and persist-before-send verification.
 
 ## Commands
 
 ```sh
 npm run dev           # Interactive Raft & Figure 8 visualizer (Vite)
 npm run build         # Typecheck + production bundle
-npm run verify:core   # Dafny verification of src/raft.ts (68 VCs, 0 errors)
-npm run quint:check   # lemmascript-quint check + quint test + Level 0 & Level 1 simulation + 6 witnesses
-npm test              # Quorum intersection (N=1..51), Figure 8 safe vs buggy, 7-node / 250-entry tests
-npm run test:mbt      # 60 traces / 2,160 steps via lemmascript-quint/connect
-npm run test:mutate   # Clause & sub-conjunct mutation suite (automatically kills Figure 8 mutant!)
+npm run verify:core   # Dafny verification of src/raft.ts (107 VCs, 0 errors)
+npm run quint:check   # lemmascript-quint check + all 3 Quint specs (§5, §7, §6) + 12 witnesses
+npm test              # Unit, quorum scaling (N=1..51), FileStorage + HttpTransport integration tests
+npm run test:mbt      # Dual quint-connect MBT (RaftCluster + real RaftNode, 4,320 total steps)
+npm run test:mutate   # Full 3-spec contract mutation suite (Figure 8 + §7 Snapshots + §6 Split-Brain)
 npm run verify:all    # Everything end-to-end
 ```

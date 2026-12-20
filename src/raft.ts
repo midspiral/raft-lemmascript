@@ -369,3 +369,266 @@ export function advanceFollowerCommit(
   }
   return currentCommit;
 }
+
+// ── 6. Log compaction & snapshots (§7, offset-translated indices) ──
+
+export function snapLastLogIndex(snapshotIndex: number, log: LogEntry[]): number {
+  //@ verify
+  //@ contract Logical 1-based last log index when entries 1..snapshotIndex are compacted into a snapshot.
+  //@ requires snapshotIndex >= 0
+  //@ ensures \result === snapshotIndex + log.length
+  return snapshotIndex + log.length;
+}
+
+export function snapLastLogTerm(snapshotIndex: number, snapshotTerm: number, log: LogEntry[]): number {
+  //@ verify
+  //@ contract Logical last log term: returns snapshotTerm when suffix is empty, otherwise the last suffix entry's term.
+  //@ requires snapshotIndex >= 0 && snapshotTerm >= 0
+  //@ ensures \result === (log.length === 0 ? snapshotTerm : log[log.length - 1].term)
+  return log.length === 0 ? snapshotTerm : log[log.length - 1].term;
+}
+
+export function snapTermAt(
+  snapshotIndex: number,
+  snapshotTerm: number,
+  log: LogEntry[],
+  index: number,
+): number {
+  //@ verify
+  //@ contract Offset-translated term lookup (§7): returns snapshotTerm at snapshotIndex, the suffix entry term for snapshotIndex < index <= snapshotIndex + log.length, and -1 if compacted or past end.
+  //@ requires snapshotIndex >= 0 && snapshotTerm >= 0
+  //@ ensures \result === (index < snapshotIndex ? -1 : (index === snapshotIndex ? snapshotTerm : (index <= snapshotIndex + log.length ? log[index - snapshotIndex - 1].term : -1)))
+  if (index < snapshotIndex) return -1;
+  if (index === snapshotIndex) return snapshotTerm;
+  if (index <= snapshotIndex + log.length) return log[index - snapshotIndex - 1].term;
+  return -1;
+}
+
+export function snapPrevLogMatches(
+  snapshotIndex: number,
+  snapshotTerm: number,
+  log: LogEntry[],
+  prevLogIndex: number,
+  prevLogTerm: number,
+): boolean {
+  //@ verify
+  //@ contract Snapshot-aware AppendEntries consistency check (§7): matches iff prevLogIndex is 0, matches the snapshot boundary (snapshotIndex, snapshotTerm), or matches an in-bounds suffix entry.
+  //@ requires snapshotIndex >= 0 && snapshotTerm >= 0 && prevLogIndex >= 0
+  //@ ensures \result === (prevLogIndex === 0 || (prevLogIndex === snapshotIndex && snapshotTerm === prevLogTerm) || (prevLogIndex > snapshotIndex && prevLogIndex <= snapshotIndex + log.length && log[prevLogIndex - snapshotIndex - 1].term === prevLogTerm))
+  if (prevLogIndex === 0) return true;
+  if (prevLogIndex === snapshotIndex) return snapshotTerm === prevLogTerm;
+  return (
+    prevLogIndex > snapshotIndex &&
+    prevLogIndex <= snapshotIndex + log.length &&
+    log[prevLogIndex - snapshotIndex - 1].term === prevLogTerm
+  );
+}
+
+export function canCompactLog(
+  snapshotIndex: number,
+  commitIndex: number,
+  log: LogEntry[],
+  compactTo: number,
+): boolean {
+  //@ verify
+  //@ contract Log compaction safety guard (§7): a node may only advance its snapshot to compactTo when compactTo strictly exceeds snapshotIndex and never exceeds commitIndex (never compacting uncommitted entries).
+  //@ requires snapshotIndex >= 0 && commitIndex >= snapshotIndex && commitIndex <= snapshotIndex + log.length
+  //@ ensures \result === (compactTo > snapshotIndex && compactTo <= commitIndex)
+  return compactTo > snapshotIndex && compactTo <= commitIndex;
+}
+
+export function compactLogSuffix(
+  snapshotIndex: number,
+  log: LogEntry[],
+  compactTo: number,
+): LogEntry[] {
+  //@ verify
+  //@ contract Suffix retention after local compaction (§7): drops entries up to compactTo and preserves every remaining entry log[(compactTo - snapshotIndex) + i] verbatim.
+  //@ requires snapshotIndex >= 0 && snapshotIndex <= compactTo && compactTo <= snapshotIndex + log.length
+  //@ ensures \result.length === snapshotIndex + log.length - compactTo
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> \result[i] === log[(compactTo - snapshotIndex) + i])
+  return sliceFrom(log, compactTo - snapshotIndex);
+}
+
+export function canAcceptSnapshot(
+  currentTerm: number,
+  reqTerm: number,
+  snapshotIndex: number,
+  commitIndex: number,
+  lastIncludedIndex: number,
+): boolean {
+  //@ verify
+  //@ contract InstallSnapshot admission (§7): accepts a snapshot only from a current or newer term and only when lastIncludedIndex strictly advances past both snapshotIndex and commitIndex.
+  //@ requires currentTerm >= 0 && reqTerm >= 0 && snapshotIndex >= 0 && commitIndex >= snapshotIndex && lastIncludedIndex >= 0
+  //@ ensures \result === (reqTerm >= currentTerm && lastIncludedIndex > snapshotIndex && lastIncludedIndex > commitIndex)
+  return reqTerm >= currentTerm && lastIncludedIndex > snapshotIndex && lastIncludedIndex > commitIndex;
+}
+
+export function installSnapshotSuffix(
+  snapshotIndex: number,
+  log: LogEntry[],
+  lastIncludedIndex: number,
+  lastIncludedTerm: number,
+): LogEntry[] {
+  //@ verify
+  //@ contract InstallSnapshot log retention rule (§7 Step 6): if the existing log suffix has an entry at lastIncludedIndex with matching term lastIncludedTerm, retains all following entries; otherwise discards the suffix.
+  //@ requires snapshotIndex >= 0 && lastIncludedIndex > snapshotIndex
+  //@ ensures (lastIncludedIndex <= snapshotIndex + log.length && log[lastIncludedIndex - snapshotIndex - 1].term === lastIncludedTerm) ==> (\result.length === snapshotIndex + log.length - lastIncludedIndex && forall(i, 0 <= i && i < \result.length ==> \result[i] === log[(lastIncludedIndex - snapshotIndex) + i]))
+  //@ ensures !(lastIncludedIndex <= snapshotIndex + log.length && log[lastIncludedIndex - snapshotIndex - 1].term === lastIncludedTerm) ==> \result.length === 0
+  if (
+    lastIncludedIndex <= snapshotIndex + log.length &&
+    log[lastIncludedIndex - snapshotIndex - 1].term === lastIncludedTerm
+  ) {
+    return sliceFrom(log, lastIncludedIndex - snapshotIndex);
+  }
+  return [];
+}
+
+export function nextIndexOnReject(
+  currentNext: number,
+  conflictTerm: number,
+  conflictIndex: number,
+): number {
+  //@ verify
+  //@ contract Safe nextIndex backtracking on rejected AppendEntries: always stays >= 1 and jumps to conflictIndex when a valid earlier conflict hint is provided, otherwise decrements by 1.
+  //@ requires currentNext >= 1 && conflictIndex >= 1
+  //@ ensures \result === (conflictTerm > 0 && conflictIndex < currentNext ? conflictIndex : (currentNext > 1 ? currentNext - 1 : 1))
+  if (conflictTerm > 0 && conflictIndex < currentNext) {
+    return conflictIndex;
+  }
+  return currentNext > 1 ? currentNext - 1 : 1;
+}
+
+// ── 7. Joint-consensus dynamic membership changes (§6) ────────
+
+export function isJointQuorum(
+  oldVotes: number,
+  oldSize: number,
+  newVotes: number,
+  newSize: number,
+  inJoint: boolean,
+): boolean {
+  //@ verify
+  //@ contract Raft §6 Joint-Consensus quorum predicate: requires a strict majority of C_old, and whenever inJoint is true ALSO requires a strict majority of C_new.
+  //@ requires oldSize >= 1 && newSize >= 1
+  //@ ensures \result === (isQuorum(oldVotes, oldSize) && (!inJoint || isQuorum(newVotes, newSize)))
+  return isQuorum(oldVotes, oldSize) && (!inJoint || isQuorum(newVotes, newSize));
+}
+
+export function canStartConfigChange(
+  isLeader: boolean,
+  inJoint: boolean,
+  commitIndex: number,
+  lastConfigIndex: number,
+): boolean {
+  //@ verify
+  //@ contract Raft §6 one-change-at-a-time guard: only a leader not currently in a joint configuration whose previous configuration entry is already committed may initiate a new configuration change.
+  //@ requires commitIndex >= 0 && lastConfigIndex >= 0
+  //@ ensures \result === (isLeader && !inJoint && commitIndex >= lastConfigIndex)
+  return isLeader && !inJoint && commitIndex >= lastConfigIndex;
+}
+
+export function canCommitJointIndex(
+  log: LogEntry[],
+  oldMatchIndices: number[],
+  oldSize: number,
+  newMatchIndices: number[],
+  newSize: number,
+  inJoint: boolean,
+  currentTerm: number,
+  currentCommit: number,
+  idx: number,
+): boolean {
+  //@ verify
+  //@ contract Joint-consensus Figure 8 commit guard (§5.4.2 + §6): advances commitIndex to idx iff idx > currentCommit, log[idx - 1].term === currentTerm, and both C_old (and C_new when inJoint) have replicated idx to a strict majority.
+  //@ requires oldSize >= 1 && newSize >= 1 && currentCommit >= 0 && 1 <= idx && idx <= log.length
+  //@ ensures \result === (idx > currentCommit && log[idx - 1].term === currentTerm && isJointQuorum(countReplicatedAt(oldMatchIndices, idx), oldSize, countReplicatedAt(newMatchIndices, idx), newSize, inJoint))
+  return (
+    idx > currentCommit &&
+    log[idx - 1].term === currentTerm &&
+    isJointQuorum(
+      countReplicatedAt(oldMatchIndices, idx),
+      oldSize,
+      countReplicatedAt(newMatchIndices, idx),
+      newSize,
+      inJoint,
+    )
+  );
+}
+
+export function computeJointCommitIndexFrom(
+  log: LogEntry[],
+  oldMatchIndices: number[],
+  oldSize: number,
+  newMatchIndices: number[],
+  newSize: number,
+  inJoint: boolean,
+  currentTerm: number,
+  currentCommit: number,
+  idx: number,
+): number {
+  //@ verify
+  //@ contract Downward scan from idx for the highest joint-consensus commit-eligible index, falling back to currentCommit.
+  //@ requires oldSize >= 1 && newSize >= 1 && 0 <= currentCommit && currentCommit <= log.length
+  //@ requires currentCommit <= idx && idx <= log.length
+  //@ decreases idx - currentCommit
+  //@ ensures currentCommit <= \result && \result <= idx
+  //@ ensures \result > currentCommit ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, \result)
+  //@ ensures forall(k, \result < k && k <= idx ==> !canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))
+  if (idx === currentCommit) return currentCommit;
+  if (
+    canCommitJointIndex(
+      log,
+      oldMatchIndices,
+      oldSize,
+      newMatchIndices,
+      newSize,
+      inJoint,
+      currentTerm,
+      currentCommit,
+      idx,
+    )
+  ) {
+    return idx;
+  }
+  return computeJointCommitIndexFrom(
+    log,
+    oldMatchIndices,
+    oldSize,
+    newMatchIndices,
+    newSize,
+    inJoint,
+    currentTerm,
+    currentCommit,
+    idx - 1,
+  );
+}
+
+export function computeJointCommitIndex(
+  log: LogEntry[],
+  oldMatchIndices: number[],
+  oldSize: number,
+  newMatchIndices: number[],
+  newSize: number,
+  inJoint: boolean,
+  currentTerm: number,
+  currentCommit: number,
+): number {
+  //@ verify
+  //@ contract Joint-consensus leader commit advancement (§5.4.2 + §6): returns the highest index > currentCommit satisfying canCommitJointIndex, or currentCommit if none qualifies.
+  //@ requires oldSize >= 1 && newSize >= 1 && 0 <= currentCommit && currentCommit <= log.length
+  //@ ensures currentCommit <= \result && \result <= log.length
+  //@ ensures \result > currentCommit ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, \result)
+  //@ ensures forall(k, \result < k && k <= log.length ==> !canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))
+  return computeJointCommitIndexFrom(
+    log,
+    oldMatchIndices,
+    oldSize,
+    newMatchIndices,
+    newSize,
+    inJoint,
+    currentTerm,
+    currentCommit,
+    log.length,
+  );
+}

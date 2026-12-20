@@ -317,4 +317,182 @@ module raft_contracts {
   pure def advanceFollowerCommit_valid(currentCommit: int, leaderCommit: int, logLen: int): Set[int] =
     Set((if ((leaderCommit > currentCommit)) (if ((leaderCommit < logLen)) leaderCommit else logLen) else currentCommit)).filter(_r => advanceFollowerCommit_ensures(currentCommit, leaderCommit, logLen, _r))
 
+  pure def snapLastLogIndex_requires(snapshotIndex: int, log: List[LogEntry]): bool =
+    ((snapshotIndex >= 0))
+
+  pure def snapLastLogIndex(snapshotIndex: int, log: List[LogEntry]): int =
+    (snapshotIndex + log.length())
+
+  pure def snapLastLogIndex_ensures(snapshotIndex: int, log: List[LogEntry], res: int): bool =
+    ((res == (snapshotIndex + log.length())))
+
+  // Nondeterministic oracle: ALL return values permitted by snapLastLogIndex's LemmaScript contract
+  pure def snapLastLogIndex_valid(snapshotIndex: int, log: List[LogEntry]): Set[int] =
+    Set((snapshotIndex + log.length())).filter(_r => snapLastLogIndex_ensures(snapshotIndex, log, _r))
+
+  pure def snapLastLogTerm_requires(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry]): bool =
+    ((snapshotIndex >= 0)) and ((snapshotTerm >= 0))
+
+  pure def snapLastLogTerm(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry]): int =
+    (if ((log.length() == 0)) snapshotTerm else log[(log.length() - 1)].term)
+
+  pure def snapLastLogTerm_ensures(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], res: int): bool =
+    ((res == (if ((log.length() == 0)) snapshotTerm else log[(log.length() - 1)].term)))
+
+  // Nondeterministic oracle: ALL return values permitted by snapLastLogTerm's LemmaScript contract
+  pure def snapLastLogTerm_valid(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry]): Set[int] =
+    Set((if ((log.length() == 0)) snapshotTerm else log[(log.length() - 1)].term)).filter(_r => snapLastLogTerm_ensures(snapshotIndex, snapshotTerm, log, _r))
+
+  pure def snapTermAt_requires(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], index: int): bool =
+    ((snapshotIndex >= 0)) and ((snapshotTerm >= 0))
+
+  pure def snapTermAt(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], index: int): int =
+    (if ((index < snapshotIndex)) (-1) else (if ((index == snapshotIndex)) snapshotTerm else (if ((index <= (snapshotIndex + log.length()))) log[((index - snapshotIndex) - 1)].term else (-1))))
+
+  pure def snapTermAt_ensures(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], index: int, res: int): bool =
+    ((res == (if ((index < snapshotIndex)) (-1) else (if ((index == snapshotIndex)) snapshotTerm else (if ((index <= (snapshotIndex + log.length()))) log[((index - snapshotIndex) - 1)].term else (-1))))))
+
+  // Nondeterministic oracle: ALL return values permitted by snapTermAt's LemmaScript contract
+  pure def snapTermAt_valid(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], index: int): Set[int] =
+    Set((if ((index < snapshotIndex)) (-1) else (if ((index == snapshotIndex)) snapshotTerm else (if ((index <= (snapshotIndex + log.length()))) log[((index - snapshotIndex) - 1)].term else (-1))))).filter(_r => snapTermAt_ensures(snapshotIndex, snapshotTerm, log, index, _r))
+
+  pure def snapPrevLogMatches_requires(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], prevLogIndex: int, prevLogTerm: int): bool =
+    ((snapshotIndex >= 0)) and ((snapshotTerm >= 0)) and ((prevLogIndex >= 0))
+
+  pure def snapPrevLogMatches(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], prevLogIndex: int, prevLogTerm: int): bool =
+    (((prevLogIndex == 0) or ((prevLogIndex == snapshotIndex) and (snapshotTerm == prevLogTerm))) or (((prevLogIndex > snapshotIndex) and (prevLogIndex <= (snapshotIndex + log.length()))) and (log[((prevLogIndex - snapshotIndex) - 1)].term == prevLogTerm)))
+
+  pure def snapPrevLogMatches_ensures(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], prevLogIndex: int, prevLogTerm: int, res: bool): bool =
+    ((res == (((prevLogIndex == 0) or ((prevLogIndex == snapshotIndex) and (snapshotTerm == prevLogTerm))) or (((prevLogIndex > snapshotIndex) and (prevLogIndex <= (snapshotIndex + log.length()))) and (log[((prevLogIndex - snapshotIndex) - 1)].term == prevLogTerm)))))
+
+  // Nondeterministic oracle: ALL return values permitted by snapPrevLogMatches's LemmaScript contract
+  pure def snapPrevLogMatches_valid(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], prevLogIndex: int, prevLogTerm: int): Set[bool] =
+    Set(true, false).filter(_r => snapPrevLogMatches_ensures(snapshotIndex, snapshotTerm, log, prevLogIndex, prevLogTerm, _r))
+
+  pure def canCompactLog_requires(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int): bool =
+    ((snapshotIndex >= 0)) and ((commitIndex >= snapshotIndex)) and ((commitIndex <= (snapshotIndex + log.length())))
+
+  pure def canCompactLog(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int): bool =
+    ((compactTo > snapshotIndex) and (compactTo <= commitIndex))
+
+  pure def canCompactLog_ensures(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int, res: bool): bool =
+    ((res == ((compactTo > snapshotIndex) and (compactTo <= commitIndex))))
+
+  // Nondeterministic oracle: ALL return values permitted by canCompactLog's LemmaScript contract
+  pure def canCompactLog_valid(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int): Set[bool] =
+    Set(true, false).filter(_r => canCompactLog_ensures(snapshotIndex, commitIndex, log, compactTo, _r))
+
+  pure def compactLogSuffix_requires(snapshotIndex: int, log: List[LogEntry], compactTo: int): bool =
+    ((snapshotIndex >= 0)) and ((snapshotIndex <= compactTo)) and ((compactTo <= (snapshotIndex + log.length())))
+
+  pure def compactLogSuffix_ensures(snapshotIndex: int, log: List[LogEntry], compactTo: int, res: List[LogEntry]): bool =
+    ((res.length() == ((snapshotIndex + log.length()) - compactTo))) and
+    (res.indices().forall(i => (res[i] == log[((compactTo - snapshotIndex) + i)])))
+
+  pure def canAcceptSnapshot_requires(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int): bool =
+    ((currentTerm >= 0)) and ((reqTerm >= 0)) and ((snapshotIndex >= 0)) and ((commitIndex >= snapshotIndex)) and ((lastIncludedIndex >= 0))
+
+  pure def canAcceptSnapshot(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int): bool =
+    (((reqTerm >= currentTerm) and (lastIncludedIndex > snapshotIndex)) and (lastIncludedIndex > commitIndex))
+
+  pure def canAcceptSnapshot_ensures(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int, res: bool): bool =
+    ((res == (((reqTerm >= currentTerm) and (lastIncludedIndex > snapshotIndex)) and (lastIncludedIndex > commitIndex))))
+
+  // Nondeterministic oracle: ALL return values permitted by canAcceptSnapshot's LemmaScript contract
+  pure def canAcceptSnapshot_valid(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int): Set[bool] =
+    Set(true, false).filter(_r => canAcceptSnapshot_ensures(currentTerm, reqTerm, snapshotIndex, commitIndex, lastIncludedIndex, _r))
+
+  pure def installSnapshotSuffix_requires(snapshotIndex: int, log: List[LogEntry], lastIncludedIndex: int, lastIncludedTerm: int): bool =
+    ((snapshotIndex >= 0)) and ((lastIncludedIndex > snapshotIndex))
+
+  pure def installSnapshotSuffix_ensures(snapshotIndex: int, log: List[LogEntry], lastIncludedIndex: int, lastIncludedTerm: int, res: List[LogEntry]): bool =
+    ((((lastIncludedIndex <= (snapshotIndex + log.length())) and (log[((lastIncludedIndex - snapshotIndex) - 1)].term == lastIncludedTerm)) implies ((res.length() == ((snapshotIndex + log.length()) - lastIncludedIndex)) and res.indices().forall(i => (res[i] == log[((lastIncludedIndex - snapshotIndex) + i)]))))) and
+    ((not(((lastIncludedIndex <= (snapshotIndex + log.length())) and (log[((lastIncludedIndex - snapshotIndex) - 1)].term == lastIncludedTerm))) implies (res.length() == 0)))
+
+  pure def nextIndexOnReject_requires(currentNext: int, conflictTerm: int, conflictIndex: int): bool =
+    ((currentNext >= 1)) and ((conflictIndex >= 1))
+
+  pure def nextIndexOnReject(currentNext: int, conflictTerm: int, conflictIndex: int): int =
+    (if (((conflictTerm > 0) and (conflictIndex < currentNext))) conflictIndex else (if ((currentNext > 1)) (currentNext - 1) else 1))
+
+  pure def nextIndexOnReject_ensures(currentNext: int, conflictTerm: int, conflictIndex: int, res: int): bool =
+    ((res == (if (((conflictTerm > 0) and (conflictIndex < currentNext))) conflictIndex else (if ((currentNext > 1)) (currentNext - 1) else 1))))
+
+  // Nondeterministic oracle: ALL return values permitted by nextIndexOnReject's LemmaScript contract
+  pure def nextIndexOnReject_valid(currentNext: int, conflictTerm: int, conflictIndex: int): Set[int] =
+    Set((if (((conflictTerm > 0) and (conflictIndex < currentNext))) conflictIndex else (if ((currentNext > 1)) (currentNext - 1) else 1))).filter(_r => nextIndexOnReject_ensures(currentNext, conflictTerm, conflictIndex, _r))
+
+  pure def isJointQuorum_requires(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool): bool =
+    ((oldSize >= 1)) and ((newSize >= 1))
+
+  pure def isJointQuorum(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool): bool =
+    (isQuorum(oldVotes, oldSize) and (not(inJoint) or isQuorum(newVotes, newSize)))
+
+  pure def isJointQuorum_ensures(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool, res: bool): bool =
+    ((res == (isQuorum(oldVotes, oldSize) and (not(inJoint) or isQuorum(newVotes, newSize)))))
+
+  // Nondeterministic oracle: ALL return values permitted by isJointQuorum's LemmaScript contract
+  pure def isJointQuorum_valid(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool): Set[bool] =
+    Set(true, false).filter(_r => isJointQuorum_ensures(oldVotes, oldSize, newVotes, newSize, inJoint, _r))
+
+  pure def canStartConfigChange_requires(isLeader: bool, inJoint: bool, commitIndex: int, lastConfigIndex: int): bool =
+    ((commitIndex >= 0)) and ((lastConfigIndex >= 0))
+
+  pure def canStartConfigChange(isLeader: bool, inJoint: bool, commitIndex: int, lastConfigIndex: int): bool =
+    ((isLeader and not(inJoint)) and (commitIndex >= lastConfigIndex))
+
+  pure def canStartConfigChange_ensures(isLeader: bool, inJoint: bool, commitIndex: int, lastConfigIndex: int, res: bool): bool =
+    ((res == ((isLeader and not(inJoint)) and (commitIndex >= lastConfigIndex))))
+
+  // Nondeterministic oracle: ALL return values permitted by canStartConfigChange's LemmaScript contract
+  pure def canStartConfigChange_valid(isLeader: bool, inJoint: bool, commitIndex: int, lastConfigIndex: int): Set[bool] =
+    Set(true, false).filter(_r => canStartConfigChange_ensures(isLeader, inJoint, commitIndex, lastConfigIndex, _r))
+
+  pure def canCommitJointIndex_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool =
+    ((oldSize >= 1)) and ((newSize >= 1)) and ((currentCommit >= 0)) and ((1 <= idx)) and ((idx <= log.length()))
+
+  pure def canCommitJointIndex(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool =
+    (((idx > currentCommit) and (log[(idx - 1)].term == currentTerm)) and isJointQuorum(countReplicatedAt(oldMatchIndices, idx), oldSize, countReplicatedAt(newMatchIndices, idx), newSize, inJoint))
+
+  pure def canCommitJointIndex_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int, res: bool): bool =
+    ((res == (((idx > currentCommit) and (log[(idx - 1)].term == currentTerm)) and isJointQuorum(countReplicatedAt(oldMatchIndices, idx), oldSize, countReplicatedAt(newMatchIndices, idx), newSize, inJoint))))
+
+  // Nondeterministic oracle: ALL return values permitted by canCommitJointIndex's LemmaScript contract
+  pure def canCommitJointIndex_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): Set[bool] =
+    Set(true, false).filter(_r => canCommitJointIndex_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx, _r))
+
+  pure def computeJointCommitIndexFrom_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool =
+    ((oldSize >= 1)) and ((newSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length())) and ((currentCommit <= idx)) and ((idx <= log.length()))
+
+  pure def computeJointCommitIndexFrom_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int, res: int): bool =
+    ((currentCommit <= res)) and
+    ((res <= idx)) and
+    (((res > currentCommit) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res))) and
+    ((res + 1).to(idx).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))))
+
+  // Nondeterministic oracle: ALL return values permitted by computeJointCommitIndexFrom's LemmaScript contract
+  pure def computeJointCommitIndexFrom_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): Set[int] =
+    currentCommit.to(idx).filter(_r => computeJointCommitIndexFrom_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx, _r))
+
+  // Contract-backed selector (unique when computeJointCommitIndexFrom's contract is uniquely determining)
+  pure def computeJointCommitIndexFrom(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): int =
+    computeJointCommitIndexFrom_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx).fold(-1, (_acc, _r) => _r)
+
+  pure def computeJointCommitIndex_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): bool =
+    ((oldSize >= 1)) and ((newSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length()))
+
+  pure def computeJointCommitIndex_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, res: int): bool =
+    ((currentCommit <= res)) and
+    ((res <= log.length())) and
+    (((res > currentCommit) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res))) and
+    ((res + 1).to(log.length()).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))))
+
+  // Nondeterministic oracle: ALL return values permitted by computeJointCommitIndex's LemmaScript contract
+  pure def computeJointCommitIndex_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): Set[int] =
+    currentCommit.to(log.length()).filter(_r => computeJointCommitIndex_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, _r))
+
+  // Contract-backed selector (unique when computeJointCommitIndex's contract is uniquely determining)
+  pure def computeJointCommitIndex(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): int =
+    computeJointCommitIndex_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit).fold(-1, (_acc, _r) => _r)
+
 }

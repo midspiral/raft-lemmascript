@@ -1,0 +1,351 @@
+/**
+ * Real Multi-Node Integration Tests for `raft-lemmascript`:
+ *   1. Real `FileStorage` (fsync + atomic rename) + `InMemoryTransport` AND `HttpTransport`
+ *      (real `node:http` TCP sockets) running replicated `KVStateMachine`.
+ *   2. Leader crash (`stop()`) + durable disk reload (`FileStorage`) + re-election + catch-up.
+ *   3. Network partition + stale leader isolation + minority rejection + partition heal.
+ *   4. Automatic log compaction + `InstallSnapshot` (§7) to an empty lagging follower.
+ *   5. Live Joint-Consensus dynamic membership change (§6: {s1,s2,s3} -> {s2,s3,s4}) with
+ *      leader step-down and full KV replication to the newly joined node.
+ *   6. Persist-before-send durability ordering invariant check.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { KVStateMachine } from "../src/kv";
+import type { RaftMessage } from "../src/node";
+import { RaftServer } from "../src/server";
+import { FileStorage, MemoryStorage, type PersistedState, type RaftStorage } from "../src/storage";
+import {
+  HttpTransport,
+  InMemoryNetwork,
+  InMemoryTransport,
+  type MessageHandler,
+  type RaftTransport,
+} from "../src/transport";
+
+async function waitUntil(cond: () => boolean, label: string, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (cond()) return;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
+function findLeader(servers: RaftServer[]): RaftServer | undefined {
+  const leaders = servers.filter(s => s.isRunning && s.node.role === "leader");
+  if (leaders.length === 0) return undefined;
+  return leaders.sort((a, b) => b.node.currentTerm - a.node.currentTerm)[0];
+}
+
+test("3-node FileStorage + InMemoryTransport: election, KV replication, leader crash/reload, partition heal, snapshots (§7), and live joint-consensus membership change (§6)", async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "raft-ls-int-"));
+  const net = new InMemoryNetwork();
+  const servers = new Map<string, RaftServer>();
+  const kvs = new Map<string, KVStateMachine>();
+
+  function makeServer(id: string, peers: string[], snapshotThreshold = 0): RaftServer {
+    const kv = new KVStateMachine();
+    kvs.set(id, kv);
+    const storage = new FileStorage(path.join(workDir, `${id}.raft.json`));
+    const transport = new InMemoryTransport(id, net);
+    const srv = new RaftServer({
+      id,
+      peers,
+      storage,
+      transport,
+      stateMachine: kv,
+      tickIntervalMs: 12,
+      electionTimeoutMin: 4,
+      electionTimeoutMax: 9,
+      heartbeatInterval: 2,
+      snapshotThreshold,
+    });
+    servers.set(id, srv);
+    return srv;
+  }
+
+  try {
+    // ── Phase 1: Boot 3-node cluster with real FileStorage on disk ──
+    const s1 = makeServer("s1", ["s2", "s3"], 6);
+    const s2 = makeServer("s2", ["s1", "s3"], 6);
+    const s3 = makeServer("s3", ["s1", "s2"], 6);
+    await Promise.all([s1.start(), s2.start(), s3.start()]);
+
+    await waitUntil(() => findLeader([s1, s2, s3]) !== undefined, "initial leader election");
+    const leader1 = findLeader([s1, s2, s3])!;
+
+    // Commit 10 KV commands (triggering automatic §7 snapshot compaction on disk!)
+    for (let i = 1; i <= 10; i++) {
+      const res = await leader1.propose(JSON.stringify({ op: "set", key: `k${i}`, value: `v${i}` }));
+      assert.equal(res.ok, true, `propose k${i} failed: ${res.error}`);
+    }
+    const casOk = await leader1.propose(
+      JSON.stringify({ op: "cas", key: "k1", expected: "v1", value: "v1-updated" }),
+    );
+    assert.equal(casOk.ok, true);
+    assert.equal(casOk.result, true);
+
+    // Wait for all 3 KV state machines to converge
+    await waitUntil(
+      () => ["s1", "s2", "s3"].every(id => kvs.get(id)!.get("k10") === "v10" && kvs.get(id)!.get("k1") === "v1-updated"),
+      "all 3 nodes converge on 11 commands",
+    );
+
+    // Verify durable files exist on disk AND automatic snapshot compaction occurred!
+    for (const id of ["s1", "s2", "s3"]) {
+      assert.equal(existsSync(path.join(workDir, `${id}.raft.json`)), true);
+      assert.ok(servers.get(id)!.node.snapshotIndex >= 6, `${id} should have compacted log`);
+    }
+
+    // ── Phase 2: Crash leader, commit more writes on majority, reload crashed leader from FileStorage ──
+    const crashedId = leader1.id;
+    const survivors = [s1, s2, s3].filter(s => s.id !== crashedId);
+    await leader1.stop();
+
+    await waitUntil(() => findLeader(survivors) !== undefined, "new leader after crash");
+    const leader2 = findLeader(survivors)!;
+    assert.notEqual(leader2.id, crashedId);
+
+    for (let i = 11; i <= 18; i++) {
+      const res = await leader2.propose(JSON.stringify({ op: "set", key: `k${i}`, value: `v${i}` }));
+      assert.equal(res.ok, true);
+    }
+
+    // Reload crashed node strictly from its FileStorage file on disk (fresh KVStateMachine!)
+    const restarted = makeServer(
+      crashedId,
+      ["s1", "s2", "s3"].filter(x => x !== crashedId),
+      6,
+    );
+    await restarted.start();
+    await waitUntil(
+      () => kvs.get(crashedId)!.get("k18") === "v18" && kvs.get(crashedId)!.get("k1") === "v1-updated",
+      "restarted node catches up via InstallSnapshot + AppendEntries after FileStorage reload",
+    );
+
+    // ── Phase 3: Network partition — isolate current leader, verify minority cannot commit, heal ──
+    const allThree = ["s1", "s2", "s3"].map(id => servers.get(id)!);
+    const isolatedLeader = findLeader(allThree)!;
+    const majority = allThree.filter(s => s.id !== isolatedLeader.id);
+    net.isolate(isolatedLeader.id);
+
+    // Proposal to isolated minority leader must NOT commit
+    const staleProp = await isolatedLeader.propose(
+      JSON.stringify({ op: "set", key: "stale", value: "must-not-commit" }),
+      250,
+    );
+    assert.equal(staleProp.ok, false);
+
+    // Majority elects new leader & commits
+    await waitUntil(
+      () => {
+        const l = findLeader(majority);
+        return l !== undefined && l.node.currentTerm > isolatedLeader.node.currentTerm;
+      },
+      "majority elects new leader during partition",
+    );
+    const majLeader = findLeader(majority)!;
+    const majRes = await majLeader.propose(JSON.stringify({ op: "set", key: "after_partition", value: "yes" }));
+    assert.equal(majRes.ok, true);
+
+    // Heal partition -> stale leader steps down, overwrites uncommitted entry, converges!
+    net.heal();
+    await waitUntil(
+      () =>
+        kvs.get(isolatedLeader.id)!.get("after_partition") === "yes" &&
+        kvs.get(isolatedLeader.id)!.get("stale") === undefined &&
+        isolatedLeader.node.role === "follower",
+      "stale leader heals, overwrites uncommitted entry, and converges",
+    );
+
+    // ── Phase 4: Live Joint-Consensus Membership Change (§6): {s1,s2,s3} -> {s2,s3,s4} ──
+    const s4 = makeServer("s4", ["s1", "s2", "s3"], 6);
+    await s4.start();
+
+    const curLeader = findLeader(allThree)!;
+    const cfgRes = await curLeader.proposeConfigChange(["s2", "s3", "s4"]);
+    assert.equal(cfgRes.ok, true, `proposeConfigChange failed: ${cfgRes.reason}`);
+
+    // Wait for C_old,new -> C_new to commit and s4 to receive full snapshot + log!
+    await waitUntil(
+      () =>
+        kvs.get("s4")!.get("after_partition") === "yes" &&
+        kvs.get("s4")!.get("k18") === "v18" &&
+        !servers.get("s4")!.node.config.inJoint &&
+        servers.get("s4")!.node.config.oldMembers.join(",") === "s2,s3,s4",
+      "s4 joins via joint consensus + InstallSnapshot and commits C_new",
+    );
+
+    // Stop removed node s1 completely -> new cluster {s2, s3, s4} keeps serving writes!
+    await servers.get("s1")!.stop();
+    const newCluster = ["s2", "s3", "s4"].map(id => servers.get(id)!);
+    await waitUntil(() => findLeader(newCluster) !== undefined, "leader in C_new = {s2,s3,s4}");
+    const newLeader = findLeader(newCluster)!;
+    const postReconf = await newLeader.propose(JSON.stringify({ op: "set", key: "reconfigured", value: "ok" }));
+    assert.equal(postReconf.ok, true);
+    await waitUntil(
+      () => newCluster.every(s => kvs.get(s.id)!.get("reconfigured") === "ok"),
+      "all members of C_new apply post-reconfiguration write",
+    );
+  } finally {
+    await Promise.all([...servers.values()].map(s => s.stop()));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("persist-before-send invariant: storage.save ALWAYS completes before any outbound RPC is sent", async () => {
+  const events: string[] = [];
+  const innerStore = new MemoryStorage();
+  const net = new InMemoryNetwork();
+  const innerTransport = new InMemoryTransport("s1", net);
+
+  const trackedStorage: RaftStorage = {
+    load: () => innerStore.load(),
+    async save(state: PersistedState) {
+      events.push("save:start");
+      await new Promise(r => setTimeout(r, 5));
+      await innerStore.save(state);
+      events.push("save:done");
+    },
+  };
+  const trackedTransport: RaftTransport = {
+    id: "s1",
+    start: (h: MessageHandler) => innerTransport.start(h),
+    stop: () => innerTransport.stop(),
+    async send(msg: RaftMessage) {
+      events.push(`send:${msg.type}`);
+      await innerTransport.send(msg);
+    },
+  };
+
+  const s1 = new RaftServer({
+    id: "s1",
+    peers: ["s2", "s3"],
+    storage: trackedStorage,
+    transport: trackedTransport,
+    stateMachine: new KVStateMachine(),
+    tickIntervalMs: 10,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 1,
+  });
+
+  try {
+    await s1.start();
+    await waitUntil(() => events.some(e => e.startsWith("send:RequestVoteReq")), "s1 sends RequestVoteReq");
+    const firstSaveDone = events.indexOf("save:done");
+    const firstSend = events.findIndex(e => e.startsWith("send:"));
+    assert.ok(firstSaveDone >= 0, "expected storage.save to complete");
+    assert.ok(firstSend > firstSaveDone, `expected save:done before send, got ${JSON.stringify(events)}`);
+  } finally {
+    await s1.stop();
+  }
+});
+
+test("real HttpTransport (node:http TCP sockets) + FileStorage 3-node replicated KV cluster", async t => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "raft-ls-http-"));
+  const t1 = new HttpTransport({ id: "s1", peers: {} });
+  const t2 = new HttpTransport({ id: "s2", peers: {} });
+  const t3 = new HttpTransport({ id: "s3", peers: {} });
+
+  // Probe whether this environment permits loopback TCP listen + connect.
+  try {
+    let probed = false;
+    await t1.start(() => {
+      probed = true;
+    });
+    t1.setPeerAddress("self", t1.address);
+    await t1.send({
+      type: "RequestVoteReq",
+      term: 1,
+      from: "s1",
+      to: "self",
+      lastLogIdx: 0,
+      lastLogTerm: 0,
+    });
+    await new Promise(r => setTimeout(r, 40));
+    await t1.stop();
+    if (!probed) {
+      rmSync(workDir, { recursive: true, force: true });
+      t.skip("loopback TCP connect restricted in sandboxed environment");
+      return;
+    }
+  } catch (err) {
+    await t1.stop().catch(() => {});
+    rmSync(workDir, { recursive: true, force: true });
+    if ((err as NodeJS.ErrnoException)?.code === "EPERM" || (err as NodeJS.ErrnoException)?.code === "EACCES") {
+      t.skip("loopback TCP socket bind restricted in sandboxed environment");
+      return;
+    }
+    throw err;
+  }
+
+  const kv1 = new KVStateMachine();
+  const kv2 = new KVStateMachine();
+  const kv3 = new KVStateMachine();
+
+  const s1 = new RaftServer({
+    id: "s1",
+    peers: ["s2", "s3"],
+    storage: new FileStorage(path.join(workDir, "s1.json")),
+    transport: t1,
+    stateMachine: kv1,
+    tickIntervalMs: 20,
+    electionTimeoutMin: 5,
+    electionTimeoutMax: 10,
+    heartbeatInterval: 2,
+  });
+  const s2 = new RaftServer({
+    id: "s2",
+    peers: ["s1", "s3"],
+    storage: new FileStorage(path.join(workDir, "s2.json")),
+    transport: t2,
+    stateMachine: kv2,
+    tickIntervalMs: 20,
+    electionTimeoutMin: 5,
+    electionTimeoutMax: 10,
+    heartbeatInterval: 2,
+  });
+  const s3 = new RaftServer({
+    id: "s3",
+    peers: ["s1", "s2"],
+    storage: new FileStorage(path.join(workDir, "s3.json")),
+    transport: t3,
+    stateMachine: kv3,
+    tickIntervalMs: 20,
+    electionTimeoutMin: 5,
+    electionTimeoutMax: 10,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    await Promise.all([s1.start(), s2.start(), s3.start()]);
+    // Wire actual ephemeral TCP URLs across all 3 real HTTP servers
+    const urls: Record<string, string> = { s1: t1.address, s2: t2.address, s3: t3.address };
+    for (const tr of [t1, t2, t3]) {
+      for (const [id, url] of Object.entries(urls)) {
+        if (id !== tr.id) tr.setPeerAddress(id, url);
+      }
+    }
+
+    await waitUntil(() => findLeader([s1, s2, s3]) !== undefined, "HTTP cluster elects leader");
+    const leader = findLeader([s1, s2, s3])!;
+    const r1 = await leader.propose(JSON.stringify({ op: "set", key: "hello", value: "raft-over-http" }));
+    assert.equal(r1.ok, true);
+    const r2 = await leader.propose(JSON.stringify({ op: "set", key: "nodes", value: "3" }));
+    assert.equal(r2.ok, true);
+
+    await waitUntil(
+      () => [kv1, kv2, kv3].every(kv => kv.get("hello") === "raft-over-http" && kv.get("nodes") === "3"),
+      "all 3 HTTP nodes converge on KV writes",
+    );
+  } finally {
+    await Promise.all([s1.stop(), s2.stop(), s3.stop()]);
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
