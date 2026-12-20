@@ -12,7 +12,10 @@ Covers all four capabilities tracked on [`raft.github.io/#implementations`](http
 | **Dynamic Membership Changes (§6)** | ✅ Complete | Verified Joint Consensus ($C_{\text{old}} \to C_{\text{old,new}} \to C_{\text{new}}$) dual-quorum math (`isJointQuorum`, `canStartConfigChange`, `computeJointCommitIndex`) + [`specs/raft_membership.qnt`](specs/raft_membership.qnt) |
 | **Real Networking & Replicated KV** | ✅ Complete | Zero-dependency [`HttpTransport`](src/transport.ts) (`node:http`), [`KVStateMachine`](src/kv.ts) (`set`/`del`/`cas`), and runnable multi-process CLI ([`src/kv-cli.ts`](src/kv-cli.ts)) |
 
-New to Raft or wondering what the point of combining LemmaScript, `lemmascript-quint`, and Quint is? Start with **[TUTORIAL.md](TUTORIAL.md)** (15-minute hands-on walkthrough, zero Raft background assumed). Also see [DESIGN.md](DESIGN.md) for the four-layer architecture and trust boundary, and [RETROSPECTIVE.md](RETROSPECTIVE.md) for an honest account of what each layer actually caught.
+New to Raft or wondering what the point of combining LemmaScript, `lemmascript-quint`, and Quint is? Start with **[TUTORIAL.md](TUTORIAL.md)** (15-minute hands-on walkthrough, zero Raft background assumed). Also see:
+- **[LIMITATIONS.md](LIMITATIONS.md)** — upfront list of omitted features (§6.3 client dedup, §6.4 `ReadIndex`, Pre-Vote, chunked snapshots), storage/HTTP trade-offs, and exact verification boundaries (what is proved vs. simulated vs. only tested).
+- **[DESIGN.md](DESIGN.md)** — four-layer architecture, contract mutation table, and trust boundary.
+- **[RETROSPECTIVE.md](RETROSPECTIVE.md)** — honest account of what each layer actually caught (and missed) while building this repo.
 
 ## Two Live Demos
 
