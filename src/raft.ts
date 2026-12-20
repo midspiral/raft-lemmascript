@@ -1,0 +1,371 @@
+//@ backend dafny
+
+// ═══════════════════════════════════════════════════════════════
+// Raft — Verified Unbounded Consensus Core (Raft Paper Section 5)
+//
+// Proved in LemmaScript (Dafny) for ALL cluster sizes N >= 1,
+// ALL log lengths L >= 0, and ALL terms T >= 0; exported to Quint
+// via `lemmascript-quint`:
+//
+//   1. Log indexing, term lookup & monotonicity (`lastLogIndex`,
+//      `lastLogTerm`, `termAt`, `isTermMonotonic`).
+//   2. Unbounded Quorum & Constructive Quorum Intersection
+//      (`isQuorum`, `countVotes`, `countReplicatedAt`,
+//      `findQuorumOverlap`): proves any two majorities of ANY
+//      cluster size N >= 1 share at least one voting node.
+//   3. Election Safety & Log Up-To-Date Guard (`isLogUpToDate`,
+//      `canGrantVote`).
+//   4. Log Matching & Safe AppendEntries Reconciliation
+//      (`prevLogMatches`, `canAcceptAppend`, `findFirstConflict`,
+//      `takePrefix`, `sliceFrom`, `mergeLog`): never truncates
+//      already-matching suffixes on reordered RPCs.
+//   5. Raft Figure 8 Commit Rule (`canCommitIndex`,
+//      `computeCommitIndex`, `advanceFollowerCommit`): only
+//      commits entries from the leader's currentTerm replicated
+//      to a majority; dropping that single conjunct lets
+//      `lemmascript-quint mutate` rediscover Raft Figure 8.
+// ═══════════════════════════════════════════════════════════════
+
+export type Role = "follower" | "candidate" | "leader";
+
+export interface LogEntry {
+  term: number;
+  command: string;
+}
+
+// ── 1. Log indexing & term inspection (1-based Raft indices) ──
+
+export function lastLogIndex(log: LogEntry[]): number {
+  //@ verify
+  //@ contract 1-based index of the last log entry (0 when the log is empty).
+  //@ ensures \result === log.length
+  return log.length;
+}
+
+export function lastLogTerm(log: LogEntry[]): number {
+  //@ verify
+  //@ contract Term of the last log entry, or 0 when the log is empty.
+  //@ ensures \result === (log.length === 0 ? 0 : log[log.length - 1].term)
+  return log.length === 0 ? 0 : log[log.length - 1].term;
+}
+
+export function termAt(log: LogEntry[], index: number): number {
+  //@ verify
+  //@ contract 1-based Raft term lookup: returns 0 at sentinel index 0, the entry term when 1 <= index <= log.length, and -1 when out of range.
+  //@ ensures \result === (index === 0 ? 0 : (1 <= index && index <= log.length ? log[index - 1].term : -1))
+  if (index === 0) return 0;
+  if (1 <= index && index <= log.length) return log[index - 1].term;
+  return -1;
+}
+
+export function isTermMonotonic(log: LogEntry[]): boolean {
+  //@ verify
+  //@ contract Log term monotonicity: entry terms never decrease along the log.
+  //@ ensures \result === forall(i, 0 <= i && i + 1 < log.length ==> log[i].term <= log[i + 1].term)
+  for (let i = 0; i + 1 < log.length; i++) {
+    //@ invariant 0 <= i && i <= log.length
+    //@ invariant forall(j, 0 <= j && j < i && j + 1 < log.length ==> log[j].term <= log[j + 1].term)
+    //@ decreases log.length - i
+    if (log[i].term > log[i + 1].term) return false;
+  }
+  return true;
+}
+
+export function logsAgreeUpTo(a: LogEntry[], b: LogEntry[], len: number): boolean {
+  //@ verify
+  //@ contract Prefix agreement: two logs have identical terms and commands across the first len entries.
+  //@ requires 0 <= len && len <= a.length && len <= b.length
+  //@ ensures \result === forall(i, 0 <= i && i < len ==> a[i].term === b[i].term && a[i].command === b[i].command)
+  for (let i = 0; i < len; i++) {
+    //@ invariant 0 <= i && i <= len
+    //@ invariant forall(j, 0 <= j && j < i ==> a[j].term === b[j].term && a[j].command === b[j].command)
+    //@ decreases len - i
+    if (a[i].term !== b[i].term || a[i].command !== b[i].command) return false;
+  }
+  return true;
+}
+
+// ── 2. Unbounded quorum & constructive quorum intersection ────
+
+export function isQuorum(votes: number, clusterSize: number): boolean {
+  //@ verify
+  //@ contract Strict majority quorum predicate: true iff votes strictly exceeds half of clusterSize.
+  //@ requires clusterSize >= 1
+  //@ ensures \result === (votes * 2 > clusterSize)
+  return votes * 2 > clusterSize;
+}
+
+export function countVotes(votes: boolean[]): number {
+  //@ verify
+  //@ contract Counts granted votes in a boolean ballot vector, bounded between 0 and votes.length.
+  //@ decreases votes.length
+  //@ ensures 0 <= \result && \result <= votes.length
+  if (votes.length === 0) return 0;
+  return (votes[0] ? 1 : 0) + countVotes(votes.slice(1));
+}
+
+export function countBothVotes(a: boolean[], b: boolean[]): number {
+  //@ verify
+  //@ contract Counts nodes present in both ballot vectors; obeys the inclusion-exclusion bound countVotes(a) + countVotes(b) <= a.length + countBothVotes(a, b).
+  //@ requires a.length === b.length
+  //@ decreases a.length
+  //@ ensures 0 <= \result && \result <= a.length
+  //@ ensures countVotes(a) + countVotes(b) <= a.length + \result
+  if (a.length === 0) return 0;
+  return (a[0] && b[0] ? 1 : 0) + countBothVotes(a.slice(1), b.slice(1));
+}
+
+export function findQuorumOverlapFrom(a: boolean[], b: boolean[], idx: number): number {
+  //@ verify
+  //@ contract Leftmost overlap witness search from idx: returns the first node index voting in both quorums, or -1 if none exists at or after idx.
+  //@ requires a.length === b.length && 0 <= idx && idx <= a.length
+  //@ decreases a.length - idx
+  //@ ensures \result === -1 || (idx <= \result && \result < a.length)
+  //@ ensures \result >= 0 ==> (a[\result] && b[\result])
+  //@ ensures \result >= 0 ==> forall(i, idx <= i && i < \result ==> !(a[i] && b[i]))
+  //@ ensures \result === -1 ==> forall(i, idx <= i && i < a.length ==> !(a[i] && b[i]))
+  if (idx === a.length) return -1;
+  if (a[idx] && b[idx]) return idx;
+  return findQuorumOverlapFrom(a, b, idx + 1);
+}
+
+export function findQuorumOverlap(a: boolean[], b: boolean[]): number {
+  //@ verify
+  //@ contract Constructive Quorum Intersection (unbounded for all cluster sizes N >= 1): any two strict majorities share at least one common voter, returned as the leftmost overlapping index.
+  //@ requires a.length >= 1 && a.length === b.length
+  //@ requires isQuorum(countVotes(a), a.length) && isQuorum(countVotes(b), b.length)
+  //@ ensures 0 <= \result && \result < a.length
+  //@ ensures a[\result] && b[\result]
+  //@ ensures forall(i, 0 <= i && i < \result ==> !(a[i] && b[i]))
+  return findQuorumOverlapFrom(a, b, 0);
+}
+
+export function countReplicatedAt(matchIndices: number[], targetIndex: number): number {
+  //@ verify
+  //@ contract Counts how many nodes in matchIndices have replicated at least up to targetIndex (lowers to Quint foldl).
+  //@ decreases matchIndices.length
+  //@ ensures 0 <= \result && \result <= matchIndices.length
+  if (matchIndices.length === 0) return 0;
+  return (matchIndices[0] >= targetIndex ? 1 : 0) + countReplicatedAt(matchIndices.slice(1), targetIndex);
+}
+
+// ── 3. Election safety & log up-to-date restriction (§5.4.1) ──
+
+export function isLogUpToDate(
+  candLastTerm: number,
+  candLastIdx: number,
+  voterLastTerm: number,
+  voterLastIdx: number,
+): boolean {
+  //@ verify
+  //@ contract Raft §5.4.1 log up-to-date order: candidate's log is at least as up-to-date as voter's iff its last term is higher, or equal with at least as many entries.
+  //@ ensures \result === (candLastTerm > voterLastTerm || (candLastTerm === voterLastTerm && candLastIdx >= voterLastIdx))
+  return candLastTerm > voterLastTerm || (candLastTerm === voterLastTerm && candLastIdx >= voterLastIdx);
+}
+
+export function canGrantVote(
+  currentTerm: number,
+  votedFor: string,
+  voterLog: LogEntry[],
+  reqTerm: number,
+  candidateId: string,
+  candLastLogIdx: number,
+  candLastLogTerm: number,
+): boolean {
+  //@ verify
+  //@ contract RequestVote admission (§5.2, §5.4.1): grants a vote iff reqTerm >= currentTerm, the voter has not voted for another candidate in reqTerm, and the candidate's log is at least as up-to-date as the voter's.
+  //@ requires currentTerm >= 0 && reqTerm >= 0 && candLastLogIdx >= 0 && candLastLogTerm >= 0
+  //@ ensures \result === (reqTerm >= currentTerm && (reqTerm > currentTerm || votedFor === "" || votedFor === candidateId) && isLogUpToDate(candLastLogTerm, candLastLogIdx, lastLogTerm(voterLog), lastLogIndex(voterLog)))
+  return (
+    reqTerm >= currentTerm &&
+    (reqTerm > currentTerm || votedFor === "" || votedFor === candidateId) &&
+    isLogUpToDate(candLastLogTerm, candLastLogIdx, lastLogTerm(voterLog), lastLogIndex(voterLog))
+  );
+}
+
+// ── 4. Log matching & safe AppendEntries reconciliation (§5.3) ─
+
+export function prevLogMatches(log: LogEntry[], prevLogIndex: number, prevLogTerm: number): boolean {
+  //@ verify
+  //@ contract AppendEntries consistency check (§5.3): true iff prevLogIndex is 0 or the follower's log contains an entry at 1-based prevLogIndex with term prevLogTerm.
+  //@ requires prevLogIndex >= 0
+  //@ ensures \result === (prevLogIndex === 0 || (prevLogIndex <= log.length && log[prevLogIndex - 1].term === prevLogTerm))
+  return prevLogIndex === 0 || (prevLogIndex <= log.length && log[prevLogIndex - 1].term === prevLogTerm);
+}
+
+export function canAcceptAppend(
+  currentTerm: number,
+  reqTerm: number,
+  log: LogEntry[],
+  prevLogIndex: number,
+  prevLogTerm: number,
+): boolean {
+  //@ verify
+  //@ contract AppendEntries admission (§5.3): accepts an AppendEntries RPC iff reqTerm >= currentTerm and the follower's log matches (prevLogIndex, prevLogTerm).
+  //@ requires currentTerm >= 0 && reqTerm >= 0 && prevLogIndex >= 0
+  //@ ensures \result === (reqTerm >= currentTerm && prevLogMatches(log, prevLogIndex, prevLogTerm))
+  return reqTerm >= currentTerm && prevLogMatches(log, prevLogIndex, prevLogTerm);
+}
+
+export function findFirstConflictFrom(
+  log: LogEntry[],
+  prevLogIndex: number,
+  entries: LogEntry[],
+  offset: number,
+): number {
+  //@ verify
+  //@ contract Scans incoming AppendEntries from offset to find the first position where the follower log ends or has a conflicting term, or entries.length if all remaining entries match.
+  //@ requires 0 <= prevLogIndex && prevLogIndex <= log.length
+  //@ requires 0 <= offset && offset <= entries.length
+  //@ decreases entries.length - offset
+  //@ ensures offset <= \result && \result <= entries.length
+  //@ ensures forall(j, offset <= j && j < \result ==> prevLogIndex + j < log.length && log[prevLogIndex + j].term === entries[j].term)
+  //@ ensures \result < entries.length ==> (prevLogIndex + \result >= log.length || log[prevLogIndex + \result].term !== entries[\result].term)
+  if (offset === entries.length) return entries.length;
+  const pos = prevLogIndex + offset;
+  if (pos >= log.length || log[pos].term !== entries[offset].term) return offset;
+  return findFirstConflictFrom(log, prevLogIndex, entries, offset + 1);
+}
+
+export function findFirstConflict(
+  log: LogEntry[],
+  prevLogIndex: number,
+  entries: LogEntry[],
+): number {
+  //@ verify
+  //@ contract First divergence offset in AppendEntries (§5.3): smallest k in [0, entries.length] where log[prevLogIndex + k] is missing or has a different term, or entries.length if all incoming entries already match.
+  //@ requires 0 <= prevLogIndex && prevLogIndex <= log.length
+  //@ ensures 0 <= \result && \result <= entries.length
+  //@ ensures forall(j, 0 <= j && j < \result ==> prevLogIndex + j < log.length && log[prevLogIndex + j].term === entries[j].term)
+  //@ ensures \result < entries.length ==> (prevLogIndex + \result >= log.length || log[prevLogIndex + \result].term !== entries[\result].term)
+  return findFirstConflictFrom(log, prevLogIndex, entries, 0);
+}
+
+export function takePrefix(log: LogEntry[], count: number): LogEntry[] {
+  //@ verify
+  //@ contract Exact log prefix: returns the first count entries of log unchanged.
+  //@ requires 0 <= count && count <= log.length
+  //@ decreases count
+  //@ ensures \result.length === count
+  //@ ensures forall(i, 0 <= i && i < count ==> \result[i] === log[i])
+  if (count === 0) return [];
+  return [log[0], ...takePrefix(log.slice(1), count - 1)];
+}
+
+export function sliceFrom(entries: LogEntry[], offset: number): LogEntry[] {
+  //@ verify
+  //@ contract Exact log suffix from offset: returns entries[offset..entries.length-1] unchanged.
+  //@ requires 0 <= offset && offset <= entries.length
+  //@ decreases entries.length - offset
+  //@ ensures \result.length === entries.length - offset
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> \result[i] === entries[offset + i])
+  if (offset === entries.length) return [];
+  return [entries[offset], ...sliceFrom(entries, offset + 1)];
+}
+
+export function concatLogs(prefix: LogEntry[], suffix: LogEntry[]): LogEntry[] {
+  //@ verify
+  //@ contract Concatenates two logs while preserving every element in exact order.
+  //@ decreases prefix.length
+  //@ ensures \result.length === prefix.length + suffix.length
+  //@ ensures forall(i, 0 <= i && i < prefix.length ==> \result[i] === prefix[i])
+  //@ ensures forall(j, 0 <= j && j < suffix.length ==> \result[prefix.length + j] === suffix[j])
+  if (prefix.length === 0) return suffix;
+  return [prefix[0], ...concatLogs(prefix.slice(1), suffix)];
+}
+
+export function mergeLog(
+  log: LogEntry[],
+  prevLogIndex: number,
+  entries: LogEntry[],
+): LogEntry[] {
+  //@ verify
+  //@ contract Safe AppendEntries log reconciliation (§5.3): if all incoming entries already match the follower log, returns the full follower log untouched (never truncating a longer suffix on reordered RPCs); otherwise preserves log[0..prevLogIndex+conflict-1] and installs entries[conflict..].
+  //@ requires 0 <= prevLogIndex && prevLogIndex <= log.length
+  //@ ensures findFirstConflict(log, prevLogIndex, entries) === entries.length ==> \result.length === log.length && forall(i, 0 <= i && i < log.length ==> \result[i] === log[i])
+  //@ ensures findFirstConflict(log, prevLogIndex, entries) < entries.length ==> \result.length === prevLogIndex + entries.length
+  //@ ensures forall(i, 0 <= i && i < prevLogIndex + findFirstConflict(log, prevLogIndex, entries) ==> \result[i] === log[i])
+  //@ ensures findFirstConflict(log, prevLogIndex, entries) < entries.length ==> forall(j, findFirstConflict(log, prevLogIndex, entries) <= j && j < entries.length ==> \result[prevLogIndex + j] === entries[j])
+  const conflict = findFirstConflict(log, prevLogIndex, entries);
+  if (conflict === entries.length) {
+    return log;
+  }
+  const kept = takePrefix(log, prevLogIndex + conflict);
+  const tail = sliceFrom(entries, conflict);
+  return concatLogs(kept, tail);
+}
+
+// ── 5. Raft Figure 8 commit rule & leader commitIndex (§5.4.2) ─
+
+export function canCommitIndex(
+  log: LogEntry[],
+  matchIndices: number[],
+  clusterSize: number,
+  currentTerm: number,
+  currentCommit: number,
+  idx: number,
+): boolean {
+  //@ verify
+  //@ contract Raft §5.4.2 / Figure 8 commit guard: a leader may advance commitIndex to 1-based idx iff idx > currentCommit, the entry at idx was created in currentTerm (the Figure 8 rule), and a strict majority of the cluster has replicated idx.
+  //@ requires clusterSize >= 1 && currentCommit >= 0 && 1 <= idx && idx <= log.length
+  //@ ensures \result === (idx > currentCommit && log[idx - 1].term === currentTerm && isQuorum(countReplicatedAt(matchIndices, idx), clusterSize))
+  return (
+    idx > currentCommit &&
+    log[idx - 1].term === currentTerm &&
+    isQuorum(countReplicatedAt(matchIndices, idx), clusterSize)
+  );
+}
+
+export function computeCommitIndexFrom(
+  log: LogEntry[],
+  matchIndices: number[],
+  clusterSize: number,
+  currentTerm: number,
+  currentCommit: number,
+  idx: number,
+): number {
+  //@ verify
+  //@ contract Downward scan from idx for the highest commit-eligible index, falling back to currentCommit.
+  //@ requires clusterSize >= 1 && 0 <= currentCommit && currentCommit <= log.length
+  //@ requires currentCommit <= idx && idx <= log.length
+  //@ decreases idx - currentCommit
+  //@ ensures currentCommit <= \result && \result <= idx
+  //@ ensures \result > currentCommit ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, \result)
+  //@ ensures forall(k, \result < k && k <= idx ==> !canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))
+  if (idx === currentCommit) return currentCommit;
+  if (canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, idx)) {
+    return idx;
+  }
+  return computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, idx - 1);
+}
+
+export function computeCommitIndex(
+  log: LogEntry[],
+  matchIndices: number[],
+  clusterSize: number,
+  currentTerm: number,
+  currentCommit: number,
+): number {
+  //@ verify
+  //@ contract Leader commit advancement (§5.4.2): returns the highest log index > currentCommit satisfying canCommitIndex (current-term + majority quorum), or currentCommit if none qualifies.
+  //@ requires clusterSize >= 1 && 0 <= currentCommit && currentCommit <= log.length
+  //@ ensures currentCommit <= \result && \result <= log.length
+  //@ ensures \result > currentCommit ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, \result)
+  //@ ensures forall(k, \result < k && k <= log.length ==> !canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))
+  return computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, log.length);
+}
+
+export function advanceFollowerCommit(
+  currentCommit: number,
+  leaderCommit: number,
+  logLen: number,
+): number {
+  //@ verify
+  //@ contract Follower commit advancement (§5.3): monotonically advances commitIndex to min(leaderCommit, logLen) when leaderCommit > currentCommit.
+  //@ requires 0 <= currentCommit && currentCommit <= logLen && leaderCommit >= 0
+  //@ ensures \result === (leaderCommit > currentCommit ? (leaderCommit < logLen ? leaderCommit : logLen) : currentCommit)
+  if (leaderCommit > currentCommit) {
+    return leaderCommit < logLen ? leaderCommit : logLen;
+  }
+  return currentCommit;
+}
