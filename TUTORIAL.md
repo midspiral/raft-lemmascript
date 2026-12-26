@@ -104,7 +104,7 @@ Look at how the layers of `raft-lemmascript` fit together:
               AND `mutate` drops one emitted contract clause at a time to test if every safety guard matters
               │
               ├──▶ quint-connect MBT (test/mbt.ts + test/mbt-node.ts + test/mbt-integrated.ts)
-              │      Replays Quint traces against RaftCluster & real RaftNode (zero reconstructed RPCs)
+              │      Replays Quint traces against RaftCluster & real RaftNode (zero reconstructed RPCs in mbt-integrated.ts)
               │
               └──▶ Real runtime, conformance & negative-control tests (src/server.ts, FileStorage, HttpTransport, KVRefModel, NC-1a..NC-6)
                      Catches real async / disk / network / serialization / fault-injection bugs outside the pure math
@@ -121,7 +121,7 @@ Each layer catches a **completely different failure mode** that slips past the o
 | Introduce an **async bug in `RaftServer`** (e.g. a `propose()` queue deadlock or an old timeout canceling a reused-index waiter) | Passes (outside pure core) | Passes (outside abstract model) | Passes (sans-I/O `RaftNode` is sync) | **Catches immediately** |
 
 **That is the whole point:**
-- **LemmaScript** prevents algorithmic bugs for *all* sizes ($N = 3, 5, 51, 10{,}000$).
+- **LemmaScript** proves the specified contracts for *all* admissible inputs (any cluster size $N \ge 1$ and arbitrary log lengths).
 - **`lemmascript-quint`** prevents the classic formal-verification blind spot — **writing a weak contract that Dafny proves with `0 errors`, but that isn't strong enough to keep the distributed system safe.**
 - **`quint-connect` MBT + integration tests** keep the running TypeScript server locked to the verified design all the way down to real disk `fsync` and HTTP sockets.
 
