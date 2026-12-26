@@ -39,6 +39,11 @@ import {
 import { clonePersistedState, type ClusterConfig, type PersistedState } from "./storage-memory";
 
 export const CONFIG_CMD_PREFIX = "__raft_cfg__:";
+export const NOOP_CMD = "__raft_noop__";
+
+export function isNoOpCommand(command: string): boolean {
+  return command === NOOP_CMD;
+}
 
 export interface IndexedEntry {
   index: number;
@@ -115,11 +120,27 @@ export interface NodeReady {
 
 export interface RaftNodeOptions {
   id: string;
-  peers: string[];
+  /**
+   * Known peer IDs. Used as the initial voting cluster alongside `id` ONLY when
+   * neither `initialMembers` nor `join` is provided.
+   */
+  peers?: string[];
+  /**
+   * Explicit initial voting membership for cluster bootstrap. Pass `[]` (or set
+   * `join: true`) for nodes joining an existing cluster so they remain non-voting
+   * until a configuration entry (`C_old,new` / `C_new`) or snapshot arrives.
+   */
+  initialMembers?: string[];
+  /** Shorthand for `initialMembers: []` when spawning a node joining an existing cluster. */
+  join?: boolean;
   persisted?: PersistedState | null;
   electionTimeoutMin?: number;
   electionTimeoutMax?: number;
   heartbeatInterval?: number;
+  /** Raft §8: append a current-term no-op entry on leader election so prior-term entries commit on restart (default: true). */
+  appendNoOpOnElection?: boolean;
+  /** Automatically advance leader commitIndex inside AppendEntriesResp / InstallSnapshotResp (default: true). */
+  autoAdvanceCommit?: boolean;
   rng?: () => number;
 }
 
@@ -153,6 +174,8 @@ export class RaftNode {
   private readonly electionTimeoutMin: number;
   private readonly electionTimeoutMax: number;
   private readonly heartbeatInterval: number;
+  private readonly appendNoOpOnElection: boolean;
+  private readonly autoAdvanceCommit: boolean;
   private readonly rng: () => number;
 
   // Durable state
@@ -187,9 +210,15 @@ export class RaftNode {
     this.electionTimeoutMin = options.electionTimeoutMin ?? 10;
     this.electionTimeoutMax = options.electionTimeoutMax ?? 20;
     this.heartbeatInterval = options.heartbeatInterval ?? 3;
+    this.appendNoOpOnElection = options.appendNoOpOnElection ?? true;
+    this.autoAdvanceCommit = options.autoAdvanceCommit ?? true;
     this.rng = options.rng ?? Math.random;
 
-    const initialMembers = uniqueSorted([options.id, ...options.peers]);
+    const initialMembers = options.join
+      ? []
+      : options.initialMembers !== undefined
+        ? uniqueSorted(options.initialMembers)
+        : uniqueSorted([options.id, ...(options.peers ?? [])]);
     this.snapshotConfig = { oldMembers: initialMembers, newMembers: initialMembers, inJoint: false };
     this.config = { ...this.snapshotConfig, oldMembers: [...initialMembers], newMembers: [...initialMembers] };
 
@@ -291,17 +320,25 @@ export class RaftNode {
     this.matchIndex.clear();
   }
 
-  private initLeaderState(): void {
+  private initLeaderState(): boolean {
     this.role = "leader";
     this.leaderId = this.id;
     this.heartbeatElapsed = 0;
+    let dirty = false;
+    const prevLastIdx = this.lastLogIndex();
+    if (this.appendNoOpOnElection) {
+      // Raft §8: commit a current-term no-op on election so prior-term entries become visible after restart.
+      this.log = [...this.log, { term: this.currentTerm, command: NOOP_CMD }];
+      dirty = true;
+    }
     const lastIdx = this.lastLogIndex();
     this.nextIndex.clear();
     this.matchIndex.clear();
     for (const member of this.allConfigMembers()) {
-      this.nextIndex.set(member, lastIdx + 1);
+      this.nextIndex.set(member, member === this.id ? lastIdx + 1 : prevLastIdx + 1);
       this.matchIndex.set(member, member === this.id ? lastIdx : 0);
     }
+    return dirty;
   }
 
   private ensurePeerTracked(peer: string): void {
@@ -358,6 +395,8 @@ export class RaftNode {
   }
 
   private hasVoteQuorum(): boolean {
+    if (this.config.oldMembers.length === 0) return false;
+    if (this.config.inJoint && this.config.newMembers.length === 0) return false;
     let oldVotes = 0;
     for (const m of this.config.oldMembers) {
       if (this.votesGranted.has(m)) oldVotes += 1;
@@ -376,7 +415,8 @@ export class RaftNode {
   }
 
   private advanceLeaderCommit(messages: RaftMessage[]): boolean {
-    if (this.role !== "leader") return false;
+    if (this.role !== "leader" || this.config.oldMembers.length === 0) return false;
+    if (this.config.inJoint && this.config.newMembers.length === 0) return false;
     this.matchIndex.set(this.id, this.lastLogIndex());
 
     const relOldMatches = this.config.oldMembers.map(m =>
@@ -456,6 +496,9 @@ export class RaftNode {
   }
 
   startElection(): NodeReady {
+    if (!this.isVotingMember(this.id)) {
+      return { messages: [], committedEntries: [] };
+    }
     this.currentTerm += 1;
     this.role = "candidate";
     this.leaderId = null;
@@ -468,7 +511,14 @@ export class RaftNode {
     if (this.hasVoteQuorum()) {
       this.initLeaderState();
       messages.push(...this.broadcastAppendEntries());
-      return { persist: this.persistedSnapshot(), messages, committedEntries: [] };
+      if (this.autoAdvanceCommit) {
+        this.advanceLeaderCommit(messages);
+      }
+      return {
+        persist: this.persistedSnapshot(),
+        messages,
+        committedEntries: this.collectNewlyCommitted(),
+      };
     }
 
     const lastIdx = this.lastLogIndex();
@@ -487,6 +537,17 @@ export class RaftNode {
     return { persist: this.persistedSnapshot(), messages, committedEntries: [] };
   }
 
+  /** Explicitly run leader commit advancement (useful when `autoAdvanceCommit: false`). */
+  advanceCommit(): NodeReady {
+    const messages: RaftMessage[] = [];
+    const dirty = this.advanceLeaderCommit(messages);
+    return {
+      persist: dirty ? this.persistedSnapshot() : undefined,
+      messages,
+      committedEntries: this.collectNewlyCommitted(),
+    };
+  }
+
   // ── Public API: Client Command Proposal ──
   propose(command: string): { ok: boolean; index?: number; leaderId: string | null; ready: NodeReady } {
     if (this.role !== "leader") {
@@ -497,7 +558,9 @@ export class RaftNode {
     this.matchIndex.set(this.id, idx);
     const messages = this.broadcastAppendEntries();
     // Single-node cluster can commit immediately
-    this.advanceLeaderCommit(messages);
+    if (this.autoAdvanceCommit) {
+      this.advanceLeaderCommit(messages);
+    }
     return {
       ok: true,
       index: idx,
@@ -533,7 +596,9 @@ export class RaftNode {
     this.matchIndex.set(this.id, this.lastLogIndex());
     for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
     const messages = this.broadcastAppendEntries();
-    this.advanceLeaderCommit(messages);
+    if (this.autoAdvanceCommit) {
+      this.advanceLeaderCommit(messages);
+    }
     return {
       ok: true,
       ready: {
@@ -648,8 +713,14 @@ export class RaftNode {
     if (this.role === "candidate" && msg.term === this.currentTerm && msg.granted) {
       this.votesGranted.add(msg.from);
       if (this.hasVoteQuorum()) {
-        this.initLeaderState();
-        return { messages: this.broadcastAppendEntries(), committedEntries: [] };
+        const noopDirty = this.initLeaderState();
+        const messages = this.broadcastAppendEntries();
+        const commitDirty = this.autoAdvanceCommit ? this.advanceLeaderCommit(messages) : false;
+        return {
+          persist: noopDirty || commitDirty ? this.persistedSnapshot() : undefined,
+          messages,
+          committedEntries: this.collectNewlyCommitted(),
+        };
       }
     }
     return { messages: [], committedEntries: [] };
@@ -843,11 +914,15 @@ export class RaftNode {
 
     if (msg.success) {
       const prevMatch = this.matchIndex.get(msg.from) ?? 0;
-      if (msg.matchIdx > prevMatch) {
-        this.matchIndex.set(msg.from, msg.matchIdx);
-        this.nextIndex.set(msg.from, msg.matchIdx + 1);
+      const nextMatch = Math.max(prevMatch, msg.matchIdx);
+      this.matchIndex.set(msg.from, nextMatch);
+      const curNext = this.nextIndex.get(msg.from) ?? 1;
+      if (curNext < nextMatch + 1) {
+        this.nextIndex.set(msg.from, nextMatch + 1);
       }
-      dirty = this.advanceLeaderCommit(messages);
+      if (this.autoAdvanceCommit) {
+        dirty = this.advanceLeaderCommit(messages);
+      }
       if ((this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() && this.role === "leader") {
         messages.push(this.buildReplicationMsg(msg.from));
       }
@@ -858,7 +933,7 @@ export class RaftNode {
         minNext,
         nextIndexOnReject(curNext, msg.conflictTerm, Math.max(1, msg.conflictIndex)),
       );
-      if (backed < curNext || backed <= this.snapshotIndex) {
+      if (backed < curNext) {
         this.nextIndex.set(msg.from, backed);
         messages.push(this.buildReplicationMsg(msg.from));
       }
@@ -970,12 +1045,14 @@ export class RaftNode {
     }
     this.ensurePeerTracked(msg.from);
     const prevMatch = this.matchIndex.get(msg.from) ?? 0;
-    if (msg.matchIdx > prevMatch) {
-      this.matchIndex.set(msg.from, msg.matchIdx);
-      this.nextIndex.set(msg.from, msg.matchIdx + 1);
+    const nextMatch = Math.max(prevMatch, msg.matchIdx);
+    this.matchIndex.set(msg.from, nextMatch);
+    const curNext = this.nextIndex.get(msg.from) ?? 1;
+    if (curNext < nextMatch + 1) {
+      this.nextIndex.set(msg.from, nextMatch + 1);
     }
     const messages: RaftMessage[] = [];
-    const dirty = this.advanceLeaderCommit(messages);
+    const dirty = this.autoAdvanceCommit ? this.advanceLeaderCommit(messages) : false;
     if ((this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() && this.role === "leader") {
       messages.push(this.buildReplicationMsg(msg.from));
     }

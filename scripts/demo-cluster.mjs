@@ -32,7 +32,7 @@ function clientUrl(idx) {
   return `http://127.0.0.1:${baseClient + idx}`;
 }
 
-function startNode(idx, peerIndices) {
+function startNode(idx, peerIndices, extraFlags = []) {
   const id = `s${idx}`;
   const peersArg = peerIndices.map(p => `s${p}=${rpcUrl(p)}`).join(",");
   const dataFile = path.join(workDir, `${id}.raft.json`);
@@ -48,6 +48,7 @@ function startNode(idx, peerIndices) {
       `--peers=${peersArg}`,
       `--data=${dataFile}`,
       "--snapshot-threshold=5",
+      ...extraFlags,
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -144,8 +145,8 @@ async function run() {
   console.log(`   -> s${killedIdx} reloaded from disk WAL and caught up to after_kill="survived-sigkill"!`);
 
   // 6. Live §6 Joint-Consensus reconfiguration: {s1, s2, s3} -> {s2, s3, s4}
-  console.log("\n5. Spawning brand-new 4th OS process s4 (empty WAL) and running §6 Joint Consensus {s1,s2,s3} -> {s2,s3,s4}...");
-  startNode(4, [1, 2, 3]);
+  console.log("\n5. Spawning brand-new 4th OS process s4 (--join, empty WAL) and running §6 Joint Consensus {s1,s2,s3} -> {s2,s3,s4}...");
+  startNode(4, [1, 2, 3], ["--join"]);
   await waitUntil(() => fetchJson(`${clientUrl(4)}/status`), "s4 HTTP ready");
 
   // Register s4's TCP/HTTP peer address across all existing nodes

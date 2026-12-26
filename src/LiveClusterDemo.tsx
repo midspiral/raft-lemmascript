@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { KVStateMachine } from "./kv";
-import { decodeConfigCommand, type RaftMessage } from "./node";
+import { decodeConfigCommand, isNoOpCommand, type RaftMessage } from "./node";
 import { RaftServer } from "./server";
 import { MemoryStorage } from "./storage-memory";
 import { InMemoryNetwork, InMemoryTransport } from "./transport-memory";
@@ -11,6 +11,7 @@ interface ManagedNode {
   kv: KVStateMachine;
   server: RaftServer;
   crashed: boolean;
+  joined: boolean;
 }
 
 interface EventItem {
@@ -39,6 +40,9 @@ interface NodeView {
 }
 
 function formatConfig(cfg: { oldMembers: string[]; newMembers: string[]; inJoint: boolean }): string {
+  if (cfg.oldMembers.length === 0 && !cfg.inJoint) {
+    return "[joining]";
+  }
   if (cfg.inJoint) {
     return `JOINT [${cfg.oldMembers.join(",")}] ∩ [${cfg.newMembers.join(",")}]`;
   }
@@ -46,6 +50,9 @@ function formatConfig(cfg: { oldMembers: string[]; newMembers: string[]; inJoint
 }
 
 function shortCmd(command: string): { label: string; isConfig: boolean } {
+  if (isNoOpCommand(command)) {
+    return { label: "NOOP", isConfig: true };
+  }
   const cfg = decodeConfigCommand(command);
   if (cfg) {
     return {
@@ -127,6 +134,7 @@ export function LiveClusterDemo() {
     snapThresh = snapshotThreshold,
     net = netRef.current!,
     expectedGen = bootGenRef.current,
+    join = false,
   ) {
     const storage = existingStorage ?? new MemoryStorage();
     const kv = new KVStateMachine();
@@ -134,6 +142,7 @@ export function LiveClusterDemo() {
     const server = new RaftServer({
       id,
       peers,
+      join,
       storage,
       transport,
       stateMachine: kv,
@@ -143,7 +152,7 @@ export function LiveClusterDemo() {
       heartbeatInterval: 2,
       snapshotThreshold: snapThresh,
     });
-    const managed: ManagedNode = { id, storage, kv, server, crashed: false };
+    const managed: ManagedNode = { id, storage, kv, server, crashed: false, joined: join };
     await server.start();
     if (expectedGen !== bootGenRef.current) {
       await server.stop();
@@ -256,7 +265,7 @@ export function LiveClusterDemo() {
       pushEvent("warn", `CRASHED ${id} (volatile state wiped; durable MemoryStorage preserved with ${m.storage.saveCount} saves)`);
     } else {
       const peers = [...nodesRef.current.keys()].filter(p => p !== id);
-      await spawnNode(id, peers, m.storage, snapshotThreshold);
+      await spawnNode(id, peers, m.storage, snapshotThreshold, netRef.current!, bootGenRef.current, m.joined);
       pushEvent("ok", `RESTARTED ${id} strictly from persisted storage — catching up via AppendEntries / InstallSnapshot`);
     }
     refreshSnapshot();
@@ -287,12 +296,13 @@ export function LiveClusterDemo() {
       pushEvent("warn", "No leader elected to propose §6 configuration change.");
       return;
     }
-    // Spawn any brand-new nodes not yet in the cluster
+    // Spawn any brand-new nodes as non-voting joiners (`join: true`) so they cannot
+    // form a disjoint majority before receiving `C_old,new` / `C_new` from the leader!
     const allKnown = [...new Set([...nodesRef.current.keys(), ...targetMembers])];
     for (const id of targetMembers) {
       if (!nodesRef.current.has(id)) {
-        await spawnNode(id, allKnown.filter(p => p !== id), undefined, snapshotThreshold);
-        pushEvent("info", `Started brand-new node ${id} (empty log) ready to join via §6 Joint Consensus`);
+        await spawnNode(id, allKnown.filter(p => p !== id), undefined, snapshotThreshold, netRef.current!, bootGenRef.current, true);
+        pushEvent("info", `Started brand-new non-voting joining node ${id} (empty log) ready to join via §6 Joint Consensus`);
       }
     }
     const res = await leader.server.proposeConfigChange(targetMembers);

@@ -77,16 +77,16 @@ export function App() {
         <div>
           <h1>raft-lemmascript</h1>
           <p>
-            Verified Raft consensus in runnable TypeScript: unbounded §5/§6/§7 math proved in{" "}
-            <strong>LemmaScript (Dafny)</strong>, checked against adversarial RPCs in{" "}
-            <strong>Quint</strong>, mutation-tested for Figure 8 / §6 Split-Brain / §7 Snapshots,
+            Raft consensus in runnable TypeScript: pure §5/§6/§7 helpers proved in{" "}
+            <strong>LemmaScript (Dafny)</strong>, bounded protocols simulated in{" "}
+            <strong>Quint</strong>, contract-mutated for Figure 8 / §6 Split-Brain / §7 Snapshots,
             and running live below.
           </p>
         </div>
         <div className="badges">
           <span className="badge ok">107 Dafny VCs · 0 errors</span>
           <span className="badge ok">§5 + §6 + §7 Quint + MBT</span>
-          <span className="badge ok">18/18 safety mutations killed</span>
+          <span className="badge ok">18/26 contract mutations killed</span>
         </div>
       </header>
 

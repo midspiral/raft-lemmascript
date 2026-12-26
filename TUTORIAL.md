@@ -101,11 +101,11 @@ Look at the architecture of `raft-lemmascript`:
               │
               ▼
          specs/raft.qnt, raft_snapshot.qnt, raft_membership.qnt
-              Checks: contract ⇒ global Raft safety across concurrent nodes, crashes, partitions
-              AND `mutate` deletes one //@ ensures line at a time to test if every promise matters!
+              Simulates: contract ⇒ global Raft safety across concurrent nodes, crashes, partitions
+              AND `mutate` drops one emitted contract clause at a time to test if every safety guard matters!
               │
               ├──▶ quint-connect MBT (test/mbt.ts + test/mbt-node.ts)
-              │      Replays 4,320 Quint steps against RaftCluster & real RaftNode (0 diffs)
+              │      Replays 7,657 Quint steps against RaftCluster & real RaftNode (0 diffs)
               │
               └──▶ Real runtime & integration tests (src/server.ts, FileStorage, HttpTransport)
                      Catches real async / disk / network bugs outside the pure math
@@ -162,16 +162,16 @@ npm run quint:gen
 
 Open the generated [`src/raft.contracts.qnt`](src/raft.contracts.qnt) and search for `computeCommitIndex_valid`. You'll see that `lemmascript-quint` compiled your `//@ ensures` annotations into a **nondeterministic oracle** `Set[int]` containing *every* return value your contract permits — without duplicating any Raft logic by hand in Quint.
 
-### Step 3: Check all 3 multi-node Quint protocols & 12 non-vacuity witnesses
+### Step 3: Check all 3 multi-node Quint protocols & 18 non-vacuity observations
 
 ```sh
 npm run quint:check
 ```
 
 This checks:
-1. **`specs/raft.qnt`** (§5 Core): 3 deterministic `quint test` scenarios (including `figure8SafetyTest` and `reorderedAppendNoTruncationTest`) + 1,000 traces on `raft_abstract` (Level 0) + 1,000 traces on `raft` (Level 1) + **6 non-vacuity witnesses** confirming simulation actually reached leader elections, commits, conflict overwrites, stale-leader rejections, reordered non-truncating RPCs, and Figure 8 danger states.
-2. **`specs/raft_snapshot.qnt`** (§7 Snapshots): 1 `quint test` + 600 traces + **3 witnesses** (including `snapshotRetainedSuffixWitness` for §7 Step 6).
-3. **`specs/raft_membership.qnt`** (§6 Joint Consensus): 1 `quint test` + 600 traces + **3 witnesses** (including `newClusterLeaderWitness` showing a newly joined server `s4`/`s5` winning leadership after reconfiguration).
+1. **`specs/raft.qnt`** (§5 Core): 3 deterministic `quint test` scenarios (including `figure8SafetyTest` and `reorderedAppendNoTruncationTest`) + 1,000 traces on `raft_abstract` (Level 0) + 1,000 traces on `raft` (Level 1) + **7 enforced non-vacuity observations** confirming simulation actually reached leader elections, commits, conflict overwrites, stale-leader rejections, reordered non-truncating RPCs, and Figure 8 danger states.
+2. **`specs/raft_snapshot.qnt`** (§7 Snapshots): 1 `quint test` + 600 traces + **3 observations** (including `snapshotRetainedSuffixObs` for §7 Step 6).
+3. **`specs/raft_membership.qnt`** (§6 Joint Consensus): 2 `quint test` scenarios (`raft_membership` 3-node swap + `raft_expansion` 3→5 expansion) + 1,200 traces + **8 observations** (including mid-reconfiguration joint elections and newly joined servers winning leadership).
 
 ### Step 4: Watch `lemmascript-quint mutate` automatically rediscover all 3 famous Raft bugs
 
@@ -181,7 +181,7 @@ npm run test:mutate
 
 *(You can also run one suite at a time: `node scripts/mutate.mjs core`, `node scripts/mutate.mjs snapshot`, or `node scripts/mutate.mjs membership`.)*
 
-Without editing `src/raft.ts`, `lemmascript-quint` removes each `//@ ensures` clause and boolean conjunct one by one, regenerates `.contracts.qnt` in a temp sandbox, and asks Quint whether global Raft safety still holds. Watch for these exact lines in the output:
+Without editing `src/raft.ts`, `lemmascript-quint` removes each `//@ ensures` clause and boolean conjunct one by one from the emitted Quint contracts in a temp sandbox, and asks Quint whether global Raft safety still holds (26 clauses tested: **18 killed, 4 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error**). Watch for these exact lines in the output:
 
 ```text
 [killed] canGrantVote[0.1]        drop votedFor check                   (3-state counterexample  — Election Safety!)
@@ -192,9 +192,9 @@ Without editing `src/raft.ts`, `lemmascript-quint` removes each `//@ ensures` cl
 [killed] isJointQuorum[0.1]       drop (!inJoint || isQuorum(newVotes)) (25-state counterexample — §6 Split-Brain!)
 ```
 
-Notice what this proves: **if you—or an AI coding agent—accidentally weakened any one of those 18 clauses in `src/raft.ts`, Dafny would still say `0 errors`, and `lemmascript-quint` would catch the bug automatically with a concrete multi-node counterexample.**
+Notice what this proves: **if you—or an AI coding agent—accidentally omitted any one of those 18 guards from both the implementation and its contract in `src/raft.ts`, Dafny would still verify the weaker pair with `0 errors`, and `lemmascript-quint` would catch the protocol bug automatically with a concrete multi-node counterexample.**
 
-### Step 5: Replay 4,320 Quint steps against the real `RaftNode` code
+### Step 5: Replay 7,657 Quint steps against the real `RaftNode` code
 
 ```sh
 npm run test:mbt
@@ -202,7 +202,7 @@ npm run test:mbt
 
 This runs two `quint-connect` MBT harnesses:
 - `test/mbt.ts`: replays 60 traces (2,160 steps) against `RaftCluster` + all 4 RPC sets.
-- `test/mbt-node.ts`: replays 60 traces (2,160 steps) directly against **3 independent production `RaftNode` + `MemoryStorage` instances**, reloading durable state from storage on every `restart` action — 0 state mismatches across all 4,320 steps.
+- `test/mbt-node.ts`: replays 120 traces (5,497 steps) directly against **3 independent production `RaftNode` + `MemoryStorage` instances** (exercising real `AppendEntriesResp` successes and rejections, `advanceCommit()`, outgoing messages, `nextIndex` bounds, and durable reload on `restart`) — 0 state mismatches across all 7,657 steps.
 
 ### Step 6: Run unit + real disk/HTTP integration tests
 
@@ -210,10 +210,11 @@ This runs two `quint-connect` MBT harnesses:
 npm test
 ```
 
-Runs 8 tests covering:
+Runs 17 tests covering:
 - Constructive quorum intersection up to $N = 51$ nodes and 7-node / 250-entry commit calculations.
+- `RaftNode` edge cases: Figure 2 Step 5 commit capping, stale `AppendEntriesResp` `nextIndex` bounds + snapshot repair, non-voting joining startup, removed-leader commit broadcast, and 1-node shrink.
 - Full 3-node → 4-node `FileStorage` (disk `fsync`) lifecycle: leader crash + disk reload, network partition + stale-leader heal, automatic §7 snapshotting + `InstallSnapshot`, and live §6 joint-consensus reconfiguration.
-- Persist-before-send durability ordering (`storage.save` strictly finishes before `transport.send`).
+- Persistence durability & recovery: persist-before-send ordering, follower/leader persistence failure injection (fail-closed + retransmission + recovery), full-cluster restart recovery via §8 no-op with zero new writes, and 3→5 expansion under partition.
 - Real `HttpTransport` (`node:http` TCP sockets) 3-node KV cluster.
 
 ---

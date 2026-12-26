@@ -1,9 +1,9 @@
 # `raft-lemmascript` — Design & Verification Methodology
 
-`raft-lemmascript` is a complete, runnable TypeScript Raft implementation (Sections 5, 6, and 7 of Ongaro & Ousterhout) built on **LemmaScript**, **`lemmascript-quint`**, and **Quint**:
-- **LemmaScript (Dafny)** proves the unbounded consensus, snapshot-offset, and joint-quorum algorithms directly on runnable TypeScript for **all** cluster sizes $N \ge 1$ and **all** log lengths $L \ge 0$.
-- **`lemmascript-quint`** exports those contracts as nondeterministic Quint oracles (`*_valid`) and automatically challenges every safety guard against global Raft invariants.
-- **Sans-I/O [`RaftNode`](src/node.ts) + [`RaftServer`](src/server.ts) + [`FileStorage`](src/storage.ts) + [`HttpTransport`](src/transport.ts)** turn the verified core into a deployable multi-process Raft library locked to the Quint protocol via `quint-connect` MBT and tested under real crashes, partitions, snapshots, and membership changes.
+`raft-lemmascript` is a runnable TypeScript Raft reference implementation (Sections 5, 6, 7, plus §8 election no-op of Ongaro & Ousterhout) built on **LemmaScript**, **`lemmascript-quint`**, and **Quint**:
+- **LemmaScript (Dafny)** deductively proves the pure consensus, snapshot-offset, and joint-quorum helper functions in `src/raft.ts` for **all** cluster sizes $N \ge 1$ and **all** log lengths $L \ge 0$.
+- **`lemmascript-quint`** exports those contracts as nondeterministic Quint oracles (`*_valid`) and tests each emitted contract clause against bounded multi-node Quint protocol simulations.
+- **Sans-I/O [`RaftNode`](src/node.ts) + [`RaftServer`](src/server.ts) + [`FileStorage`](src/storage.ts) + [`HttpTransport`](src/transport.ts)** provide the runnable multi-process Raft runtime, empirically tested via `quint-connect` MBT (§5) and unit/integration tests (including persistence failure injection, full-cluster restart, §7 snapshots, and §6 membership expansion/reconfiguration).
 
 ---
 
@@ -24,28 +24,29 @@ Generated strictly by `lemmascript-quint check src/raft.ts` with zero hand-dupli
 All three specs import `src/raft.contracts.qnt` directly:
 
 1. **Core Raft §5 ([`specs/raft.qnt`](specs/raft.qnt)):**
-   - **Level 0 (`raft_abstract`):** Quorum-step Raft (`1,000 traces × 25 steps`, 0 violations, `figure8GuardedWitness` reached).
-   - **Level 1 (`raft`):** Full 9-action async RPC Raft (`3/3` `quint test` scenarios, `1,000 traces × 45 steps`, 0 violations, **6/6 witnesses**: `electedLeaderWitness`, `committedEntryWitness`, `conflictOverwriteWitness`, `staleLeaderRejectedWitness`, `reorderedAppendWitness`, `figure8GuardedWitness`).
+   - **Level 0 (`raft_abstract`):** Quorum-step Raft (`1,000 traces × 25 steps`, 0 violations, `figure8GuardedObs` observed).
+   - **Level 1 (`raft`):** Full 9-action async RPC Raft (`3/3` `quint test` scenarios, `1,000 traces × 45 steps`, 0 violations, **6/6 enforced observations**: `electedLeaderObs`, `committedEntryObs`, `conflictOverwriteObs`, `staleLeaderRejectedObs`, `reorderedAppendObs`, `figure8GuardedObs`).
 2. **Snapshots & Compaction §7 ([`specs/raft_snapshot.qnt`](specs/raft_snapshot.qnt)):**
-   - Local compaction racing with elections, suffix replication, and `InstallSnapshot` (`1/1` `quint test`, `600 traces × 30 steps`, 0 violations, **3/3 witnesses**: `compactedWitness`, `installedSnapshotWitness`, `snapshotRetainedSuffixWitness`).
+   - Local compaction racing with elections, suffix replication, and `InstallSnapshot` (`1/1` `quint test`, `600 traces × 30 steps`, 0 violations, **3/3 enforced observations**: `compactedObs`, `installedSnapshotObs`, `snapshotRetainedSuffixObs`).
 3. **Joint-Consensus Membership §6 ([`specs/raft_membership.qnt`](specs/raft_membership.qnt)):**
-   - Full $\{s_1, s_2, s_3\} \to (\{s_1, s_2, s_3\}, \{s_3, s_4, s_5\}) \to \{s_3, s_4, s_5\}$ reconfiguration (`1/1` `quint test`, `600 traces × 30 steps`, 0 violations, **3/3 witnesses**: `jointEnteredWitness`, `newConfigCommittedWitness`, `newClusterLeaderWitness`).
+   - **`raft_membership` (3-node swap):** $\{s_1, s_2, s_3\} \to (\{s_1, s_2, s_3\}, \{s_3, s_4, s_5\}) \to \{s_3, s_4, s_5\}$ with joining nodes initialized non-voting (`configMode: "joining"`) (`1/1` `quint test`, `600 traces × 30 steps`, 0 violations, **4/4 enforced observations**: `jointEnteredObs`, `jointElectionObs`, `newConfigCommittedObs`, `newClusterLeaderObs`).
+   - **`raft_expansion` (3→5 expansion):** $\{s_1, s_2, s_3\} \to (\{s_1, s_2, s_3\}, \{s_1, s_2, s_3, s_4, s_5\}) \to \{s_1, s_2, s_3, s_4, s_5\}$ covering mid-expansion joint elections and disjoint-majority safety (`1/1` `quint test`, `600 traces × 30 steps`, 0 violations, **4/4 enforced observations**: `jointEnteredObs`, `jointElectionObs`, `newConfigCommittedObs`, `expandedLeaderObs`).
 
 ### 4. Production Runtime Library, Dual MBT & Integration Tests
-- **Sans-I/O [`RaftNode`](src/node.ts):** Returns `NodeReady { persist, messages, committedEntries, installedSnapshot }`. Enforces clean separation of consensus state from I/O (like `etcd/raft`).
+- **Sans-I/O [`RaftNode`](src/node.ts):** Returns `NodeReady { persist, messages, committedEntries, installedSnapshot }`. Supports non-voting joining startup (`join: true` / `initialMembers: []`) and Raft §8 current-term leader no-ops on election.
 - **Crash-Safe [`FileStorage`](src/storage.ts):** Persists `currentTerm`, `votedFor`, `snapshotIndex`, `snapshotTerm`, `snapshotData`, `snapshotConfig`, and `log` via temp file + `fsync` + atomic `rename` + directory `fsync`.
 - **Network [`HttpTransport`](src/transport.ts) & [`InMemoryTransport`](src/transport.ts):** Zero-dependency `node:http` RPC server/client over TCP plus programmable partitionable in-memory transport.
-- **[`RaftServer`](src/server.ts) + [`KVStateMachine`](src/kv.ts) + [`src/kv-cli.ts`](src/kv-cli.ts):** Serializes all node transitions, enforces **persist-before-send** (verified directly in `test/integration.test.ts`), auto-compacts logs at configurable thresholds, and serves a real multi-process HTTP KV store.
+- **[`RaftServer`](src/server.ts) + [`KVStateMachine`](src/kv.ts) + [`src/kv-cli.ts`](src/kv-cli.ts):** Serializes all node transitions, enforces **persist-before-send**, **fails closed** on persistence errors, dispatches outbound RPCs concurrently so slow peers never block the state queue, auto-compacts logs at configurable thresholds, and serves a real multi-process HTTP KV store.
 - **Dual `quint-connect` MBT:**
   - [`test/mbt.ts`](test/mbt.ts): 60 traces / **2,160 steps** locking `RaftCluster` + RPC sets to `specs/raft.qnt`.
-  - [`test/mbt-node.ts`](test/mbt-node.ts): 60 traces / **2,160 steps** locking 3 independent `RaftNode` + `MemoryStorage` instances (reloading from storage on every `restart`) to `specs/raft.qnt`.
-- **Integration Suite ([`test/integration.test.ts`](test/integration.test.ts)):** Exercises real `FileStorage` + `HttpTransport` 3-node & 4-node KV clusters across leader crash/disk reload, network partition/heal, automatic §7 snapshot compaction + `InstallSnapshot`, live §6 joint-consensus reconfiguration (`{s1,s2,s3} -> {s2,s3,s4}`), and persist-before-send ordering.
+  - [`test/mbt-node.ts`](test/mbt-node.ts): 120 traces / **5,497 steps** locking 3 independent `RaftNode` + `MemoryStorage` instances (exercising real `AppendEntriesResp` successes/rejections, `advanceCommit()`, outgoing messages, `nextIndex` bounds, and storage reload on `restart`) to `specs/raft.qnt`.
+- **Unit & Integration Suite ([`test/raft.test.ts`](test/raft.test.ts), [`test/integration.test.ts`](test/integration.test.ts)):** 17 tests covering real `FileStorage` + `HttpTransport`, leader crash/disk reload, full-cluster restart recovery via §8 no-op, persistence failure injection, network partition/heal, automatic §7 snapshot compaction + `InstallSnapshot`, live §6 reconfiguration, and 3→5 expansion under partition.
 
 ---
 
 ## Automated Contract Mutation Findings (`npm run test:mutate`)
 
-Without modifying `src/raft.ts`, `lemmascript-quint mutate` drops each safety clause/conjunct at the Typed IR level and checks whether Raft's global safety invariants catch the weakened contract (**18 killed, 4 survived, 0 runtime errors** across all 3 specs):
+Without modifying `src/raft.ts`, `lemmascript-quint mutate` drops each safety clause/conjunct in the emitted Quint contracts (`*_valid`) and checks whether Raft's global safety invariants catch the weakened contract (**26 clauses tested: 18 killed, 4 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error** across all 3 specs; the 2 `emit-error` clauses are `findFirstConflict[0..1]` and the 2 `typecheck-error` clauses are `computeCommitIndex[0..1]`, where dropping return-range bounds removes the finite enumeration domain for `*_valid`):
 
 ### Core Raft §5 (`specs/raft.qnt` / `raft_abstract`)
 | Clause | Dropped Condition | Outcome | Bug Rediscovered |
@@ -83,5 +84,5 @@ Without modifying `src/raft.ts`, `lemmascript-quint mutate` drops each safety cl
 
 What remains outside the formal proof:
 - **Liveness & linearizable reads:** All Quint checks verify safety invariants (plus 12 reachability witnesses); leader election liveness under partial synchrony and ReadIndex/lease-read optimizations are outside this safety proof.
-- **Bounded protocol models & empirical MBT:** `src/raft.ts` is deductively proved for all $N \ge 1, L \ge 0$; Quint simulates finite cluster instances (3 nodes for §5/§7, 5 nodes for §6); `RaftCluster` and `RaftNode` are empirically locked to `specs/raft.qnt` across 120 combined traces / 4,320 steps.
+- **Bounded protocol models & empirical MBT:** Pure helper functions in `src/raft.ts` are deductively proved for all $N \ge 1, L \ge 0$; Quint simulates finite cluster instances (3 nodes for §5/§7, 5 nodes for §6 swap and 3→5 expansion); `RaftCluster` and `RaftNode` are empirically locked to `specs/raft.qnt` across 180 combined traces / 7,657 steps.
 - **OS, filesystem, and UI layers:** Node.js `fs.fsync` / kernel disk durability semantics, TCP/HTTP transport framing, `JSON.parse`/`JSON.stringify` serialization, and React DOM rendering (`src/App.tsx`) sit outside the formal proof boundary.

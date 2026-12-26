@@ -44,6 +44,10 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function hasBoolFlag(name: string): boolean {
+  return process.argv.includes(`--${name}`);
+}
+
 function intFlag(name: string, fallback?: string): number {
   const raw = flag(name, fallback);
   const val = Number(raw);
@@ -60,6 +64,13 @@ async function main() {
   const dataFile = flag("data", `.data/${id}.raft.json`);
   const snapshotThreshold = intFlag("snapshot-threshold", "50");
   const peers = parsePeers(flag("peers", ""));
+  const join = hasBoolFlag("join");
+  const initialMembersRaw = flag("initial-members", "");
+  const initialMembers = join
+    ? []
+    : initialMembersRaw
+      ? initialMembersRaw.split(",").map(s => s.trim()).filter(Boolean)
+      : undefined;
 
   const kv = new KVStateMachine();
   const storage = new FileStorage(dataFile);
@@ -67,6 +78,8 @@ async function main() {
   const raft = new RaftServer({
     id,
     peers: Object.keys(peers),
+    initialMembers,
+    join,
     storage,
     transport,
     stateMachine: kv,

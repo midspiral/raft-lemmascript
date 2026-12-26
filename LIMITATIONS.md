@@ -1,8 +1,8 @@
 # Limitations, Trust Boundary & Non-Goals
 
-`raft-lemmascript` is a **formally verified reference implementation** of core Raft (Ongaro & Ousterhout §§5, 6, 7) in TypeScript. It is real and runnable across independent OS processes over TCP/HTTP with crash-safe disk persistence—and it is **not** a drop-in production replacement for `etcd/raft` or `TiKV/raft-rs`.
+`raft-lemmascript` is a **reference implementation** of core Raft (Ongaro & Ousterhout §§5, 6, 7, plus §8 election no-op) in TypeScript combining **deductively verified pure helper functions**, **simulated Quint protocol models**, and an **empirically tested async runtime**. It is real and runnable across independent OS processes over TCP/HTTP with crash-safe disk persistence—and it is **not** a drop-in production replacement for `etcd/raft` or `TiKV/raft-rs`.
 
-This document states exactly what is **proved**, what is **only tested**, and what is **not implemented**.
+This document states exactly what is **deductively proved**, what is **simulated**, what is **empirically tested**, and what is **not implemented**.
 
 ---
 
@@ -15,7 +15,7 @@ This document states exactly what is **proved**, what is **only tested**, and wh
 | **Pre-Vote & CheckQuorum** | Dissertation §9.6 | Not implemented. | A partitioned node repeatedly increments `currentTerm` and can disrupt a healthy leader upon rejoining. |
 | **Chunked / streaming `InstallSnapshot`** | Paper §7 (Fig. 13) | Snapshot payload is sent in a single `InstallSnapshotReq` JSON message (`offset` / `done` chunking omitted). | Fine for small/medium state machines; unsuitable for multi-hundred-MB snapshots. |
 | **Leader transfer** | Dissertation §3.10 | Not implemented. | Rolling upgrades rely on normal election timeouts after stopping a leader. |
-| **Non-voting learners** | Dissertation §4.2.1 | New nodes join directly via Joint Consensus ($C_{\text{old,new}}$) and catch up via `InstallSnapshot` / `AppendEntries`. | Adding a brand-new node with a large snapshot can temporarily stall commits until it catches up. |
+| **Non-voting learners (pre-catchup phase)** | Dissertation §4.2.1 | Brand-new nodes start non-voting (`join: true` / `initialMembers: []`, so they cannot start elections before joining), and enter voting directly via Joint Consensus ($C_{\text{old,new}}$) once proposed, catching up via `InstallSnapshot` / `AppendEntries`. | No separate learner-promotion stage before entering $C_{\text{old,new}}$, so adding a node with a large snapshot can temporarily stall commits until it catches up. |
 | **Single-server membership changes** | Dissertation §4.1 | Uses full **Joint Consensus** (§6) only. | Safe for arbitrary multi-node swaps in one step, but requires two log commits ($C_{\text{old,new}}$ then $C_{\text{new}}$). |
 
 ---
@@ -30,14 +30,14 @@ This document states exactly what is **proved**, what is **only tested**, and wh
 
 ---
 
-## 3. Verification Boundaries (What Is Proved vs. What Is Tested)
+## 3. Verification Boundaries (What Is Proved vs. Simulated vs. Tested)
 
 | Component | Verification Level | What Could Still Go Wrong |
 |---|---|---|
-| **Pure consensus core** ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy)) | **Deductively proved** in Dafny (**107 VCs, 0 errors**, zero axioms) for all cluster sizes $N \ge 1$ and log lengths $L \ge 0$. | Spec-to-reality mismatch: Dafny proves the functions satisfy their written `requires`/`ensures`, not that we didn't forget a contract clause (which is why we run contract mutation testing). Also trusts LemmaScript's TS→Dafny transpiler and Dafny/Z3. |
-| **Protocol specs** ([`specs/raft.qnt`](specs/raft.qnt), [`raft_snapshot.qnt`](specs/raft_snapshot.qnt), [`raft_membership.qnt`](specs/raft_membership.qnt)) | **Randomized simulation** in Quint (`--backend=typescript`: 3,200 traces across 4 modules, 12/12 witnesses, 18/22 contract mutations killed). | **Not exhaustively model-checked with TLC yet** (requires JVM). Finite cluster bounds (3 nodes for §5/§7, 5 nodes for §6). Safety invariants only—**liveness** (progress/termination under partial synchrony) is not checked. |
-| **Sans-I/O node** ([`src/node.ts`](src/node.ts)) | **Empirically tested** via `quint-connect` MBT (`test/mbt-node.ts`: 60 traces / 2,160 steps against `specs/raft.qnt`) + unit & integration tests. | MBT currently locks §5 (`specs/raft.qnt`) to `RaftNode`. The §7 snapshot and §6 membership paths in `RaftNode` are covered by integration tests and multi-process OS demos, **not yet** by `quint-connect` MBT against `raft_snapshot.qnt` / `raft_membership.qnt`. |
-| **Async runtime, I/O & UI** ([`src/server.ts`](src/server.ts), [`src/storage.ts`](src/storage.ts), [`src/transport.ts`](src/transport.ts), [`src/kv-cli.ts`](src/kv-cli.ts), [`src/App.tsx`](src/App.tsx)) | **Integration-tested only** (`test/integration.test.ts`, `npm run demo:cluster`). | Async queue ordering, timer/timeout edge cases, `JSON.parse`/`JSON.stringify` fidelity, Node.js/OS `fsync` semantics, and HTTP error handling sit **outside** the formal proof. (In fact, an async deadlock inside `RaftServer.propose()` was caught by integration testing, not Dafny or Quint—see [RETROSPECTIVE.md](RETROSPECTIVE.md).) |
+| **Pure consensus helper functions** ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy)) | **Deductively proved** in Dafny (**107 VCs, 0 errors**, zero axioms) for all cluster sizes $N \ge 1$ and log lengths $L \ge 0$. | Proves only these pure helper functions satisfy their written `requires`/`ensures`—not the surrounding state machine or runtime. Also trusts LemmaScript's TS→Dafny transpiler and Dafny/Z3. |
+| **Protocol specs** ([`specs/raft.qnt`](specs/raft.qnt), [`raft_snapshot.qnt`](specs/raft_snapshot.qnt), [`raft_membership.qnt`](specs/raft_membership.qnt)) | **Randomized simulation** in Quint (`--backend=typescript`: 3,800 traces across 5 modules including `raft_expansion`, 18/18 enforced non-vacuity observations; mutation suite tests 26 clauses: 18 killed, 4 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error). | **Not exhaustively model-checked with TLC yet** (requires JVM). Finite cluster bounds (3 nodes for §5/§7, 5 nodes for §6 swap & 3→5 expansion). Safety invariants only—**liveness** (progress/termination under partial synchrony) is not checked. |
+| **Sans-I/O node** ([`src/node.ts`](src/node.ts)) | **Empirically tested** via `quint-connect` MBT (`test/mbt-node.ts`: 120 traces / 5,497 steps against `specs/raft.qnt`, exercising real `AppendEntriesResp` successes/rejections, `advanceCommit()`, outgoing messages, and `nextIndex` bounds) + unit & integration tests. | MBT locks §5 (`specs/raft.qnt`, without election no-ops and with explicit `advanceCommit`) to `RaftNode`. The §7 snapshot, §6 joint-consensus, and §8 election no-op paths in `RaftNode` are covered by unit/integration tests and multi-process OS demos, **not** by `quint-connect` MBT. |
+| **Async runtime, I/O & UI** ([`src/server.ts`](src/server.ts), [`src/storage.ts`](src/storage.ts), [`src/transport.ts`](src/transport.ts), [`src/kv-cli.ts`](src/kv-cli.ts), [`src/App.tsx`](src/App.tsx)) | **Empirically tested only** (`test/integration.test.ts` including persistence failure injection, fail-closed recovery, full-cluster restart, and 3→5 expansion under partition, plus `npm run demo:cluster`). | Async queue ordering, timer/timeout edge cases, `JSON.parse`/`JSON.stringify` fidelity, Node.js/OS `fsync` semantics, and HTTP error handling sit **outside** the formal proof. (Both the `RaftServer.propose()` deadlock and the fail-closed persistence gap lived here—see [RETROSPECTIVE.md](RETROSPECTIVE.md).) |
 
 ---
 

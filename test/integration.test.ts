@@ -48,7 +48,7 @@ test("3-node FileStorage + InMemoryTransport: election, KV replication, leader c
   const servers = new Map<string, RaftServer>();
   const kvs = new Map<string, KVStateMachine>();
 
-  function makeServer(id: string, peers: string[], snapshotThreshold = 0): RaftServer {
+  function makeServer(id: string, peers: string[], snapshotThreshold = 0, join = false): RaftServer {
     const kv = new KVStateMachine();
     kvs.set(id, kv);
     const storage = new FileStorage(path.join(workDir, `${id}.raft.json`));
@@ -56,6 +56,7 @@ test("3-node FileStorage + InMemoryTransport: election, KV replication, leader c
     const srv = new RaftServer({
       id,
       peers,
+      join,
       storage,
       transport,
       stateMachine: kv,
@@ -164,7 +165,7 @@ test("3-node FileStorage + InMemoryTransport: election, KV replication, leader c
     );
 
     // ── Phase 4: Live Joint-Consensus Membership Change (§6): {s1,s2,s3} -> {s2,s3,s4} ──
-    const s4 = makeServer("s4", ["s1", "s2", "s3"], 6);
+    const s4 = makeServer("s4", ["s1", "s2", "s3"], 6, true);
     await s4.start();
 
     const curLeader = findLeader(allThree)!;
@@ -302,6 +303,303 @@ test("slow/hung peer transport.send does not stall RaftServer queue for healthy 
     assert.ok(elapsed < 400, `expected commit well below 500ms hung-peer delay, took ${elapsed}ms`);
   } finally {
     await Promise.all([s1.stop(), s2.stop()]);
+  }
+});
+
+test("persistence failure injection: failed storage.save fails closed so retransmitted AppendEntries cannot acknowledge undurable entries", async () => {
+  const net = new InMemoryNetwork();
+  const s1Store = new MemoryStorage();
+  const s2Inner = new MemoryStorage();
+  let failS2Saves = false;
+  let s2SaveAttempts = 0;
+
+  const flakyS2Store: RaftStorage = {
+    load: () => s2Inner.load(),
+    async save(state: PersistedState) {
+      s2SaveAttempts += 1;
+      if (failS2Saves) {
+        throw new Error("injected disk write failure");
+      }
+      await s2Inner.save(state);
+    },
+  };
+
+  const kv1 = new KVStateMachine();
+  const kv2 = new KVStateMachine();
+  const s1 = new RaftServer({
+    id: "s1",
+    peers: ["s2", "s3"],
+    storage: s1Store,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: kv1,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+    rng: () => 0,
+  });
+  let s2Error: Error | null = null;
+  const s2 = new RaftServer({
+    id: "s2",
+    peers: ["s1", "s3"],
+    storage: flakyS2Store,
+    transport: new InMemoryTransport("s2", net),
+    stateMachine: kv2,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 15,
+    electionTimeoutMax: 15,
+    heartbeatInterval: 2,
+    rng: () => 0,
+    onError: err => {
+      s2Error = err;
+    },
+  });
+
+  try {
+    await Promise.all([s1.start(), s2.start()]);
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "s1 elected initial leader");
+    // Ensure initial election no-op committed on both nodes before injecting fault
+    const warm = await s1.propose(JSON.stringify({ op: "set", key: "warm", value: "ok" }));
+    assert.equal(warm.ok, true);
+    await waitUntil(() => kv1.get("warm") === "ok" && kv2.get("warm") === "ok", "warmup entry replicated");
+
+    // Inject disk write failure on follower s2, then propose on leader s1!
+    failS2Saves = true;
+    const attemptsBefore = s2SaveAttempts;
+    const prop = await s1.propose(JSON.stringify({ op: "set", key: "durable_only", value: "v1" }), 350);
+    assert.equal(prop.ok, false, "leader must NOT commit when follower persistence fails");
+    assert.equal(s2.isRunning, false, "follower must fail closed after storage.save rejection");
+    assert.ok(s2Error !== null, "onError should observe persistence failure");
+    assert.equal(s2SaveAttempts, attemptsBefore + 1, "retransmissions after fail-closed must not keep mutating/saving");
+
+    // Durable storage on s2 must NOT contain the failed entry
+    const persistedS2 = await s2Inner.load();
+    assert.ok(persistedS2 !== null);
+    assert.equal(
+      persistedS2.log.some(e => e.command.includes("durable_only")),
+      false,
+      "failed save must not exist in durable storage",
+    );
+
+    // Heal disk fault and restart s2 cleanly from durable storage -> leader retransmits, s2 persists & commits!
+    failS2Saves = false;
+    await s2.start();
+    await waitUntil(
+      () => kv1.get("durable_only") === "v1" && kv2.get("durable_only") === "v1",
+      "restarted s2 durably persists and applies retransmitted entry",
+    );
+  } finally {
+    await Promise.all([s1.stop(), s2.stop()]);
+  }
+});
+
+test("leader persistence failure on propose() fails closed and never transmits unsaved entries", async () => {
+  const net = new InMemoryNetwork();
+  const s1Inner = new MemoryStorage();
+  let failS1Saves = false;
+  const flakyS1Store: RaftStorage = {
+    load: () => s1Inner.load(),
+    async save(state: PersistedState) {
+      if (failS1Saves) throw new Error("leader disk full");
+      await s1Inner.save(state);
+    },
+  };
+
+  const sentFromS1: RaftMessage[] = [];
+  net.onMessage = (msg, _dropped) => {
+    if (msg.from === "s1") sentFromS1.push(msg);
+  };
+
+  const kv1 = new KVStateMachine();
+  const kv2 = new KVStateMachine();
+  const s1 = new RaftServer({
+    id: "s1",
+    peers: ["s2", "s3"],
+    storage: flakyS1Store,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: kv1,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 3,
+    heartbeatInterval: 2,
+  });
+  const s2 = new RaftServer({
+    id: "s2",
+    peers: ["s1", "s3"],
+    storage: new MemoryStorage(),
+    transport: new InMemoryTransport("s2", net),
+    stateMachine: kv2,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 15,
+    electionTimeoutMax: 20,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    await Promise.all([s1.start(), s2.start()]);
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "s1 elected leader");
+    const warm = await s1.propose(JSON.stringify({ op: "set", key: "init", value: "1" }));
+    assert.equal(warm.ok, true);
+
+    sentFromS1.length = 0;
+    failS1Saves = true;
+    const res = await s1.propose(JSON.stringify({ op: "set", key: "never_sent", value: "bad" }), 300);
+    assert.equal(res.ok, false);
+    assert.equal(s1.isRunning, false);
+    assert.ok(s1.lastError?.message.includes("leader disk full"));
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(
+      sentFromS1.some(m => m.type === "AppendEntriesReq" && m.entries.some(e => e.command.includes("never_sent"))),
+      false,
+      "unsaved entry must never be transmitted to followers",
+    );
+    assert.equal(kv2.get("never_sent"), undefined);
+  } finally {
+    await Promise.all([s1.stop(), s2.stop()]);
+  }
+});
+
+test("full-cluster restart recovery: committed entries become visible on all nodes without any new client writes (Raft §8 no-op)", async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "raft-ls-restart-"));
+  const net = new InMemoryNetwork();
+  const ids = ["s1", "s2", "s3"];
+
+  function bootAll() {
+    const kvs = new Map<string, KVStateMachine>();
+    const srvs = ids.map(id => {
+      const kv = new KVStateMachine();
+      kvs.set(id, kv);
+      return new RaftServer({
+        id,
+        peers: ids.filter(p => p !== id),
+        storage: new FileStorage(path.join(workDir, `${id}.raft.json`)),
+        transport: new InMemoryTransport(id, net),
+        stateMachine: kv,
+        tickIntervalMs: 12,
+        electionTimeoutMin: 4,
+        electionTimeoutMax: 8,
+        heartbeatInterval: 2,
+        snapshotThreshold: 0, // keep entries strictly in WAL log (snapshotIndex === 0)
+      });
+    });
+    return { srvs, kvs };
+  }
+
+  let run1 = bootAll();
+  let run2: ReturnType<typeof bootAll> | null = null;
+  try {
+    await Promise.all(run1.srvs.map(s => s.start()));
+    await waitUntil(() => findLeader(run1.srvs) !== undefined, "initial leader");
+    const l1 = findLeader(run1.srvs)!;
+    assert.equal((await l1.propose(JSON.stringify({ op: "set", key: "alpha", value: "1" }))).ok, true);
+    assert.equal((await l1.propose(JSON.stringify({ op: "set", key: "beta", value: "2" }))).ok, true);
+    await waitUntil(
+      () => ids.every(id => run1.kvs.get(id)!.get("beta") === "2"),
+      "initial writes replicated before full-cluster stop",
+    );
+
+    // Stop ALL 3 servers simultaneously (full-cluster restart!)
+    await Promise.all(run1.srvs.map(s => s.stop()));
+
+    // Boot ALL 3 servers fresh with empty KVStateMachines and send ZERO new client writes!
+    run2 = bootAll();
+    await Promise.all(run2.srvs.map(s => s.start()));
+
+    await waitUntil(
+      () =>
+        ids.every(
+          id =>
+            run2!.kvs.get(id)!.get("alpha") === "1" &&
+            run2!.kvs.get(id)!.get("beta") === "2",
+        ),
+      "all 3 nodes recover & apply previously committed writes via leader election no-op with zero new client writes",
+    );
+  } finally {
+    await Promise.all(run1.srvs.map(s => s.stop()));
+    if (run2) await Promise.all(run2.srvs.map(s => s.stop()));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("3-to-5 membership expansion with joining nodes (`join: true`) prevents split brain under partition", async () => {
+  const net = new InMemoryNetwork();
+  const servers = new Map<string, RaftServer>();
+  const kvs = new Map<string, KVStateMachine>();
+
+  function addNode(id: string, peers: string[], join: boolean): RaftServer {
+    const kv = new KVStateMachine();
+    kvs.set(id, kv);
+    const srv = new RaftServer({
+      id,
+      peers,
+      join,
+      storage: new MemoryStorage(),
+      transport: new InMemoryTransport(id, net),
+      stateMachine: kv,
+      tickIntervalMs: 12,
+      electionTimeoutMin: 3,
+      electionTimeoutMax: 7,
+      heartbeatInterval: 2,
+    });
+    servers.set(id, srv);
+    return srv;
+  }
+
+  try {
+    const s1 = addNode("s1", ["s2", "s3"], false);
+    const s2 = addNode("s2", ["s1", "s3"], false);
+    const s3 = addNode("s3", ["s1", "s2"], false);
+    // Spawn joining s4 & s5 BEFORE reconfiguration with `join: true`!
+    const s4 = addNode("s4", ["s1", "s2", "s3", "s5"], true);
+    const s5 = addNode("s5", ["s1", "s2", "s3", "s4"], true);
+
+    // Partition {s1, s2} from {s3, s4, s5} right from startup!
+    for (const a of ["s1", "s2"]) {
+      for (const b of ["s3", "s4", "s5"]) {
+        net.block(a, b);
+        net.block(b, a);
+      }
+    }
+
+    await Promise.all([s1, s2, s3, s4, s5].map(s => s.start()));
+    await waitUntil(() => findLeader([s1, s2]) !== undefined, "{s1,s2} elects leader in C_old");
+
+    // Let election timers run across {s3, s4, s5}: they MUST NOT elect a second leader!
+    for (let i = 0; i < 20; i++) {
+      assert.equal(findLeader([s3, s4, s5]), undefined, "disjoint {s3,s4,s5} must not elect a leader before C_old,new");
+      await new Promise(r => setTimeout(r, 15));
+    }
+
+    // Commit on {s1, s2}, then heal and cleanly expand to {s1, s2, s3, s4, s5}
+    const l1 = findLeader([s1, s2])!;
+    assert.equal((await l1.propose(JSON.stringify({ op: "set", key: "before_expand", value: "safe" }))).ok, true);
+
+    net.heal();
+    const cfg = await l1.proposeConfigChange(["s1", "s2", "s3", "s4", "s5"]);
+    assert.equal(cfg.ok, true, `3->5 reconfigure failed: ${cfg.reason}`);
+
+    await waitUntil(
+      () =>
+        ["s1", "s2", "s3", "s4", "s5"].every(
+          id =>
+            kvs.get(id)!.get("before_expand") === "safe" &&
+            !servers.get(id)!.node.config.inJoint &&
+            servers.get(id)!.node.config.oldMembers.length === 5,
+        ),
+      "all 5 nodes converge on C_new = {s1..s5}",
+    );
+
+    // Stop s1 and s2 -> {s3, s4, s5} is now a legitimate 3/5 majority of C_new and serves writes!
+    await Promise.all([s1.stop(), s2.stop()]);
+    await waitUntil(() => findLeader([s3, s4, s5]) !== undefined, "{s3,s4,s5} elects leader in C_new");
+    const l2 = findLeader([s3, s4, s5])!;
+    assert.equal((await l2.propose(JSON.stringify({ op: "set", key: "after_expand", value: "ok" }))).ok, true);
+    await waitUntil(
+      () => [s3, s4, s5].every(s => kvs.get(s.id)!.get("after_expand") === "ok"),
+      "{s3,s4,s5} commits and applies post-expansion write",
+    );
+  } finally {
+    await Promise.all([...servers.values()].map(s => s.stop()));
   }
 });
 

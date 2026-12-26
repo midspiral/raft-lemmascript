@@ -98,7 +98,7 @@ runSimulation({
   maxSteps: 30,
 });
 
-// 3. Joint-Consensus Dynamic Membership (§6)
+// 3. Joint-Consensus Dynamic Membership (§6): 3-node swap + 3-to-5 expansion
 execFileSync("quint", ["typecheck", "specs/raft_membership.qnt"], { stdio: "inherit", env });
 execFileSync(
   "quint",
@@ -111,8 +111,27 @@ runSimulation({
   invariant: "MembershipSafety",
   expectedObservations: [
     "jointEnteredObs",
+    "jointElectionObs",
     "newConfigCommittedObs",
     "newClusterLeaderObs",
+  ],
+  maxSamples: 600,
+  maxSteps: 30,
+});
+execFileSync(
+  "quint",
+  ["test", "specs/raft_membership.qnt", "--main=raft_expansion", "--backend=typescript", "--max-samples=20"],
+  { stdio: "inherit", env },
+);
+runSimulation({
+  spec: "specs/raft_membership.qnt",
+  main: "raft_expansion",
+  invariant: "ExpansionSafety",
+  expectedObservations: [
+    "jointEnteredObs",
+    "jointElectionObs",
+    "newConfigCommittedObs",
+    "expandedLeaderObs",
   ],
   maxSamples: 600,
   maxSteps: 30,

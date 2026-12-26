@@ -14,6 +14,7 @@
 import type { StateMachine } from "./kv";
 import {
   decodeConfigCommand,
+  isNoOpCommand,
   RaftNode,
   type NodeReady,
   type RaftMessage,
@@ -23,7 +24,12 @@ import type { RaftTransport } from "./transport-memory";
 
 export interface RaftServerOptions<R = unknown> {
   id: string;
-  peers: string[];
+  /** Known peer IDs (used as initial voting peers only when `initialMembers` and `join` are unset). */
+  peers?: string[];
+  /** Explicit initial voting membership; pass `[]` (or `join: true`) for nodes joining an existing cluster. */
+  initialMembers?: string[];
+  /** Shorthand for `initialMembers: []` when starting a node joining an existing cluster. */
+  join?: boolean;
   storage: RaftStorage;
   transport: RaftTransport;
   stateMachine: StateMachine<R>;
@@ -33,6 +39,10 @@ export interface RaftServerOptions<R = unknown> {
   heartbeatInterval?: number;
   /** Automatically compact log when suffix length reaches this threshold (0 = disabled). */
   snapshotThreshold?: number;
+  /** Raft §8: append a current-term no-op on leader election (default: true). */
+  appendNoOpOnElection?: boolean;
+  /** Optional hook invoked if the server fails closed due to a storage persistence error. */
+  onError?: (err: Error) => void;
   rng?: () => number;
 }
 
@@ -57,23 +67,30 @@ export class RaftServer<R = unknown> {
   readonly transport: RaftTransport;
   readonly stateMachine: StateMachine<R>;
 
-  private readonly peers: string[];
+  private readonly peers?: string[];
+  private readonly initialMembers?: string[];
+  private readonly join: boolean;
   private readonly tickIntervalMs: number;
   private readonly electionTimeoutMin: number;
   private readonly electionTimeoutMax: number;
   private readonly heartbeatInterval: number;
   private readonly snapshotThreshold: number;
+  private readonly appendNoOpOnElection: boolean;
+  private readonly onError?: (err: Error) => void;
   private readonly rng?: () => number;
 
   private _node: RaftNode | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private running = false;
+  private fatalError: Error | null = null;
   private pendingProposals = new Map<number, PendingProposal<R>>();
 
   constructor(options: RaftServerOptions<R>) {
     this.id = options.id;
     this.peers = options.peers;
+    this.initialMembers = options.initialMembers;
+    this.join = options.join ?? false;
     this.storage = options.storage;
     this.transport = options.transport;
     this.stateMachine = options.stateMachine;
@@ -82,6 +99,8 @@ export class RaftServer<R = unknown> {
     this.electionTimeoutMax = options.electionTimeoutMax ?? 12;
     this.heartbeatInterval = options.heartbeatInterval ?? 2;
     this.snapshotThreshold = options.snapshotThreshold ?? 0;
+    this.appendNoOpOnElection = options.appendNoOpOnElection ?? true;
+    this.onError = options.onError;
     this.rng = options.rng;
   }
 
@@ -94,6 +113,10 @@ export class RaftServer<R = unknown> {
     return this.running;
   }
 
+  get lastError(): Error | null {
+    return this.fatalError;
+  }
+
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.queue.then(fn, fn);
     this.queue = run.then(
@@ -103,36 +126,60 @@ export class RaftServer<R = unknown> {
     return run;
   }
 
+  private failureReason(fallback: string): string {
+    return this.fatalError ? `Persistence failure: ${this.fatalError.message}` : fallback;
+  }
+
+  private async failClosed(err: unknown): Promise<void> {
+    const error = err instanceof Error ? err : new Error(String(err));
+    this.fatalError = error;
+    this.running = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    const detail = `Persistence failure: ${error.message}`;
+    for (const p of this.pendingProposals.values()) {
+      clearTimeout(p.timer);
+      p.resolve({ ok: false, leaderId: null, error: detail });
+    }
+    this.pendingProposals.clear();
+    await this.transport.stop().catch(() => {});
+    this.onError?.(error);
+  }
+
   async start(): Promise<void> {
     if (this.running) return;
+    this.fatalError = null;
     const persisted = await this.storage.load();
     this._node = new RaftNode({
       id: this.id,
       peers: this.peers,
+      initialMembers: this.initialMembers,
+      join: this.join,
       persisted,
       electionTimeoutMin: this.electionTimeoutMin,
       electionTimeoutMax: this.electionTimeoutMax,
       heartbeatInterval: this.heartbeatInterval,
+      appendNoOpOnElection: this.appendNoOpOnElection,
       rng: this.rng,
     });
-    if (persisted && persisted.snapshotIndex > 0) {
-      this.stateMachine.restore(persisted.snapshotData);
-    }
+    this.stateMachine.restore(persisted && persisted.snapshotIndex > 0 ? persisted.snapshotData : "");
     this.running = true;
 
     await this.transport.start(msg => {
-      if (!this.running) return;
+      if (!this.running || this.fatalError) return;
       void this.enqueue(async () => {
-        if (!this.running || !this._node) return;
+        if (!this.running || this.fatalError || !this._node) return;
         const ready = this._node.stepMessage(msg);
         await this.processReady(ready);
       });
     });
 
     this.timer = setInterval(() => {
-      if (!this.running) return;
+      if (!this.running || this.fatalError) return;
       void this.enqueue(async () => {
-        if (!this.running || !this._node) return;
+        if (!this.running || this.fatalError || !this._node) return;
         const ready = this._node.tick();
         await this.processReady(ready);
       });
@@ -154,12 +201,18 @@ export class RaftServer<R = unknown> {
     await this.transport.stop();
   }
 
-  private async processReady(ready: NodeReady): Promise<void> {
-    if (!this._node) return;
+  private async processReady(ready: NodeReady): Promise<boolean> {
+    if (!this._node || !this.running || this.fatalError) return false;
 
-    // 1. PERSIST BEFORE SEND (Raft Figure 2 durability invariant!)
+    // 1. PERSIST BEFORE SEND (Raft Figure 2 durability invariant; fail closed on any save error!)
     if (ready.persist) {
-      await this.storage.save(ready.persist);
+      try {
+        await this.storage.save(ready.persist);
+      } catch (err) {
+        await this.failClosed(err);
+        return false;
+      }
+      if (!this.running || this.fatalError) return false;
     }
 
     // 2. Apply any installed snapshot to state machine
@@ -182,7 +235,7 @@ export class RaftServer<R = unknown> {
     for (const entry of ready.committedEntries) {
       const cfg = decodeConfigCommand(entry.command);
       let result: R | undefined;
-      if (!cfg) {
+      if (!cfg && !isNoOpCommand(entry.command)) {
         result = this.stateMachine.apply(entry.command, entry.index);
       }
       const pending = this.pendingProposals.get(entry.index);
@@ -210,23 +263,36 @@ export class RaftServer<R = unknown> {
       const snapData = this.stateMachine.snapshot();
       const compactRes = this._node.compact(this._node.lastApplied, snapData);
       if (compactRes.ok && compactRes.ready.persist) {
-        await this.storage.save(compactRes.ready.persist);
+        try {
+          await this.storage.save(compactRes.ready.persist);
+        } catch (err) {
+          await this.failClosed(err);
+          return false;
+        }
+        if (!this.running || this.fatalError) return false;
       }
     }
 
     // 5. Dispatch outbound RPCs AFTER durable persistence completes.
     // Fire concurrently without blocking the state-machine queue on slow/unreachable peers.
-    if (ready.messages.length > 0 && this.running) {
+    if (ready.messages.length > 0 && this.running && !this.fatalError) {
       for (const m of ready.messages) {
         void this.transport.send(m).catch(() => {});
       }
     }
+    return true;
   }
 
   async propose(command: string, timeoutMs = 3000): Promise<ProposeResult<R>> {
     const setup = await this.enqueue(async (): Promise<{ immediate?: ProposeResult<R>; wait?: Promise<ProposeResult<R>> }> => {
-      if (!this.running || !this._node) {
-        return { immediate: { ok: false, leaderId: null, error: "Server not running" } };
+      if (!this.running || this.fatalError || !this._node) {
+        return {
+          immediate: {
+            ok: false,
+            leaderId: null,
+            error: this.fatalError ? `Persistence failure: ${this.fatalError.message}` : "Server not running",
+          },
+        };
       }
       const res = this._node.propose(command);
       if (!res.ok || res.index === undefined) {
@@ -244,7 +310,16 @@ export class RaftServer<R = unknown> {
         this.pendingProposals.set(propIndex, { index: propIndex, term: propTerm, resolve, timer });
       });
 
-      await this.processReady(res.ready);
+      const ok = await this.processReady(res.ready);
+      if (!ok) {
+        return {
+          immediate: {
+            ok: false,
+            leaderId: null,
+            error: this.failureReason("Server stopped"),
+          },
+        };
+      }
       return { wait };
     });
 
@@ -254,27 +329,35 @@ export class RaftServer<R = unknown> {
 
   async proposeConfigChange(newMembers: string[]): Promise<{ ok: boolean; reason?: string; config?: ClusterConfig }> {
     return this.enqueue(async () => {
-      if (!this.running || !this._node) {
-        return { ok: false, reason: "Server not running" };
+      if (!this.running || this.fatalError || !this._node) {
+        return {
+          ok: false,
+          reason: this.failureReason("Server not running"),
+        };
       }
       const res = this._node.proposeConfigChange(newMembers);
       if (!res.ok) {
         return { ok: false, reason: res.reason };
       }
-      await this.processReady(res.ready);
+      const ok = await this.processReady(res.ready);
+      if (!ok) {
+        return {
+          ok: false,
+          reason: this.failureReason("Server stopped"),
+        };
+      }
       return { ok: true, config: this._node.config };
     });
   }
 
   async triggerSnapshot(): Promise<boolean> {
     return this.enqueue(async () => {
-      if (!this.running || !this._node) return false;
+      if (!this.running || this.fatalError || !this._node) return false;
       if (this._node.lastApplied <= this._node.snapshotIndex) return false;
       const snapData = this.stateMachine.snapshot();
       const res = this._node.compact(this._node.lastApplied, snapData);
       if (!res.ok) return false;
-      await this.processReady(res.ready);
-      return true;
+      return await this.processReady(res.ready);
     });
   }
 }

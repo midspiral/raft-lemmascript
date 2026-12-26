@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RaftCluster } from "../src/cluster";
-import { RaftNode } from "../src/node";
+import { isNoOpCommand, RaftNode } from "../src/node";
 import {
   computeCommitIndex,
   countVotes,
@@ -181,28 +181,42 @@ test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unve
   assert.equal(r2.committedEntries.length, 0);
 });
 
-test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex below matchIndex + 1", () => {
+test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex, and equal-matchIdx success repairs nextIndex with snapshots", () => {
   const leader = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
   leader.startElection();
-  leader.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
+  const won = leader.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
   assert.equal(leader.role, "leader");
+  // Raft §8: election appends & persists a current-term no-op at index 1 and ships it immediately
+  assert.ok(won.persist, "leader election no-op must be persisted before send");
+  assert.equal(leader.lastLogIndex(), 1);
+  assert.equal(isNoOpCommand(leader.log[0].command), true);
+  assert.ok(
+    won.messages.every(
+      m => m.type === "AppendEntriesReq" && m.prevLogIdx === 0 && m.entries.length === 1 && isNoOpCommand(m.entries[0].command),
+    ),
+  );
 
-  leader.propose("c1");
-  leader.propose("c2");
+  leader.propose("c1"); // index 2
+  leader.propose("c2"); // index 3
   leader.stepMessage({
     type: "AppendEntriesResp",
     term: 1,
     from: "s2",
     to: "s1",
     success: true,
-    matchIdx: 2,
+    matchIdx: 3,
     conflictTerm: 0,
     conflictIndex: 1,
   });
-  assert.equal(leader.matchIndex.get("s2"), 2);
-  assert.equal(leader.nextIndex.get("s2"), 3);
+  assert.equal(leader.matchIndex.get("s2"), 3);
+  assert.equal(leader.nextIndex.get("s2"), 4);
+  assert.equal(leader.commitIndex, 3);
 
-  // Delayed/stale rejection from earlier in term 1
+  // Compact leader through index 3 and append entry #4
+  assert.equal(leader.compact(3, "snap-3").ok, true);
+  leader.propose("c3"); // index 4
+
+  // Delayed/stale rejection from earlier in term 1 must not rewind nextIndex or trigger infinite retries
   const staleReject = leader.stepMessage({
     type: "AppendEntriesResp",
     term: 1,
@@ -213,8 +227,72 @@ test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex belo
     conflictTerm: 1,
     conflictIndex: 1,
   });
-  assert.equal(leader.nextIndex.get("s2"), 3);
+  assert.equal(leader.nextIndex.get("s2"), 4);
   assert.equal(staleReject.messages.length, 0);
+
+  // Even if nextIndex somehow lagged behind matchIndex + 1, a subsequent equal-matchIdx
+  // AppendEntriesResp or InstallSnapshotResp repairs nextIndex to matchIndex + 1!
+  leader.nextIndex.set("s2", 2);
+  const repairedAe = leader.stepMessage({
+    type: "AppendEntriesResp",
+    term: 1,
+    from: "s2",
+    to: "s1",
+    success: true,
+    matchIdx: 3,
+    conflictTerm: 0,
+    conflictIndex: 1,
+  });
+  assert.equal(leader.nextIndex.get("s2"), 4);
+  assert.equal(repairedAe.messages.length, 1);
+  assert.equal(repairedAe.messages[0].type, "AppendEntriesReq");
+  assert.equal(repairedAe.messages[0].prevLogIdx, 3);
+
+  leader.nextIndex.set("s2", 2);
+  const repairedSnap = leader.stepMessage({
+    type: "InstallSnapshotResp",
+    term: 1,
+    from: "s2",
+    to: "s1",
+    success: true,
+    matchIdx: 3,
+  });
+  assert.equal(leader.nextIndex.get("s2"), 4);
+  assert.equal(repairedSnap.messages.length, 1);
+  assert.equal(repairedSnap.messages[0].type, "AppendEntriesReq");
+  assert.equal(repairedSnap.messages[0].prevLogIdx, 3);
+});
+
+test("RaftNode §6: joining nodes start non-voting (preventing 3->5 expansion split brain) while answering RequestVote", () => {
+  const s4 = new RaftNode({ id: "s4", peers: ["s1", "s2", "s3", "s5"], join: true });
+  const s5 = new RaftNode({ id: "s5", peers: ["s1", "s2", "s3", "s4"], initialMembers: [] });
+
+  assert.deepEqual(s4.config.oldMembers, []);
+  assert.deepEqual(s5.config.oldMembers, []);
+
+  // Ticking or calling startElection() on a joining node must NEVER start an election!
+  for (let i = 0; i < 50; i++) {
+    assert.equal(s4.tick().messages.length, 0);
+    assert.equal(s5.tick().messages.length, 0);
+  }
+  assert.equal(s4.startElection().messages.length, 0);
+  assert.equal(s4.role, "follower");
+  assert.equal(s4.currentTerm, 0);
+
+  // Joining nodes still answer RequestVote RPCs so C_old,new candidates can gather a joint quorum
+  const rvReady = s4.stepMessage({
+    type: "RequestVoteReq",
+    term: 2,
+    from: "s2",
+    to: "s4",
+    lastLogIdx: 1,
+    lastLogTerm: 1,
+  });
+  assert.ok(rvReady.persist);
+  assert.equal(rvReady.messages.length, 1);
+  assert.equal(rvReady.messages[0].type, "RequestVoteResp");
+  assert.equal(rvReady.messages[0].granted, true);
+  assert.equal(s4.votedFor, "s2");
 });
 
 test("RaftNode §6: removed leader broadcasts committed C_new before stepping down, and 1-node shrink commits cleanly", () => {
@@ -223,33 +301,37 @@ test("RaftNode §6: removed leader broadcasts committed C_new before stepping do
   s1.startElection();
   s1.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
   assert.equal(s1.role, "leader");
+  // Index 1 is election no-op; commit index 1 first
+  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
+  assert.equal(s1.commitIndex, 1);
 
   assert.equal(s1.proposeConfigChange(["s2", "s3", "s4"]).ok, true);
-  // C_old,new at index 1 needs majority of {s1,s2,s3} (s1+s2) AND majority of {s2,s3,s4} (s2+s4)
-  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
-  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
-  // C_old,new committed -> C_new appended at index 2!
+  // C_old,new at index 2 needs majority of {s1,s2,s3} (s1+s2) AND majority of {s2,s3,s4} (s2+s4)
+  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  // C_old,new committed -> C_new appended at index 3!
   assert.equal(s1.config.inJoint, false);
   assert.deepEqual(s1.config.oldMembers, ["s2", "s3", "s4"]);
-  assert.equal(s1.lastLogIndex(), 2);
+  assert.equal(s1.lastLogIndex(), 3);
 
-  // Replicate C_new (index 2) to majority of C_new ({s2, s4})
-  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
-  const finalReady = s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  // Replicate C_new (index 3) to majority of C_new ({s2, s4})
+  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 3, conflictTerm: 0, conflictIndex: 1 });
+  const finalReady = s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 3, conflictTerm: 0, conflictIndex: 1 });
   assert.equal(s1.role, "follower");
-  assert.equal(s1.commitIndex, 2);
+  assert.equal(s1.commitIndex, 3);
   const aeNotifs = finalReady.messages.filter(m => m.type === "AppendEntriesReq");
   assert.equal(aeNotifs.length, 3);
-  assert.ok(aeNotifs.every(m => m.type === "AppendEntriesReq" && m.leaderCommit === 2));
+  assert.ok(aeNotifs.every(m => m.type === "AppendEntriesReq" && m.leaderCommit === 3));
 
   // Case B: shrinking {s1, s2, s3} -> {s1} commits C_new immediately once C_old,new commits
   const solo = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
   solo.startElection();
   solo.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
-  assert.equal(solo.proposeConfigChange(["s1"]).ok, true);
   solo.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
+  assert.equal(solo.proposeConfigChange(["s1"]).ok, true);
+  solo.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
   assert.equal(solo.config.inJoint, false);
   assert.deepEqual(solo.config.oldMembers, ["s1"]);
-  assert.equal(solo.commitIndex, 2);
+  assert.equal(solo.commitIndex, 3);
   assert.equal(solo.role, "leader");
 });
