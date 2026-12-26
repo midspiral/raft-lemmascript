@@ -11,7 +11,7 @@ export type EntryKind = "command" | "config" | "noop";
 export const VALID_ENTRY_KINDS: ReadonlySet<EntryKind> = new Set(["command", "config", "noop"]);
 
 export interface RaftLogEntry extends LogEntry {
-  kind?: EntryKind;
+  kind: EntryKind;
 }
 
 export interface ClusterConfig {
@@ -40,10 +40,29 @@ function isStringArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every(item => typeof item === "string");
 }
 
-function isValidClusterConfig(v: unknown): v is ClusterConfig {
+export function isValidClusterConfig(v: unknown): v is ClusterConfig {
   if (!v || typeof v !== "object") return false;
   const c = v as Record<string, unknown>;
   return isStringArray(c.oldMembers) && isStringArray(c.newMembers) && typeof c.inJoint === "boolean";
+}
+
+export function isValidRaftLogEntry(entry: unknown): entry is RaftLogEntry {
+  if (!entry || typeof entry !== "object") return false;
+  const e = entry as Record<string, unknown>;
+  if (typeof e.term !== "number" || !Number.isInteger(e.term) || e.term < 0) return false;
+  if (typeof e.command !== "string") return false;
+  if (typeof e.kind !== "string" || !VALID_ENTRY_KINDS.has(e.kind as EntryKind)) return false;
+  if (e.kind === "config") {
+    const rawCfg = e.command.startsWith("__raft_cfg__:") ? e.command.slice("__raft_cfg__:".length) : e.command;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawCfg);
+    } catch {
+      return false;
+    }
+    if (!isValidClusterConfig(parsed)) return false;
+  }
+  return true;
 }
 
 /**
@@ -58,7 +77,7 @@ export function validatePersistedState(raw: unknown): PersistedState {
   const s = raw as Record<string, unknown>;
   if (s.formatVersion !== WAL_FORMAT_VERSION) {
     throw new Error(
-      `Unsupported Raft WAL formatVersion (${String(s.formatVersion ?? "unversioned")}): expected ${WAL_FORMAT_VERSION}. Legacy WAL files without explicit entry kinds cannot be replayed safely.`,
+      `Unsupported Raft WAL formatVersion (${String(s.formatVersion ?? "unversioned")}): expected ${WAL_FORMAT_VERSION}. Unversioned WAL files cannot be replayed safely.`,
     );
   }
   if (typeof s.currentTerm !== "number" || !Number.isInteger(s.currentTerm) || s.currentTerm < 0) {
@@ -99,17 +118,8 @@ export function validatePersistedState(raw: unknown): PersistedState {
         `Unsupported persisted Raft log entry at offset ${i}: missing or invalid entry kind (${String(e.kind)})`,
       );
     }
-    if (e.kind === "config") {
-      const rawCfg = e.command.startsWith("__raft_cfg__:") ? e.command.slice("__raft_cfg__:".length) : e.command;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawCfg);
-      } catch {
-        throw new Error(`Corrupt persisted Raft config entry at offset ${i}: invalid JSON`);
-      }
-      if (!isValidClusterConfig(parsed)) {
-        throw new Error(`Corrupt persisted Raft config entry at offset ${i}: invalid ClusterConfig`);
-      }
+    if (!isValidRaftLogEntry(entry)) {
+      throw new Error(`Corrupt persisted Raft config entry at offset ${i}: invalid ClusterConfig JSON`);
     }
   }
   return clonePersistedState(s as unknown as PersistedState);
@@ -128,11 +138,7 @@ export function clonePersistedState(s: PersistedState): PersistedState {
       newMembers: [...s.snapshotConfig.newMembers],
       inJoint: s.snapshotConfig.inJoint,
     },
-    log: s.log.map(e =>
-      e.kind !== undefined
-        ? { term: e.term, command: e.command, kind: e.kind }
-        : { term: e.term, command: e.command },
-    ),
+    log: s.log.map(e => ({ term: e.term, command: e.command, kind: e.kind })),
   };
 }
 

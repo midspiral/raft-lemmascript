@@ -70,7 +70,7 @@ curl -X POST http://127.0.0.1:8001/cluster/reconfigure -d '{"members":["s2","s3"
 4. **Empirically Tested Runtime (`quint-connect` MBT + Unit & Integration Suite):**
    - `test/mbt.ts`: 60 traces / **2,160 steps** against `RaftCluster`.
    - `test/mbt-node.ts`: 120 traces / **5,497 steps** against 3 real sans-I/O `RaftNode` + `MemoryStorage` instances (exercising real `AppendEntriesResp` successes and rejections, `advanceCommit()`, outgoing messages, `nextIndex` bounds, and storage reload on `restart`).
-   - `test/raft.test.ts` & `test/integration.test.ts`: **29 unit & integration tests** covering quorum scaling ($N=1..51$), Figure 8, Figure 2 Step 5, `FileStorage` + `HttpTransport` (`node:http`), persistence failure injection (fail-closed + directory `fsync` `EIO` + retransmission + recovery), WAL v2 format validation (rejecting legacy unversioned WALs), full-cluster restart recovery via §8 no-op, §7 snapshotting + empty-membership snapshot rejection, §6 3→5 expansion + leader CheckQuorum / asymmetric & 5-node partition recovery + removed-follower lease protection, custom `StateMachine` in-place restart & entry-kind isolation, and mutation CI gate enforcement.
+   - `test/raft.test.ts` & `test/integration.test.ts`: **33 unit & integration tests** covering quorum scaling ($N=1..51$), Figure 8, Figure 2 Step 5, `FileStorage` + `HttpTransport` (`node:http`), persistence failure injection (fail-closed + directory `fsync` `EIO` + retransmission + recovery), WAL v2 & mixed-version RPC validation, KV `__proto__` snapshot safety, full-cluster restart recovery via §8 no-op, §7 snapshotting + empty-membership snapshot rejection, §6 3→5 expansion + §9.6 Pre-Vote / leader CheckQuorum partition recovery + removed-follower lease protection, custom `StateMachine` in-place restart & entry-kind isolation, and mutation CI gate enforcement.
 
 ## Commands
 
@@ -79,7 +79,7 @@ npm run dev           # Interactive Raft & Figure 8 visualizer (Vite)
 npm run build         # Typecheck + production bundle
 npm run verify:core   # Dafny verification of pure helpers in src/raft.ts (107 VCs, 0 errors)
 npm run quint:check   # lemmascript-quint check + all 5 Quint protocol modules (§5, §7, §6) + 18 observations
-npm test              # 29 unit & integration tests (FileStorage, HttpTransport, WAL v2, CheckQuorum, §6/§7/§8)
+npm test              # 33 unit & integration tests (FileStorage, HttpTransport, WAL v2, Pre-Vote, CheckQuorum, §6/§7/§8)
 npm run test:mbt      # Dual quint-connect MBT (RaftCluster + real RaftNode, 7,657 total steps)
 npm run test:mutate   # Full 3-spec Quint contract mutation suite (26 clauses: 18 killed, 4 survived, 4 emit/typecheck)
 npm run verify:all    # Everything end-to-end

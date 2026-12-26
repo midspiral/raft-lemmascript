@@ -39,6 +39,8 @@ export interface RaftServerOptions<R = unknown> {
   snapshotThreshold?: number;
   /** Raft §8: append a current-term no-op on leader election (default: true). */
   appendNoOpOnElection?: boolean;
+  /** Raft §9.6: require Pre-Vote before incrementing term on election timeout (default: true). */
+  preVote?: boolean;
   /** Optional hook invoked if the server fails closed due to a storage persistence error. */
   onError?: (err: Error) => void;
   rng?: () => number;
@@ -74,6 +76,7 @@ export class RaftServer<R = unknown> {
   private readonly heartbeatInterval: number;
   private readonly snapshotThreshold: number;
   private readonly appendNoOpOnElection: boolean;
+  private readonly preVote: boolean;
   private readonly onError?: (err: Error) => void;
   private readonly rng?: () => number;
 
@@ -101,6 +104,7 @@ export class RaftServer<R = unknown> {
     this.heartbeatInterval = options.heartbeatInterval ?? 2;
     this.snapshotThreshold = options.snapshotThreshold ?? 0;
     this.appendNoOpOnElection = options.appendNoOpOnElection ?? true;
+    this.preVote = options.preVote ?? true;
     this.onError = options.onError;
     this.rng = options.rng;
   }
@@ -163,6 +167,7 @@ export class RaftServer<R = unknown> {
       electionTimeoutMax: this.electionTimeoutMax,
       heartbeatInterval: this.heartbeatInterval,
       appendNoOpOnElection: this.appendNoOpOnElection,
+      preVote: this.preVote,
       rng: this.rng,
     });
     if (!this.hasStartedOnce && typeof this.stateMachine.reset !== "function") {

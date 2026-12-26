@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RaftCluster } from "../src/cluster";
+import { KVStateMachine } from "../src/kv";
 import { entryKind, RaftNode, type RaftMessage } from "../src/node";
 import { WAL_FORMAT_VERSION, type PersistedState } from "../src/storage";
 import {
@@ -143,8 +144,8 @@ test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unve
     prevLogIdx: 0,
     prevLogTerm: 0,
     entries: [
-      { term: 1, command: "A" },
-      { term: 1, command: "STALE_UNCOMMITTED" },
+      { term: 1, command: "A", kind: "command" },
+      { term: 1, command: "STALE_UNCOMMITTED", kind: "command" },
     ],
     leaderCommit: 1,
   });
@@ -158,7 +159,7 @@ test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unve
     to: "s2",
     prevLogIdx: 0,
     prevLogTerm: 0,
-    entries: [{ term: 1, command: "A" }],
+    entries: [{ term: 1, command: "A", kind: "command" }],
     leaderCommit: 2,
   });
   assert.equal(follower.commitIndex, 1, "must not commit unverified entry #2");
@@ -175,7 +176,7 @@ test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unve
     to: "s2",
     prevLogIdx: 0,
     prevLogTerm: 0,
-    entries: [{ term: 1, command: "A" }],
+    entries: [{ term: 1, command: "A", kind: "command" }],
     leaderCommit: 2,
   });
   assert.equal(follower.commitIndex, 1, "stale pre-snapshot RPC must not commit unverified suffix entry #2");
@@ -596,4 +597,149 @@ test("mutation CI gate (scripts/mutate.mjs) enforces killed clauses and fails on
   missingClause.results.shift();
   const missingFails = verifyMutationReport("membership", missingClause, membership.expected);
   assert.ok(missingFails.some(m => m.includes("missing from mutation report")));
+});
+
+test("KVStateMachine snapshot/restore and entries() preserve __proto__ and prototype-named keys", () => {
+  const kv = new KVStateMachine();
+  kv.apply(JSON.stringify({ op: "set", key: "__proto__", value: "safe-proto-val" }), 1);
+  kv.apply(JSON.stringify({ op: "set", key: "constructor", value: "safe-ctor-val" }), 2);
+  kv.apply(JSON.stringify({ op: "set", key: "toString", value: "safe-str-val" }), 3);
+  kv.apply(JSON.stringify({ op: "set", key: "normal", value: "ok" }), 4);
+
+  const entriesObj = kv.entries();
+  assert.equal(Object.getPrototypeOf(entriesObj), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(entriesObj, "__proto__"), true);
+  assert.equal(Object.entries(entriesObj).find(([k]) => k === "__proto__")?.[1], "safe-proto-val");
+
+  const snap = kv.snapshot();
+  const restored = new KVStateMachine();
+  restored.restore(snap);
+  assert.equal(restored.get("__proto__"), "safe-proto-val");
+  assert.equal(restored.get("constructor"), "safe-ctor-val");
+  assert.equal(restored.get("toString"), "safe-str-val");
+  assert.equal(restored.get("normal"), "ok");
+  assert.equal(restored.lastAppliedIndex, 4);
+});
+
+test("RaftNode rejects mixed-version untagged AppendEntriesReq entries fail-closed", () => {
+  const joiner = new RaftNode({ id: "s4", initialMembers: [] });
+  const legacyRpc = {
+    type: "AppendEntriesReq",
+    term: 1,
+    from: "s1",
+    to: "s4",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [
+      { term: 1, command: "__raft_noop__" },
+      {
+        term: 1,
+        command: '__raft_cfg__:{"oldMembers":["s1","s2","s3"],"newMembers":["s4","s5","s6"],"inJoint":true}',
+      },
+    ],
+    leaderCommit: 2,
+  } as unknown as RaftMessage;
+
+  const ready = joiner.stepMessage(legacyRpc);
+  assert.equal(ready.persist, undefined, "incompatible RPC must not persist mutated state");
+  assert.equal(ready.committedEntries.length, 0);
+  assert.equal(joiner.currentTerm, 0, "incompatible RPC must not advance term");
+  assert.equal(joiner.leaderId, null, "incompatible RPC must not set leaderId");
+  assert.equal(joiner.log.length, 0, "incompatible RPC must not append untagged entries");
+  assert.deepEqual(joiner.config.oldMembers, []);
+  assert.equal(ready.messages.length, 1);
+  assert.equal(ready.messages[0].type, "AppendEntriesResp");
+  assert.equal(ready.messages[0].success, false);
+});
+
+test("RaftNode §9.6 Pre-Vote prevents asymmetric election starvation when incoming traffic to A is dropped", () => {
+  const makeRng = (seed: number) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  };
+
+  // Match the exact adversarial timeouts: A has short 3-4 tick timeout, B & C have 6-12 ticks.
+  const nodes = new Map<string, RaftNode>([
+    [
+      "A",
+      new RaftNode({
+        id: "A",
+        initialMembers: ["A", "B", "C"],
+        electionTimeoutMin: 3,
+        electionTimeoutMax: 4,
+        heartbeatInterval: 2,
+        rng: makeRng(7),
+      }),
+    ],
+    [
+      "B",
+      new RaftNode({
+        id: "B",
+        initialMembers: ["A", "B", "C"],
+        electionTimeoutMin: 6,
+        electionTimeoutMax: 12,
+        heartbeatInterval: 2,
+        rng: makeRng(19),
+      }),
+    ],
+    [
+      "C",
+      new RaftNode({
+        id: "C",
+        initialMembers: ["A", "B", "C"],
+        electionTimeoutMin: 6,
+        electionTimeoutMax: 12,
+        heartbeatInterval: 2,
+        rng: makeRng(43),
+      }),
+    ],
+  ]);
+
+  let realVoteGrantsToA = 0;
+  let leaderElectedTick = -1;
+  let termAtTick50 = -1;
+
+  for (let tick = 1; tick <= 500; tick++) {
+    const q: RaftMessage[] = [];
+    for (const n of nodes.values()) {
+      q.push(...n.tick().messages);
+    }
+    while (q.length > 0) {
+      const m = q.shift()!;
+      // Drop ALL incoming traffic to A; A->B, A->C, and B<->C remain healthy.
+      if (m.to === "A") continue;
+      const ready = nodes.get(m.to)!.stepMessage(m);
+      if (
+        m.type === "RequestVoteReq" &&
+        m.from === "A" &&
+        ready.messages[0]?.type === "RequestVoteResp" &&
+        ready.messages[0].granted
+      ) {
+        realVoteGrantsToA += 1;
+      }
+      q.push(...ready.messages);
+    }
+    if (leaderElectedTick < 0 && ["B", "C"].some(id => nodes.get(id)!.role === "leader")) {
+      leaderElectedTick = tick;
+    }
+    if (tick === 50) {
+      const l = ["B", "C"].find(id => nodes.get(id)!.role === "leader");
+      assert.ok(l, "expected {B,C} to already have a leader by tick 50");
+      termAtTick50 = nodes.get(l)!.currentTerm;
+    }
+  }
+
+  assert.equal(realVoteGrantsToA, 0, "A must never win Pre-Vote or obtain real vote grants when incoming links are dead");
+  assert.equal(nodes.get("A")!.currentTerm, 0, "isolated A must not inflate its term under Pre-Vote");
+  assert.ok(leaderElectedTick > 0 && leaderElectedTick < 40, `expected {B,C} to elect a leader quickly, got tick ${leaderElectedTick}`);
+  const leaders = ["B", "C"].filter(id => nodes.get(id)!.role === "leader");
+  assert.equal(leaders.length, 1, "{B,C} must maintain a stable leader");
+  assert.equal(
+    nodes.get(leaders[0])!.currentTerm,
+    termAtTick50,
+    "{B,C} leader term must remain completely stable from tick 50 to tick 500 with zero disruption from A",
+  );
 });

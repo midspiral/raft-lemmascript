@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { KVStateMachine } from "./kv";
 import { decodeEntryConfig, entryKind, type RaftMessage } from "./node";
+import { isJointQuorum } from "./raft";
 import { RaftServer } from "./server";
 import { MemoryStorage, type RaftLogEntry } from "./storage-memory";
 import { InMemoryNetwork, InMemoryTransport } from "./transport-memory";
@@ -247,6 +248,41 @@ export function LiveClusterDemo() {
     return running.sort((a, b) => b.server.node.currentTerm - a.server.node.currentTerm)[0];
   }
 
+  function hasOnlineVotingQuorum(): boolean {
+    const net = netRef.current;
+    const all = [...nodesRef.current.values()];
+    const active = all.filter(m => !m.crashed && m.server.isRunning);
+    const refNode =
+      currentLeader() ??
+      active
+        .filter(m => m.server.node.config.oldMembers.length > 0)
+        .sort((a, b) => b.server.node.lastConfigIndex - a.server.node.lastConfigIndex)[0];
+    const cfg = refNode?.server.node.config ?? {
+      oldMembers: ["s1", "s2", "s3"],
+      newMembers: ["s1", "s2", "s3"],
+      inJoint: false,
+    };
+    if (cfg.oldMembers.length === 0) return false;
+    const reachable = new Set(
+      all
+        .filter(m => !m.crashed && m.server.isRunning && !(net?.isIsolated(m.id) ?? false))
+        .map(m => m.id),
+    );
+    const oldOnline = cfg.oldMembers.filter(id => reachable.has(id)).length;
+    const newOnline = cfg.newMembers.filter(id => reachable.has(id)).length;
+    return isJointQuorum(oldOnline, cfg.oldMembers.length, newOnline, cfg.newMembers.length, cfg.inJoint);
+  }
+
+  function maxSnapshotIndex(): number {
+    let maxSnap = 0;
+    for (const m of nodesRef.current.values()) {
+      if (!m.crashed && m.server.isRunning) {
+        maxSnap = Math.max(maxSnap, m.server.node.snapshotIndex);
+      }
+    }
+    return maxSnap;
+  }
+
   async function submitKV(op: "set" | "del", k = keyInput.trim(), v = valInput.trim(), targetId?: string) {
     if (!k) return;
     const target = targetId ? nodesRef.current.get(targetId) : currentLeader();
@@ -266,6 +302,10 @@ export function LiveClusterDemo() {
           : `Committed #${res.index} on ${target.id.toUpperCase()}: deleted "${k}".`;
       pushEvent("ok", msg);
       setFlash({ kind: "ok", text: msg });
+    } else if (res.error && /timed out/i.test(res.error)) {
+      const msg = `Write to ${target.id.toUpperCase()} timed out waiting for quorum — outcome unknown (still in ${target.id.toUpperCase()}'s log and may commit if quorum recovers).`;
+      pushEvent("warn", msg);
+      setFlash({ kind: "warn", text: msg });
     } else {
       const hint = res.leaderId ? ` (redirect to ${res.leaderId.toUpperCase()})` : "";
       const msg = `Write to ${target.id.toUpperCase()} rejected: ${res.error ?? "failed"}${hint}.`;
@@ -281,7 +321,8 @@ export function LiveClusterDemo() {
       setFlash({ kind: "warn", text: "Wait for a leader before running a write burst." });
       return;
     }
-    pushEvent("info", `Writing 6 keys to ${leader.id.toUpperCase()} to trigger §7 log compaction...`);
+    const beforeSnap = maxSnapshotIndex();
+    pushEvent("info", `Writing 6 keys to ${leader.id.toUpperCase()}...`);
     let committed = 0;
     for (let i = 0; i < 6; i++) {
       const n = burstSeqRef.current++;
@@ -290,12 +331,21 @@ export function LiveClusterDemo() {
       const res = await l.server.propose(JSON.stringify({ op: "set", key: `k${n}`, value: `v${n}` }), 1400);
       if (res.ok) committed += 1;
     }
-    const msg =
-      snapshotThreshold > 0
-        ? `Committed ${committed} writes—nodes compacted older log entries into a blue SNAP snapshot.`
-        : `Committed ${committed} writes (auto-snapshot is off).`;
-    pushEvent("ok", msg);
-    setFlash({ kind: "ok", text: msg });
+    const afterSnap = maxSnapshotIndex();
+    if (committed === 0) {
+      const msg = "No writes committed (quorum unavailable or leader stepped down).";
+      pushEvent("warn", msg);
+      setFlash({ kind: "warn", text: msg });
+    } else {
+      const msg =
+        afterSnap > beforeSnap
+          ? `Committed ${committed}/6 writes—nodes compacted entries through #${afterSnap} into a blue SNAP snapshot.`
+          : snapshotThreshold > 0
+            ? `Committed ${committed}/6 writes (snapshot threshold is ${snapshotThreshold}; write more to trigger compaction).`
+            : `Committed ${committed}/6 writes (auto-snapshot is off).`;
+      pushEvent("ok", msg);
+      setFlash({ kind: "ok", text: msg });
+    }
     refreshSnapshot();
   }
 
@@ -305,7 +355,10 @@ export function LiveClusterDemo() {
     if (!m.crashed) {
       m.crashed = true;
       await m.server.stop();
-      const msg = `Crashed ${id.toUpperCase()} (memory wiped; ${m.storage.saveCount} WAL saves preserved). Surviving majority will continue serving writes.`;
+      const quorumAlive = hasOnlineVotingQuorum();
+      const msg = quorumAlive
+        ? `Crashed ${id.toUpperCase()} (memory wiped; ${m.storage.saveCount} WAL saves preserved). Remaining online voters still form a quorum.`
+        : `Crashed ${id.toUpperCase()} (memory wiped; ${m.storage.saveCount} WAL saves preserved). Quorum lost—restart a crashed node to resume commits.`;
       pushEvent("warn", msg);
       setFlash({ kind: "warn", text: msg });
     } else {
@@ -327,7 +380,7 @@ export function LiveClusterDemo() {
       setFlash({ kind: "ok", text: msg });
     } else {
       net.isolate(id);
-      const msg = `Partitioned ${id.toUpperCase()} (all RPCs dropped). Try clicking "Write Here" on ${id.toUpperCase()} to see a minority leader refuse to commit.`;
+      const msg = `Partitioned ${id.toUpperCase()} (all RPCs dropped). Try clicking "Write Here" on ${id.toUpperCase()} to see that an isolated minority cannot commit.`;
       pushEvent("warn", msg);
       setFlash({ kind: "warn", text: msg });
     }

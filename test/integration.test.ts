@@ -236,6 +236,7 @@ test("persist-before-send invariant: storage.save ALWAYS completes before any ou
     electionTimeoutMin: 2,
     electionTimeoutMax: 2,
     heartbeatInterval: 1,
+    preVote: false,
   });
 
   try {
@@ -1013,6 +1014,63 @@ test("asymmetric partition (A->B one-way, B<->C symmetric) recovers via leader C
     );
   } finally {
     await Promise.all(servers.map(s => s.stop()));
+  }
+});
+
+test("KVStateMachine __proto__ key survives automatic snapshot compaction and restart from FileStorage", async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "raft-ls-proto-snap-"));
+  const walPath = path.join(workDir, "s1.raft.json");
+  const net = new InMemoryNetwork();
+
+  const kv1 = new KVStateMachine();
+  const s1 = new RaftServer({
+    id: "s1",
+    initialMembers: ["s1"],
+    storage: new FileStorage(walPath),
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: kv1,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+    snapshotThreshold: 3,
+  });
+
+  let s1Restarted: RaftServer | null = null;
+  try {
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "s1 elected");
+    assert.equal((await s1.propose(JSON.stringify({ op: "set", key: "__proto__", value: "proto-survived" }))).ok, true);
+    assert.equal((await s1.propose(JSON.stringify({ op: "set", key: "a", value: "1" }))).ok, true);
+    assert.equal((await s1.propose(JSON.stringify({ op: "set", key: "b", value: "2" }))).ok, true);
+    assert.ok(s1.node.snapshotIndex >= 3, "expected automatic snapshot compaction at index >= 3");
+    assert.equal(kv1.get("__proto__"), "proto-survived");
+    await s1.stop();
+
+    const kvReloaded = new KVStateMachine();
+    s1Restarted = new RaftServer({
+      id: "s1",
+      initialMembers: ["s1"],
+      storage: new FileStorage(walPath),
+      transport: new InMemoryTransport("s1", net),
+      stateMachine: kvReloaded,
+      tickIntervalMs: 12,
+      electionTimeoutMin: 2,
+      electionTimeoutMax: 2,
+      heartbeatInterval: 2,
+      snapshotThreshold: 3,
+    });
+    await s1Restarted.start();
+    // Immediately after start(), __proto__ and a come straight from the restored snapshot before log replay!
+    assert.equal(kvReloaded.get("__proto__"), "proto-survived", "__proto__ key must survive snapshot compaction & restart");
+    assert.equal(kvReloaded.get("a"), "1");
+    await waitUntil(() => s1Restarted!.node.role === "leader" && kvReloaded.get("b") === "2", "log suffix after snapshot replays on restart");
+    assert.equal(kvReloaded.get("__proto__"), "proto-survived");
+    assert.equal(kvReloaded.get("b"), "2");
+  } finally {
+    await s1.stop();
+    if (s1Restarted) await s1Restarted.stop();
+    rmSync(workDir, { recursive: true, force: true });
   }
 });
 

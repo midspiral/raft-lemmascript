@@ -31,7 +31,12 @@ export class KVStateMachine implements StateMachine<unknown> {
   entries(): Record<string, string> {
     const out: Record<string, string> = {};
     for (const k of [...this.store.keys()].sort()) {
-      out[k] = this.store.get(k)!;
+      Object.defineProperty(out, k, {
+        value: this.store.get(k)!,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -57,7 +62,8 @@ export class KVStateMachine implements StateMachine<unknown> {
   }
 
   snapshot(): string {
-    return JSON.stringify({ lastAppliedIndex: this.lastAppliedIndex, entries: this.entries() });
+    const pairs: [string, string][] = [...this.store.keys()].sort().map(k => [k, this.store.get(k)!]);
+    return JSON.stringify({ lastAppliedIndex: this.lastAppliedIndex, pairs });
   }
 
   reset(): void {
@@ -70,8 +76,16 @@ export class KVStateMachine implements StateMachine<unknown> {
       this.reset();
       return;
     }
-    const parsed = JSON.parse(data) as { lastAppliedIndex?: number; entries?: Record<string, string> };
-    this.store = new Map(Object.entries(parsed.entries ?? {}));
+    const parsed = JSON.parse(data) as {
+      lastAppliedIndex?: number;
+      pairs?: [string, string][];
+      entries?: Record<string, string>;
+    };
+    if (Array.isArray(parsed.pairs)) {
+      this.store = new Map(parsed.pairs);
+    } else {
+      this.store = new Map(Object.entries(parsed.entries ?? {}));
+    }
     this.lastAppliedIndex = parsed.lastAppliedIndex ?? 0;
   }
 }

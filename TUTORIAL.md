@@ -58,28 +58,28 @@ That proves this isn't a toy spec — it is a real crash-surviving replicated KV
 
 ### Demo B: Interactive browser lab (Break Raft on purpose!)
 
-Start the web UI:
+Try the hosted version at **[midspiral.github.io/raft-lemmascript](https://midspiral.github.io/raft-lemmascript/)**, or start the web UI locally:
 
 ```sh
 npm run dev
 ```
 
-Open the local URL printed by Vite. It has **two tabs**:
+Open the local URL printed by Vite (or the hosted link above). It has **two tabs**:
 
-1. **Tab 1 — Live Replicated KV Cluster (Real `RaftServer`):**
-   - Click **Burst +6 Writes (§7 Snapshot)** → watch all 3 nodes commit, then compact entries into a blue `SNAP` badge.
-   - Click **Kill / Crash** on the current leader → watch the other two elect a new leader in ~300 ms, then write a new key, then click **Restart from WAL** on the crashed node to watch it recover.
-   - Click **Isolate Partition** on the leader, then click **Propose Here** on that isolated leader → watch the minority reject the write while the majority elects a new leader. Click **Heal All Partitions** to watch the stale leader step down and converge.
-   - Click **§6 Reconfigure → `{s2,s3,s4}`** → watch `s4` spawn empty, catch up via `InstallSnapshot`, and take over.
+1. **Tab 1 — Why Raft Needs Its Rules (The "Aha!" Moment):**
+   - Select **1. Figure 8 Commit Bug** and click **Next Step →** (or **Auto-Play**) through all 8 steps with **`Verified Rule: ON (Safe)`**:
+     - At **Step 5**, `S1` (now leader in Term 3) has replicated its old Term-1 entry `(t1: A)` onto `{S1, S2}` — a **majority** of the 3-node cluster!
+     - At **Step 6**, `S1` tries to commit it — and **refuses**, because `log[idx - 1].term (1) !== currentTerm (3)`.
+     - At **Step 7**, `S3` (which has `(t2: B)`) legally wins Term 4 from `{S3, S2}` and overwrites `(t1: A)`. Because `(t1: A)` was never committed, all four safety invariants stay **OK**!
+   - Now toggle **`Verified Rule: OFF (Buggy Mutant)`** (you can jump directly to **Step 8** in the Step-by-Step Story list, or click **Reset** and **Auto-Play**):
+     - At Step 6, `S1` **illegally commits `(t1: A)`** because it was on a majority.
+     - At Steps 7 & 8, `S3` wins Term 4 and overwrites the committed `(t1: A)` with `(t2: B)` — **`Leader Complete` and `State Machine` immediately turn `BROKEN`** and `S3`'s slot #1 highlights **`CONFLICT!`**
 
-2. **Tab 2 — Protocol Proof Playbooks (The "Aha!" Moment):**
-   - Select **Raft Figure 8 (§5.4.2)** and click **Next Step** through all 8 steps with **`Figure 8 Rule: ON (Verified)`**:
-     - At **Step 5**, `s1` (now leader in Term 3) has replicated its old Term-1 entry `(t1: A)` onto `{s1, s2}` — a **majority** of the 3-node cluster!
-     - At **Step 6**, `s1` tries to commit it — and **refuses**, because `entry.term (1) !== currentTerm (3)`.
-     - At **Step 7**, `s3` (which has `(t2: B)`) legally wins Term 4 from `{s3, s2}` and overwrites `(t1: A)`. Because `(t1: A)` was never committed, all four green safety invariants still hold!
-   - Now click **`Figure 8 Rule: OFF (Buggy Mutant)`**, click **Reset**, and click **Run All**:
-     - At Step 6, `s1` **illegally commits `(t1: A)`** because it was on a majority.
-     - At Step 7 & 8, `s3` wins Term 4 and overwrites the committed `(t1: A)` with `(t2: B)` — **`Leader Completeness` and `State Machine Safety` immediately turn RED!**
+2. **Tab 2 — Live KV Cluster (Real `RaftServer`):**
+   - Click **Burst 6 Writes** → watch all 3 nodes commit, and once the log passes the configured snapshot threshold, compact older entries into a blue `SNAP 1..#N` badge.
+   - Click **Kill Leader** (or **Crash** on a node card) → watch the remaining two elect a new leader, commit a new key, and then click **Restart** on the crashed node to watch it recover from its persisted WAL.
+   - Click **Partition Leader**, then click **Write Here** on that isolated leader → watch the write time out because a minority cannot commit, while the connected majority elects a new leader. Click **Heal Partition** to watch the stale leader step down and converge.
+   - Click **Swap → `{s2,s3,s4}`** or **Expand → 5 Nodes** → watch joining nodes start non-voting, catch up via `InstallSnapshot` / `AppendEntries`, and transition through §6 Joint Consensus.
 
 That single toggle is the heart of Raft — and the heart of why we combine LemmaScript with Quint.
 
@@ -210,7 +210,7 @@ This runs two `quint-connect` MBT harnesses:
 npm test
 ```
 
-Runs 29 tests covering:
+Runs 33 tests covering:
 - Constructive quorum intersection up to $N = 51$ nodes and 7-node / 250-entry commit calculations.
 - `RaftNode` edge cases: Figure 2 Step 5 commit capping, stale `AppendEntriesResp` `nextIndex` bounds + snapshot repair, non-voting joining startup, removed-leader commit broadcast, and 1-node shrink.
 - Full 3-node → 4-node `FileStorage` (disk `fsync`) lifecycle: leader crash + disk reload, network partition + stale-leader heal, automatic §7 snapshotting + `InstallSnapshot`, and live §6 joint-consensus reconfiguration.

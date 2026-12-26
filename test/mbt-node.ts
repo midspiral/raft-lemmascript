@@ -112,6 +112,16 @@ function assertValidOutgoingAppendEntries(
       expectedSuffix[i].command,
       `AppendEntriesReq entry[${i}].command mismatch for ${leader.id}->${msg.to}`,
     );
+    assert.equal(
+      msg.entries[i].kind,
+      expectedSuffix[i].kind,
+      `AppendEntriesReq entry[${i}].kind mismatch for ${leader.id}->${msg.to}`,
+    );
+    assert.equal(
+      msg.entries[i].kind,
+      "command",
+      `AppendEntriesReq entry[${i}].kind expected "command" for ${leader.id}->${msg.to}, got ${String(msg.entries[i].kind)}`,
+    );
   }
   return msg;
 }
@@ -256,8 +266,9 @@ const report = await runQuintMBT({
         id,
         initialMembers: NODE_IDS,
         persisted,
-        // `specs/raft.qnt` models §5 without election no-ops and splits `advanceCommit` into its own action.
+        // `specs/raft.qnt` models §5 without election no-ops or Pre-Vote and splits `advanceCommit` into its own action.
         appendNoOpOnElection: false,
+        preVote: false,
         autoAdvanceCommit: false,
       });
     }
@@ -403,6 +414,7 @@ const report = await runQuintMBT({
             const entries = (raw.entries as Record<string, unknown>[]).map(e => ({
               term: toNum(e.term),
               command: String(e.command),
+              kind: "command" as const,
             }));
             const msg: AEReqMsg = {
               type: "AppendEntriesReq",
@@ -423,6 +435,7 @@ const report = await runQuintMBT({
               for (let i = 0; i < msg.entries.length; i++) {
                 assert.equal(emitted.entries[i].term, msg.entries[i].term);
                 assert.equal(emitted.entries[i].command, msg.entries[i].command);
+                assert.equal(emitted.entries[i].kind, msg.entries[i].kind);
               }
               stats.aeReqMatchedDeliveries += 1;
             }

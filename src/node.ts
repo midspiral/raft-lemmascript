@@ -38,6 +38,8 @@ import {
 import {
   WAL_FORMAT_VERSION,
   clonePersistedState,
+  isValidClusterConfig,
+  isValidRaftLogEntry,
   validatePersistedState,
   type ClusterConfig,
   type EntryKind,
@@ -53,7 +55,7 @@ export function isNoOpCommand(command: string): boolean {
 }
 
 export function entryKind(entry: Pick<RaftLogEntry, "kind">): EntryKind {
-  return entry.kind ?? "command";
+  return entry.kind;
 }
 
 export interface IndexedEntry {
@@ -64,6 +66,21 @@ export interface IndexedEntry {
 }
 
 export type RaftMessage =
+  | {
+      type: "PreVoteReq";
+      term: number;
+      from: string;
+      to: string;
+      lastLogIdx: number;
+      lastLogTerm: number;
+    }
+  | {
+      type: "PreVoteResp";
+      term: number;
+      from: string;
+      to: string;
+      granted: boolean;
+    }
   | {
       type: "RequestVoteReq";
       term: number;
@@ -151,6 +168,8 @@ export interface RaftNodeOptions {
   heartbeatInterval?: number;
   /** Raft §8: append a current-term no-op entry on leader election so prior-term entries commit on restart (default: true). */
   appendNoOpOnElection?: boolean;
+  /** Raft §9.6: require a non-disruptive Pre-Vote quorum before incrementing term on election timeout (default: true). */
+  preVote?: boolean;
   /** Automatically advance leader commitIndex inside AppendEntriesResp / InstallSnapshotResp (default: true). */
   autoAdvanceCommit?: boolean;
   rng?: () => number;
@@ -196,6 +215,7 @@ export class RaftNode {
   private readonly electionTimeoutMax: number;
   private readonly heartbeatInterval: number;
   private readonly appendNoOpOnElection: boolean;
+  private readonly preVote: boolean;
   private readonly autoAdvanceCommit: boolean;
   private readonly rng: () => number;
 
@@ -217,6 +237,8 @@ export class RaftNode {
   lastConfigIndex = 0;
 
   // Candidate / Leader volatile state
+  inPreVote = false;
+  preVotesGranted = new Set<string>();
   votesGranted = new Set<string>();
   nextIndex = new Map<string, number>();
   matchIndex = new Map<string, number>();
@@ -239,6 +261,7 @@ export class RaftNode {
     this.electionTimeoutMax = options.electionTimeoutMax ?? 20;
     this.heartbeatInterval = options.heartbeatInterval ?? 3;
     this.appendNoOpOnElection = options.appendNoOpOnElection ?? true;
+    this.preVote = options.preVote ?? true;
     this.autoAdvanceCommit = options.autoAdvanceCommit ?? true;
     this.rng = options.rng ?? Math.random;
 
@@ -351,6 +374,8 @@ export class RaftNode {
     this.leaderId = null;
     this.lastLeaderContactTick = -1;
     this.quorumGraceUntilTick = 0;
+    this.inPreVote = false;
+    this.preVotesGranted.clear();
     this.votesGranted.clear();
     this.nextIndex.clear();
     this.matchIndex.clear();
@@ -363,6 +388,8 @@ export class RaftNode {
     this.leaderId = null;
     this.lastLeaderContactTick = -1;
     this.quorumGraceUntilTick = 0;
+    this.inPreVote = false;
+    this.preVotesGranted.clear();
     this.votesGranted.clear();
     this.nextIndex.clear();
     this.matchIndex.clear();
@@ -507,16 +534,16 @@ export class RaftNode {
     );
   }
 
-  private hasVoteQuorum(): boolean {
+  private hasQuorumInSet(voters: ReadonlySet<string>): boolean {
     if (this.config.oldMembers.length === 0) return false;
     if (this.config.inJoint && this.config.newMembers.length === 0) return false;
     let oldVotes = 0;
     for (const m of this.config.oldMembers) {
-      if (this.votesGranted.has(m)) oldVotes += 1;
+      if (voters.has(m)) oldVotes += 1;
     }
     let newVotes = 0;
     for (const m of this.config.newMembers) {
-      if (this.votesGranted.has(m)) newVotes += 1;
+      if (voters.has(m)) newVotes += 1;
     }
     return isJointQuorum(
       oldVotes,
@@ -525,6 +552,14 @@ export class RaftNode {
       this.config.newMembers.length,
       this.config.inJoint,
     );
+  }
+
+  private hasVoteQuorum(): boolean {
+    return this.hasQuorumInSet(this.votesGranted);
+  }
+
+  private hasPreVoteQuorum(): boolean {
+    return this.hasQuorumInSet(this.preVotesGranted);
   }
 
   private advanceLeaderCommit(messages: RaftMessage[]): boolean {
@@ -617,15 +652,56 @@ export class RaftNode {
 
     this.electionElapsed += 1;
     if (this.electionElapsed >= this.electionTimeout) {
-      return this.startElection();
+      return this.preVote ? this.startPreVote() : this.startElection();
     }
     return { messages: [], committedEntries: [] };
+  }
+
+  /**
+   * Raft §9.6 Pre-Vote phase: check whether a voting quorum would grant a vote
+   * for `currentTerm + 1` BEFORE incrementing `currentTerm`, persisting, or
+   * disrupting peers' election timers.
+   */
+  startPreVote(): NodeReady {
+    if (!this.isVotingMember(this.id)) {
+      return { messages: [], committedEntries: [] };
+    }
+    this.role = "follower";
+    this.leaderId = null;
+    this.inPreVote = true;
+    this.preVotesGranted = new Set([this.id]);
+    this.resetElectionTimer();
+
+    if (this.hasPreVoteQuorum()) {
+      this.inPreVote = false;
+      this.preVotesGranted.clear();
+      return this.startElection();
+    }
+
+    const nextTerm = this.currentTerm + 1;
+    const lastIdx = this.lastLogIndex();
+    const lastTerm = this.lastLogTerm();
+    const messages: RaftMessage[] = [];
+    for (const peer of this.allConfigMembers()) {
+      if (peer === this.id) continue;
+      messages.push({
+        type: "PreVoteReq",
+        term: nextTerm,
+        from: this.id,
+        to: peer,
+        lastLogIdx: lastIdx,
+        lastLogTerm: lastTerm,
+      });
+    }
+    return { messages, committedEntries: [] };
   }
 
   startElection(): NodeReady {
     if (!this.isVotingMember(this.id)) {
       return { messages: [], committedEntries: [] };
     }
+    this.inPreVote = false;
+    this.preVotesGranted.clear();
     this.currentTerm += 1;
     this.role = "candidate";
     this.leaderId = null;
@@ -774,6 +850,10 @@ export class RaftNode {
   // ── Public API: Inbound RPC Handler ──
   stepMessage(msg: RaftMessage): NodeReady {
     switch (msg.type) {
+      case "PreVoteReq":
+        return this.handlePreVoteReq(msg);
+      case "PreVoteResp":
+        return this.handlePreVoteResp(msg);
       case "RequestVoteReq":
         return this.handleRequestVoteReq(msg);
       case "RequestVoteResp":
@@ -787,6 +867,54 @@ export class RaftNode {
       case "InstallSnapshotResp":
         return this.handleInstallSnapshotResp(msg);
     }
+  }
+
+  private handlePreVoteReq(msg: Extract<RaftMessage, { type: "PreVoteReq" }>): NodeReady {
+    // Raft §9.6: Pre-Vote NEVER mutates currentTerm, votedFor, or election timers.
+    const upToDate = isLogUpToDate(
+      msg.lastLogTerm,
+      msg.lastLogIdx,
+      this.lastLogTerm(),
+      this.lastLogIndex(),
+    );
+    const termAllows =
+      msg.term > this.currentTerm ||
+      (msg.term === this.currentTerm && (this.votedFor === "" || this.votedFor === msg.from));
+    const grant = !this.hasActiveLeaderLease() && termAllows && upToDate;
+    return {
+      messages: [
+        {
+          type: "PreVoteResp",
+          term: grant ? msg.term : this.currentTerm,
+          from: this.id,
+          to: msg.from,
+          granted: grant,
+        },
+      ],
+      committedEntries: [],
+    };
+  }
+
+  private handlePreVoteResp(msg: Extract<RaftMessage, { type: "PreVoteResp" }>): NodeReady {
+    if (!this.inPreVote || this.role !== "follower") {
+      return { messages: [], committedEntries: [] };
+    }
+    if (!msg.granted) {
+      if (msg.term > this.currentTerm && !this.hasActiveLeaderLease() && this.isVotingMember(msg.from)) {
+        this.stepDown(msg.term);
+        return { persist: this.persistedSnapshot(), messages: [], committedEntries: [] };
+      }
+      return { messages: [], committedEntries: [] };
+    }
+    if (msg.term === this.currentTerm + 1) {
+      this.preVotesGranted.add(msg.from);
+      if (this.hasPreVoteQuorum()) {
+        this.inPreVote = false;
+        this.preVotesGranted.clear();
+        return this.startElection();
+      }
+    }
+    return { messages: [], committedEntries: [] };
   }
 
   private handleRequestVoteReq(msg: Extract<RaftMessage, { type: "RequestVoteReq" }>): NodeReady {
@@ -836,6 +964,8 @@ export class RaftNode {
     }
     if (grant) {
       this.role = "follower";
+      this.inPreVote = false;
+      this.preVotesGranted.clear();
       this.votedFor = msg.from;
       this.resetElectionTimer();
       dirty = true;
@@ -877,6 +1007,26 @@ export class RaftNode {
   }
 
   private handleAppendEntriesReq(msg: Extract<RaftMessage, { type: "AppendEntriesReq" }>): NodeReady {
+    // Reject mixed-version / untagged RPC entries (missing explicit `kind` or corrupt
+    // config payload) fail-closed before mutating term, lease, or log state.
+    if (!Array.isArray(msg.entries) || !msg.entries.every(isValidRaftLogEntry)) {
+      return {
+        messages: [
+          {
+            type: "AppendEntriesResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            success: false,
+            matchIdx: 0,
+            conflictTerm: 0,
+            conflictIndex: Math.max(1, this.lastLogIndex() + 1),
+          },
+        ],
+        committedEntries: [],
+      };
+    }
+
     let dirty = false;
     if (msg.term > this.currentTerm) {
       this.stepDown(msg.term);
@@ -903,6 +1053,8 @@ export class RaftNode {
 
     // Valid leader in current term
     this.role = "follower";
+    this.inPreVote = false;
+    this.preVotesGranted.clear();
     this.leaderId = msg.from;
     this.lastLeaderContactTick = this.tickCount;
     this.resetElectionTimer();
@@ -1131,11 +1283,14 @@ export class RaftNode {
     }
 
     this.role = "follower";
+    this.inPreVote = false;
+    this.preVotesGranted.clear();
     this.leaderId = msg.from;
     this.lastLeaderContactTick = this.tickCount;
     this.resetElectionTimer();
 
     const hasValidConfig =
+      isValidClusterConfig(msg.config) &&
       msg.config.oldMembers.length > 0 &&
       (!msg.config.inJoint || msg.config.newMembers.length > 0);
     if (

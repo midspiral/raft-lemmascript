@@ -135,7 +135,7 @@ export function App() {
   const rvResps: RVResp[] = [...cluster.rvResps.values()];
   const aeReqs: AEReq[] = [...cluster.aeReqs.values()];
   const aeResps: AEResp[] = [...cluster.aeResps.values()];
-  const totalInFlight = rvReqs.length + rvResps.length + aeReqs.length + aeResps.length;
+  const totalRpcCount = rvReqs.length + rvResps.length + aeReqs.length + aeResps.length;
 
   return (
     <div className="app">
@@ -270,11 +270,34 @@ export function App() {
                 </div>
               )}
 
-              {inv.allOk && inv.figure8Guarded && !disableFigure8Rule && (
+              {inv.allOk && !disableFigure8Rule && !sandboxCluster && playbook.id === "figure8" && stepCount === 5 && (
+                <div className="callout warn">
+                  <strong>Figure 8 danger zone:</strong> Old-term entry <code>(t1: A)</code> is now replicated on a
+                  majority <code>{"{S1, S2}"}</code>, yet its term (1) ≠ current Term 3. Click{" "}
+                  <strong>Next Step →</strong> to watch <code>canCommitIndex</code> refuse to commit it.
+                </div>
+              )}
+
+              {inv.allOk && !disableFigure8Rule && !sandboxCluster && playbook.id === "figure8" && stepCount === 6 && (
                 <div className="callout ok">
                   <strong>Figure 8 guard held:</strong> <code>canCommitIndex</code> refused to commit old-term{" "}
-                  <code>(t1: A)</code> in Term 3—so when S3 legally took over in Term 4, no committed data was lost.
-                  Try flipping <strong>Verified Rule: OFF</strong> above to see what happens without it.
+                  <code>(t1: A)</code> in Term 3 because <code>entry.term (1) !== currentTerm (3)</code>. Click{" "}
+                  <strong>Next Step →</strong> to see why that refusal matters.
+                </div>
+              )}
+
+              {inv.allOk && !disableFigure8Rule && !sandboxCluster && playbook.id === "figure8" && stepCount >= 7 && (
+                <div className="callout ok">
+                  <strong>Figure 8 guard saved the cluster:</strong> S3 legally took over in Term 4 and overwrote
+                  uncommitted <code>(t1: A)</code> with <code>(t2: B)</code>—no committed data was lost. Try flipping{" "}
+                  <strong>Verified Rule: OFF</strong> above to see what happens without it.
+                </div>
+              )}
+
+              {inv.allOk && !disableFigure8Rule && sandboxCluster && inv.figure8Guarded && (
+                <div className="callout ok">
+                  <strong>Figure 8 guard active:</strong> An older-term entry is replicated on a majority, and{" "}
+                  <code>canCommitIndex</code> keeps it uncommitted until a current-term entry commits.
                 </div>
               )}
 
@@ -374,7 +397,7 @@ export function App() {
 
               <details className="sandbox-details">
                 <summary>
-                  Manual controls &amp; in-flight RPC queue ({totalInFlight} pending)
+                  Manual controls &amp; replayable RPC bag ({totalRpcCount} recorded)
                 </summary>
                 <div className="sandbox-body">
                   {cluster.nodeIds.map(id => {
@@ -425,7 +448,7 @@ export function App() {
                     );
                   })}
 
-                  {totalInFlight > 0 && (
+                  {totalRpcCount > 0 && (
                     <div className="rpc-queue">
                       {rvReqs.map((r, i) => (
                         <div key={`rvq-${i}`} className="rpc-row">
@@ -513,7 +536,7 @@ export function App() {
       <footer className="footer">
         <span>
           Pure helpers in <code>src/raft.ts</code> proved in Dafny (107 VCs, 0 axioms); bounded protocols
-          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 29 unit/integration tests.
+          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 33 unit/integration tests.
         </span>
         <span>
           Want real OS processes, disk <code>fsync</code> &amp; <code>SIGKILL</code>? Run{" "}
