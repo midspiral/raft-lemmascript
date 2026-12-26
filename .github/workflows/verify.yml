@@ -11,6 +11,21 @@ permissions:
   contents: read
 
 jobs:
+  docs:
+    name: Doc Links & Source Anchors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Check documentation links and line anchors
+        run: npm run check:docs
+
   verify:
     name: Dafny, Quint, MBT, Tests & Cluster Demo
     runs-on: ubuntu-24.04
@@ -67,7 +82,6 @@ jobs:
           LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
         run: |
           npm run build
-          npm run check:docs
           npm run verify:core
           npm run quint:check
           npm test
