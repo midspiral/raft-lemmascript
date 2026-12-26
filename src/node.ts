@@ -413,7 +413,14 @@ export class RaftNode {
         this.matchIndex.set(this.id, this.lastLogIndex());
         for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
         persistedDirty = true;
+        // If C_new shrinks to a single-node cluster containing only this leader, commit C_new immediately.
+        if (this.config.oldMembers.length === 1 && this.isVotingMember(this.id)) {
+          this.advanceLeaderCommit(messages);
+          return persistedDirty;
+        }
       } else if (!this.config.inJoint && this.commitIndex >= this.lastConfigIndex && !this.isVotingMember(this.id)) {
+        // Notify C_new members of the committed C_new index before stepping down.
+        messages.push(...this.broadcastAppendEntries());
         // Raft §6: Leader not in C_new steps down once C_new is committed.
         this.role = "follower";
         this.leaderId = null;
@@ -682,9 +689,9 @@ export class RaftNode {
     if (msg.prevLogIdx < this.snapshotIndex) {
       const skip = this.snapshotIndex - msg.prevLogIdx;
       if (skip >= msg.entries.length) {
-        // Entire RPC is already covered by our committed snapshot!
-        const nextCommit = advanceFollowerCommit(this.commitIndex, msg.leaderCommit, this.lastLogIndex());
-        this.commitIndex = nextCommit;
+        // Entire RPC is already covered by our committed snapshot; do NOT advance
+        // commitIndex past snapshotIndex since suffix entries after snapshotIndex
+        // were not validated by this RPC (Raft Figure 2 AppendEntries Step 5).
         return {
           persist: dirty ? this.persistedSnapshot() : undefined,
           messages: [
@@ -729,7 +736,10 @@ export class RaftNode {
         this.recomputeConfigFromLog();
         dirty = true;
       }
-      this.commitIndex = advanceFollowerCommit(this.commitIndex, msg.leaderCommit, this.lastLogIndex());
+      const newLogicalLen = this.lastLogIndex();
+      const oldCommit = Math.min(this.commitIndex, newLogicalLen);
+      const effectiveLeaderCommit = Math.min(msg.leaderCommit, msg.prevLogIdx + msg.entries.length);
+      this.commitIndex = advanceFollowerCommit(oldCommit, effectiveLeaderCommit, newLogicalLen);
       return {
         persist: dirty ? this.persistedSnapshot() : undefined,
         messages: [
@@ -795,7 +805,10 @@ export class RaftNode {
 
     const newLogicalLen = this.lastLogIndex();
     const oldCommit = Math.min(this.commitIndex, newLogicalLen);
-    this.commitIndex = advanceFollowerCommit(oldCommit, msg.leaderCommit, newLogicalLen);
+    // Raft Figure 2 AppendEntries Step 5: never advance commitIndex past the last
+    // entry validated by this RPC (`prevLogIdx + entries.length`), while staying monotonic.
+    const effectiveLeaderCommit = Math.min(msg.leaderCommit, msg.prevLogIdx + msg.entries.length);
+    this.commitIndex = advanceFollowerCommit(oldCommit, effectiveLeaderCommit, newLogicalLen);
 
     return {
       persist: dirty ? this.persistedSnapshot() : undefined,
@@ -840,9 +853,15 @@ export class RaftNode {
       }
     } else {
       const curNext = this.nextIndex.get(msg.from) ?? 1;
-      const backed = nextIndexOnReject(curNext, msg.conflictTerm, Math.max(1, msg.conflictIndex));
-      this.nextIndex.set(msg.from, backed);
-      messages.push(this.buildReplicationMsg(msg.from));
+      const minNext = (this.matchIndex.get(msg.from) ?? 0) + 1;
+      const backed = Math.max(
+        minNext,
+        nextIndexOnReject(curNext, msg.conflictTerm, Math.max(1, msg.conflictIndex)),
+      );
+      if (backed < curNext || backed <= this.snapshotIndex) {
+        this.nextIndex.set(msg.from, backed);
+        messages.push(this.buildReplicationMsg(msg.from));
+      }
     }
 
     return {

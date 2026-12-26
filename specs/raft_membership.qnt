@@ -404,6 +404,10 @@ module raft_membership {
     ElectionSafetyInv and
     StateMachineSafetyInv
 
+  observation jointEnteredObs = jointEnteredWitness
+  observation newConfigCommittedObs = newConfigCommittedWitness
+  observation newClusterLeaderObs = newClusterLeaderWitness
+
   // Deterministic full reconfiguration C_old -> C_old,new -> C_new -> s4 elected leader!
   run jointConsensusReconfigurationTest = {
     init

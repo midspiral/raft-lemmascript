@@ -165,6 +165,17 @@ export class RaftServer<R = unknown> {
     // 2. Apply any installed snapshot to state machine
     if (ready.installedSnapshot) {
       this.stateMachine.restore(ready.installedSnapshot.data);
+      for (const [idx, pending] of this.pendingProposals.entries()) {
+        if (idx <= ready.installedSnapshot.index) {
+          this.pendingProposals.delete(idx);
+          clearTimeout(pending.timer);
+          pending.resolve({
+            ok: false,
+            leaderId: this._node.leaderId,
+            error: "Entry superseded by installed snapshot",
+          });
+        }
+      }
     }
 
     // 3. Apply newly committed log entries in exact index order
@@ -203,9 +214,12 @@ export class RaftServer<R = unknown> {
       }
     }
 
-    // 5. Dispatch outbound RPCs AFTER durable persistence completes
+    // 5. Dispatch outbound RPCs AFTER durable persistence completes.
+    // Fire concurrently without blocking the state-machine queue on slow/unreachable peers.
     if (ready.messages.length > 0 && this.running) {
-      await Promise.all(ready.messages.map((m: RaftMessage) => this.transport.send(m)));
+      for (const m of ready.messages) {
+        void this.transport.send(m).catch(() => {});
+      }
     }
   }
 

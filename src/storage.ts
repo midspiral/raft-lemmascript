@@ -47,7 +47,12 @@ export class FileStorage implements RaftStorage {
     }
     await fh.close();
 
-    await rename(tmpPath, this.filePath);
+    try {
+      await rename(tmpPath, this.filePath);
+    } catch (err) {
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
 
     try {
       const dirFh = await open(this.dirPath, "r");

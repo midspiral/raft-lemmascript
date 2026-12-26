@@ -44,12 +44,21 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function intFlag(name: string, fallback?: string): number {
+  const raw = flag(name, fallback);
+  const val = Number(raw);
+  if (!Number.isInteger(val) || val < 0) {
+    throw new Error(`Invalid integer value '${raw}' for --${name}`);
+  }
+  return val;
+}
+
 async function main() {
   const id = flag("id");
-  const port = Number(flag("port"));
-  const clientPort = Number(flag("client-port", String(port + 1000)));
+  const port = intFlag("port");
+  const clientPort = intFlag("client-port", String(port + 1000));
   const dataFile = flag("data", `.data/${id}.raft.json`);
-  const snapshotThreshold = Number(flag("snapshot-threshold", "50"));
+  const snapshotThreshold = intFlag("snapshot-threshold", "50");
   const peers = parsePeers(flag("peers", ""));
 
   const kv = new KVStateMachine();
@@ -71,77 +80,123 @@ async function main() {
   await raft.start();
 
   const clientServer = http.createServer(async (req, res) => {
-    const url = req.url || "/";
-    if (req.method === "GET" && url === "/status") {
-      const n = raft.node;
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: n.id,
-          role: n.role,
-          term: n.currentTerm,
-          leaderId: n.leaderId,
-          commitIndex: n.commitIndex,
-          lastApplied: n.lastApplied,
-          snapshotIndex: n.snapshotIndex,
-          logLength: n.log.length,
-          config: n.config,
-        }),
-      );
-      return;
-    }
+    try {
+      const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
 
-    if (url.startsWith("/kv/")) {
-      const key = decodeURIComponent(url.slice(4));
-      if (req.method === "GET") {
-        const val = kv.get(key);
-        if (val === undefined) {
-          res.writeHead(404, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "Not found" }));
-        } else {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ key, value: val }));
+      if (req.method === "GET" && pathname === "/status") {
+        const n = raft.node;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: n.id,
+            role: n.role,
+            term: n.currentTerm,
+            leaderId: n.leaderId,
+            commitIndex: n.commitIndex,
+            lastApplied: n.lastApplied,
+            snapshotIndex: n.snapshotIndex,
+            logLength: n.log.length,
+            config: n.config,
+          }),
+        );
+        return;
+      }
+
+      if (pathname.startsWith("/kv/")) {
+        let key: string;
+        try {
+          key = decodeURIComponent(pathname.slice(4));
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid URL encoding in key" }));
+          return;
         }
+        if (!key) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Key must be non-empty" }));
+          return;
+        }
+        if (req.method === "GET") {
+          const val = kv.get(key);
+          if (val === undefined) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "Not found" }));
+          } else {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ key, value: val }));
+          }
+          return;
+        }
+        if (req.method === "PUT") {
+          const value = await readBody(req);
+          const prop = await raft.propose(JSON.stringify({ op: "set", key, value }));
+          res.writeHead(prop.ok ? 200 : 409, { "content-type": "application/json" });
+          res.end(JSON.stringify(prop));
+          return;
+        }
+        if (req.method === "DELETE") {
+          const prop = await raft.propose(JSON.stringify({ op: "del", key }));
+          res.writeHead(prop.ok ? 200 : 409, { "content-type": "application/json" });
+          res.end(JSON.stringify(prop));
+          return;
+        }
+      }
+
+      if (req.method === "POST" && pathname === "/cluster/peers") {
+        let parsed: { urls?: Record<string, string> };
+        try {
+          parsed = JSON.parse(await readBody(req)) as { urls?: Record<string, string> };
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid JSON body" }));
+          return;
+        }
+        for (const [peerId, peerUrl] of Object.entries(parsed.urls ?? {})) {
+          if (typeof peerUrl === "string") {
+            transport.setPeerAddress(peerId, peerUrl);
+          }
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
-      if (req.method === "PUT") {
-        const value = await readBody(req);
-        const prop = await raft.propose(JSON.stringify({ op: "set", key, value }));
-        res.writeHead(prop.ok ? 200 : 409, { "content-type": "application/json" });
-        res.end(JSON.stringify(prop));
+
+      if (req.method === "POST" && pathname === "/cluster/reconfigure") {
+        let parsed: { members?: unknown; urls?: Record<string, string> };
+        try {
+          parsed = JSON.parse(await readBody(req)) as { members?: unknown; urls?: Record<string, string> };
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid JSON body" }));
+          return;
+        }
+        if (!Array.isArray(parsed.members) || !parsed.members.every(m => typeof m === "string")) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Expected 'members' to be an array of node IDs" }));
+          return;
+        }
+        for (const [peerId, peerUrl] of Object.entries(parsed.urls ?? {})) {
+          if (typeof peerUrl === "string") {
+            transport.setPeerAddress(peerId, peerUrl);
+          }
+        }
+        const cfg = await raft.proposeConfigChange(parsed.members);
+        res.writeHead(cfg.ok ? 200 : 409, { "content-type": "application/json" });
+        res.end(JSON.stringify(cfg));
         return;
       }
-      if (req.method === "DELETE") {
-        const prop = await raft.propose(JSON.stringify({ op: "del", key }));
-        res.writeHead(prop.ok ? 200 : 409, { "content-type": "application/json" });
-        res.end(JSON.stringify(prop));
-        return;
+
+      res.writeHead(404);
+      res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Internal server error" }));
+      } else {
+        res.end();
       }
     }
-
-    if (req.method === "POST" && url === "/cluster/peers") {
-      const parsed = JSON.parse(await readBody(req)) as { urls: Record<string, string> };
-      for (const [peerId, peerUrl] of Object.entries(parsed.urls ?? {})) {
-        transport.setPeerAddress(peerId, peerUrl);
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    if (req.method === "POST" && url === "/cluster/reconfigure") {
-      const parsed = JSON.parse(await readBody(req)) as { members: string[]; urls?: Record<string, string> };
-      for (const [peerId, peerUrl] of Object.entries(parsed.urls ?? {})) {
-        transport.setPeerAddress(peerId, peerUrl);
-      }
-      const cfg = await raft.proposeConfigChange(parsed.members);
-      res.writeHead(cfg.ok ? 200 : 409, { "content-type": "application/json" });
-      res.end(JSON.stringify(cfg));
-      return;
-    }
-
-    res.writeHead(404);
-    res.end();
   });
 
   clientServer.listen(clientPort, "127.0.0.1", () => {

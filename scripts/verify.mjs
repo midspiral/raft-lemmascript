@@ -16,7 +16,7 @@ if (backend === "quint") {
       resolveLsqCli(),
       "verify",
       "specs/raft.qnt",
-      "--main=raft_exhaustive",
+      "--main=raft_abstract",
       "--invariant=RaftSafety",
       "--verifier=tlc",
     ],

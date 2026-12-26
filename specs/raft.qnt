@@ -835,6 +835,14 @@ module raft {
     LeaderCompletenessInv and
     StateMachineSafetyInv
 
+  // Non-vacuity observations (reported by `quint run --verbosity=2`)
+  observation electedLeaderObs = electedLeaderWitness
+  observation committedEntryObs = committedEntryWitness
+  observation conflictOverwriteObs = conflictOverwriteWitness
+  observation staleLeaderRejectedObs = staleLeaderRejectedWitness
+  observation reorderedAppendObs = reorderedAppendWitness
+  observation figure8GuardedObs = figure8GuardedWitness
+
   // ── Executable Protocol Scenarios (`quint test`) ─────────────
 
   // Scenario 1: Normal election, replication, commit, and follower catch-up
@@ -1270,4 +1278,6 @@ module raft_abstract {
     LogMatchingInv and
     LeaderCompletenessInv and
     StateMachineSafetyInv
+
+  observation figure8GuardedObs = figure8GuardedWitness
 }

@@ -67,6 +67,7 @@ function shortCmd(command: string): { label: string; isConfig: boolean } {
 export function LiveClusterDemo() {
   const netRef = useRef<InMemoryNetwork | null>(null);
   const nodesRef = useRef<Map<string, ManagedNode>>(new Map());
+  const bootGenRef = useRef(0);
   const eventSeqRef = useRef(0);
   const burstSeqRef = useRef(1);
 
@@ -119,8 +120,14 @@ export function LiveClusterDemo() {
     setRpcCounts({ ...rpcCountsRef.current });
   }
 
-  async function spawnNode(id: string, peers: string[], existingStorage?: MemoryStorage, snapThresh = snapshotThreshold) {
-    const net = netRef.current!;
+  async function spawnNode(
+    id: string,
+    peers: string[],
+    existingStorage?: MemoryStorage,
+    snapThresh = snapshotThreshold,
+    net = netRef.current!,
+    expectedGen = bootGenRef.current,
+  ) {
     const storage = existingStorage ?? new MemoryStorage();
     const kv = new KVStateMachine();
     const transport = new InMemoryTransport(id, net);
@@ -137,20 +144,29 @@ export function LiveClusterDemo() {
       snapshotThreshold: snapThresh,
     });
     const managed: ManagedNode = { id, storage, kv, server, crashed: false };
-    nodesRef.current.set(id, managed);
     await server.start();
+    if (expectedGen !== bootGenRef.current) {
+      await server.stop();
+      return managed;
+    }
+    nodesRef.current.set(id, managed);
     return managed;
   }
 
   async function bootCluster(snapThresh = snapshotThreshold) {
+    const gen = ++bootGenRef.current;
     // Stop any previous servers
-    await Promise.all([...nodesRef.current.values()].map(m => m.server.stop()));
+    const prevNodes = [...nodesRef.current.values()];
     nodesRef.current.clear();
+    await Promise.all(prevNodes.map(m => m.server.stop()));
+    if (gen !== bootGenRef.current) return;
+
     rpcCountsRef.current = { rv: 0, ae: 0, snap: 0, dropped: 0 };
     burstSeqRef.current = 1;
 
     const net = new InMemoryNetwork();
     net.onMessage = (msg: RaftMessage, dropped: boolean) => {
+      if (gen !== bootGenRef.current) return;
       if (dropped) {
         rpcCountsRef.current.dropped += 1;
         return;
@@ -169,10 +185,11 @@ export function LiveClusterDemo() {
     netRef.current = net;
 
     await Promise.all([
-      spawnNode("s1", ["s2", "s3"], undefined, snapThresh),
-      spawnNode("s2", ["s1", "s3"], undefined, snapThresh),
-      spawnNode("s3", ["s1", "s2"], undefined, snapThresh),
+      spawnNode("s1", ["s2", "s3"], undefined, snapThresh, net, gen),
+      spawnNode("s2", ["s1", "s3"], undefined, snapThresh, net, gen),
+      spawnNode("s3", ["s1", "s2"], undefined, snapThresh, net, gen),
     ]);
+    if (gen !== bootGenRef.current) return;
     pushEvent("info", `Booted 3-node Raft cluster {s1, s2, s3} (auto-snapshot threshold = ${snapThresh})`);
     refreshSnapshot();
   }
@@ -181,8 +198,11 @@ export function LiveClusterDemo() {
     void bootCluster(snapshotThreshold);
     const poll = setInterval(refreshSnapshot, 120);
     return () => {
+      bootGenRef.current += 1;
       clearInterval(poll);
-      void Promise.all([...nodesRef.current.values()].map(m => m.server.stop()));
+      const active = [...nodesRef.current.values()];
+      nodesRef.current.clear();
+      void Promise.all(active.map(m => m.server.stop()));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -287,8 +307,10 @@ export function LiveClusterDemo() {
     refreshSnapshot();
   }
 
-  const leader = currentLeader();
-  const hasS4 = nodesRef.current.has("s4");
+  const leaderView = nodeViews
+    .filter(n => !n.crashed && n.role === "leader")
+    .sort((a, b) => b.term - a.term)[0];
+  const hasS4 = nodeViews.some(n => n.id === "s4");
 
   return (
     <div>
@@ -307,7 +329,7 @@ export function LiveClusterDemo() {
             placeholder="value"
           />
           <button className="primary" onClick={() => void submitKV("set")}>
-            PUT to Leader {leader ? `(${leader.id.toUpperCase()})` : ""}
+            PUT to Leader {leaderView ? `(${leaderView.id.toUpperCase()})` : ""}
           </button>
           <button onClick={() => void submitKV("del")}>DEL</button>
           <button onClick={() => void burstWrites()}>Burst +6 Writes (§7 Snapshot)</button>
@@ -326,7 +348,7 @@ export function LiveClusterDemo() {
       </section>
 
       <div className="stats-bar">
-        <span>Leader: <strong>{leader ? leader.id.toUpperCase() : "electing..."}</strong></span>
+        <span>Leader: <strong>{leaderView ? leaderView.id.toUpperCase() : "electing..."}</strong></span>
         <span>RequestVote RPCs: <strong>{rpcCounts.rv}</strong></span>
         <span>AppendEntries RPCs: <strong>{rpcCounts.ae}</strong></span>
         <span>InstallSnapshot RPCs: <strong>{rpcCounts.snap}</strong></span>

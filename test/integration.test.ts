@@ -247,6 +247,64 @@ test("persist-before-send invariant: storage.save ALWAYS completes before any ou
   }
 });
 
+test("slow/hung peer transport.send does not stall RaftServer queue for healthy majority", async () => {
+  const net = new InMemoryNetwork();
+  const makeHungPeerTransport = (id: string): RaftTransport => {
+    const inner = new InMemoryTransport(id, net);
+    return {
+      id,
+      start: h => inner.start(h),
+      stop: () => inner.stop(),
+      async send(msg) {
+        if (msg.to === "s3") {
+          // Simulate a blackholed peer taking 500ms to time out
+          await new Promise(r => setTimeout(r, 500));
+          return;
+        }
+        await inner.send(msg);
+      },
+    };
+  };
+
+  const kv1 = new KVStateMachine();
+  const kv2 = new KVStateMachine();
+  const s1 = new RaftServer({
+    id: "s1",
+    peers: ["s2", "s3"],
+    storage: new MemoryStorage(),
+    transport: makeHungPeerTransport("s1"),
+    stateMachine: kv1,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 3,
+    electionTimeoutMax: 6,
+    heartbeatInterval: 2,
+  });
+  const s2 = new RaftServer({
+    id: "s2",
+    peers: ["s1", "s3"],
+    storage: new MemoryStorage(),
+    transport: makeHungPeerTransport("s2"),
+    stateMachine: kv2,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 3,
+    electionTimeoutMax: 6,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    await Promise.all([s1.start(), s2.start()]);
+    await waitUntil(() => findLeader([s1, s2]) !== undefined, "majority {s1,s2} elects leader despite hung s3");
+    const leader = findLeader([s1, s2])!;
+    const t0 = Date.now();
+    const r = await leader.propose(JSON.stringify({ op: "set", key: "fast", value: "yes" }), 1000);
+    const elapsed = Date.now() - t0;
+    assert.equal(r.ok, true, `propose failed: ${r.error}`);
+    assert.ok(elapsed < 400, `expected commit well below 500ms hung-peer delay, took ${elapsed}ms`);
+  } finally {
+    await Promise.all([s1.stop(), s2.stop()]);
+  }
+});
+
 test("real HttpTransport (node:http TCP sockets) + FileStorage 3-node replicated KV cluster", async t => {
   const workDir = mkdtempSync(path.join(tmpdir(), "raft-ls-http-"));
   const t1 = new HttpTransport({ id: "s1", peers: {} });

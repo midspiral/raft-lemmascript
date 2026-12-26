@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RaftCluster } from "../src/cluster";
+import { RaftNode } from "../src/node";
 import {
   computeCommitIndex,
   countVotes,
@@ -128,4 +129,127 @@ test("7-node cluster & 250-entry unbounded log commit calculation", () => {
   assert.equal(computeCommitIndex(log, matchIndices, nodeIds.length, 2, 0), 210);
   // In term 3, none of the entries are from term 3 -> must NOT advance commitIndex!
   assert.equal(computeCommitIndex(log, matchIndices, nodeIds.length, 3, 0), 0);
+});
+
+test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unverified trailing entries", () => {
+  // Normal (uncompacted) case: follower has uncommitted stale entry #2 from term 1
+  const follower = new RaftNode({ id: "s2", peers: ["s1", "s3"] });
+  follower.stepMessage({
+    type: "AppendEntriesReq",
+    term: 1,
+    from: "s1",
+    to: "s2",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [
+      { term: 1, command: "A" },
+      { term: 1, command: "STALE_UNCOMMITTED" },
+    ],
+    leaderCommit: 1,
+  });
+  assert.equal(follower.commitIndex, 1);
+
+  // New leader sends a partial RPC covering only index 1 with leaderCommit=2
+  const r1 = follower.stepMessage({
+    type: "AppendEntriesReq",
+    term: 2,
+    from: "s3",
+    to: "s2",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [{ term: 1, command: "A" }],
+    leaderCommit: 2,
+  });
+  assert.equal(follower.commitIndex, 1, "must not commit unverified entry #2");
+  assert.equal(r1.committedEntries.length, 0);
+
+  // Compacted (snapshotIndex > 0) case: stale RPC wholly behind snapshotIndex must not commit unverified suffix
+  assert.equal(follower.compact(1, "snap-1").ok, true);
+  assert.equal(follower.snapshotIndex, 1);
+  assert.equal(follower.log.length, 1); // still holds uncommitted entry #2
+  const r2 = follower.stepMessage({
+    type: "AppendEntriesReq",
+    term: 2,
+    from: "s3",
+    to: "s2",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [{ term: 1, command: "A" }],
+    leaderCommit: 2,
+  });
+  assert.equal(follower.commitIndex, 1, "stale pre-snapshot RPC must not commit unverified suffix entry #2");
+  assert.equal(r2.committedEntries.length, 0);
+});
+
+test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex below matchIndex + 1", () => {
+  const leader = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
+  leader.startElection();
+  leader.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
+  assert.equal(leader.role, "leader");
+
+  leader.propose("c1");
+  leader.propose("c2");
+  leader.stepMessage({
+    type: "AppendEntriesResp",
+    term: 1,
+    from: "s2",
+    to: "s1",
+    success: true,
+    matchIdx: 2,
+    conflictTerm: 0,
+    conflictIndex: 1,
+  });
+  assert.equal(leader.matchIndex.get("s2"), 2);
+  assert.equal(leader.nextIndex.get("s2"), 3);
+
+  // Delayed/stale rejection from earlier in term 1
+  const staleReject = leader.stepMessage({
+    type: "AppendEntriesResp",
+    term: 1,
+    from: "s2",
+    to: "s1",
+    success: false,
+    matchIdx: 0,
+    conflictTerm: 1,
+    conflictIndex: 1,
+  });
+  assert.equal(leader.nextIndex.get("s2"), 3);
+  assert.equal(staleReject.messages.length, 0);
+});
+
+test("RaftNode §6: removed leader broadcasts committed C_new before stepping down, and 1-node shrink commits cleanly", () => {
+  // Case A: s1 leads {s1, s2, s3} -> {s2, s3, s4}; when C_new commits, s1 broadcasts leaderCommit before stepping down
+  const s1 = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
+  s1.startElection();
+  s1.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
+  assert.equal(s1.role, "leader");
+
+  assert.equal(s1.proposeConfigChange(["s2", "s3", "s4"]).ok, true);
+  // C_old,new at index 1 needs majority of {s1,s2,s3} (s1+s2) AND majority of {s2,s3,s4} (s2+s4)
+  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
+  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
+  // C_old,new committed -> C_new appended at index 2!
+  assert.equal(s1.config.inJoint, false);
+  assert.deepEqual(s1.config.oldMembers, ["s2", "s3", "s4"]);
+  assert.equal(s1.lastLogIndex(), 2);
+
+  // Replicate C_new (index 2) to majority of C_new ({s2, s4})
+  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  const finalReady = s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  assert.equal(s1.role, "follower");
+  assert.equal(s1.commitIndex, 2);
+  const aeNotifs = finalReady.messages.filter(m => m.type === "AppendEntriesReq");
+  assert.equal(aeNotifs.length, 3);
+  assert.ok(aeNotifs.every(m => m.type === "AppendEntriesReq" && m.leaderCommit === 2));
+
+  // Case B: shrinking {s1, s2, s3} -> {s1} commits C_new immediately once C_old,new commits
+  const solo = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
+  solo.startElection();
+  solo.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
+  assert.equal(solo.proposeConfigChange(["s1"]).ok, true);
+  solo.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
+  assert.equal(solo.config.inJoint, false);
+  assert.deepEqual(solo.config.oldMembers, ["s1"]);
+  assert.equal(solo.commitIndex, 2);
+  assert.equal(solo.role, "leader");
 });

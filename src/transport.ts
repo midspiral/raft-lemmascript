@@ -68,6 +68,7 @@ export class HttpTransport implements RaftTransport {
         return;
       }
       const chunks: Buffer[] = [];
+      req.on("error", () => {});
       req.on("data", chunk => chunks.push(chunk as Buffer));
       req.on("end", () => {
         try {

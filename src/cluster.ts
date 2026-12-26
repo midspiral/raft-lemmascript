@@ -341,7 +341,8 @@ export class RaftCluster {
       if (n.commitIndex > nextLog.length) {
         this.commitConflict = true;
       }
-      const nextCommit = advanceFollowerCommit(oldCommit, req.leaderCommit, nextLog.length);
+      const effectiveLeaderCommit = Math.min(req.leaderCommit, req.prevLogIdx + req.entries.length);
+      const nextCommit = advanceFollowerCommit(oldCommit, effectiveLeaderCommit, nextLog.length);
       if (req.term > n.currentTerm) {
         n.currentTerm = req.term;
         n.votedFor = "";

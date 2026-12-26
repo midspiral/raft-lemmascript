@@ -496,6 +496,10 @@ module raft_snapshot {
     SnapshotBoundsInv and
     SnapshotStateMachineSafetyInv
 
+  observation compactedObs = compactedWitness
+  observation installedSnapshotObs = installedSnapshotWitness
+  observation snapshotRetainedSuffixObs = snapshotRetainedSuffixWitness
+
   // ── Deterministic Snapshot Scenario Test ─────────────────────
 
   run compactAndInstallWithSuffixRetentionTest = {
