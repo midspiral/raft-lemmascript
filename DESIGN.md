@@ -9,7 +9,7 @@
 
 ## Four-Layer Architecture
 
-### 1. Unbounded Verified Core ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) → 130 VCs, 0 errors)
+### 1. Unbounded Verified Core ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) → 131 VCs, 0 errors)
 Verified in Dafny with zero axioms:
 - **Semantic Log Entries & Config Validation:** `EntryPayload` (`"command" | "config" | "noop"`), `LogEntry = { term, payload }`, structural equality (`entryPayloadEquals`, `logEntryEquals`, `logsAgreeUpTo`), unique non-empty member validation (`hasValidMembers`, `isValidVotingConfig`, `isValidConfigPayload`), and rightmost prefix config lookup (`lastConfigOffsetInPrefix`, `hasValidConfigAfterPrefix`).
 - **§5 Election & Quorum Math:** `isQuorum`, `countVotes`, `countBothVotes`, constructive unbounded **Quorum Intersection** (`findQuorumOverlap`), `isLogUpToDate`, `canGrantVote`.
@@ -41,7 +41,7 @@ All three specs import `src/raft.contracts.qnt` directly:
 - **Dual `quint-connect` MBT:**
   - [`test/mbt.ts`](test/mbt.ts): 60 traces / **2,160 steps** locking `RaftCluster` + RPC sets to `specs/raft.qnt`.
   - [`test/mbt-node.ts`](test/mbt-node.ts): 120 traces / **5,497 steps** locking 3 independent `RaftNode` + `MemoryStorage` instances (exercising real `AppendEntriesResp` successes/rejections, `advanceCommit()`, outgoing messages, `nextIndex` bounds, and storage reload on `restart`) to `specs/raft.qnt`.
-- **Unit & Integration Suite ([`test/raft.test.ts`](test/raft.test.ts), [`test/integration.test.ts`](test/integration.test.ts)):** 34 tests covering real `FileStorage` + `HttpTransport`, leader crash/disk reload, WAL v3 & RPC v2 boundary codec validation (`src/codec.ts`, NC-1a), KV `__proto__` snapshot safety, full-cluster restart recovery via §8 no-op, persistence & directory-`fsync` failure injection, asymmetric & 5-node partition recovery via §9.6 Pre-Vote + leader CheckQuorum, automatic §7 snapshot compaction + empty/duplicate-member config rejection (NC-5a) + snapshot-to-index mismatch rejection (NC-5b), live §6 reconfiguration + removed-follower lease protection, 3→5 expansion under partition, custom `StateMachine` in-place restart & entry-payload isolation, and mutation CI gate enforcement.
+- **Unit & Integration Suite ([`test/raft.test.ts`](test/raft.test.ts), [`test/integration.test.ts`](test/integration.test.ts)):** 36 tests covering real `FileStorage` + `HttpTransport`, leader crash/disk reload, WAL v3 & RPC v2 boundary codec validation (`src/codec.ts`, NC-1a), KV `__proto__` snapshot safety, full-cluster restart recovery via §8 no-op, persistence & directory-`fsync` failure injection, asymmetric & 5-node partition recovery via §9.6 Pre-Vote + leader CheckQuorum, automatic §7 snapshot compaction + empty/duplicate-member config rejection (NC-5a) + explicit-capture-index mismatch rejection (NC-5b) + 20,001-entry stack-safe recovery/compaction, live §6 reconfiguration + non-joint empty-`newMembers` precondition coverage + removed-follower lease protection, 3→5 expansion under partition, custom `StateMachine` in-place restart & entry-payload isolation, and mutation CI gate enforcement.
 
 ---
 

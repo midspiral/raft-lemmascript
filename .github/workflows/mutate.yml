@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   mutate:
-    name: Quint Contract Mutation Suite (26 clauses)
+    name: Quint Contract Mutation Suite (30 clauses)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

@@ -234,6 +234,12 @@ export class RaftNode {
   private heartbeatElapsed = 0;
 
   constructor(options: RaftNodeOptions) {
+    if (typeof options.id !== "string" || options.id === "") {
+      throw new Error("RaftNode id must be a non-empty string");
+    }
+    if (options.peers !== undefined && options.peers.some(p => typeof p !== "string" || p === "")) {
+      throw new Error("peers must contain non-empty member IDs");
+    }
     this.id = options.id;
     this.electionTimeoutMin = options.electionTimeoutMin ?? 10;
     this.electionTimeoutMax = options.electionTimeoutMax ?? 20;
@@ -254,6 +260,9 @@ export class RaftNode {
       : options.initialMembers !== undefined
         ? [...options.initialMembers].sort()
         : uniqueSorted([options.id, ...(options.peers ?? [])]);
+    if (initialMembers.length > 0 && !hasValidMembers(initialMembers)) {
+      throw new Error("initialMembers must contain non-empty, pairwise distinct member IDs");
+    }
     this.snapshotConfig = { oldMembers: initialMembers, newMembers: [...initialMembers], inJoint: false };
     this.config = cloneConfig(this.snapshotConfig);
 
@@ -512,21 +521,25 @@ export class RaftNode {
   }
 
   private hasQuorumInSet(voters: ReadonlySet<string>): boolean {
-    if (this.config.oldMembers.length === 0) return false;
-    if (this.config.inJoint && this.config.newMembers.length === 0) return false;
+    if (!isValidVotingConfig(this.config)) return false;
     let oldVotes = 0;
     for (const m of this.config.oldMembers) {
       if (voters.has(m)) oldVotes += 1;
     }
-    let newVotes = 0;
-    for (const m of this.config.newMembers) {
-      if (voters.has(m)) newVotes += 1;
+    let newVotes = oldVotes;
+    let newSize = this.config.oldMembers.length;
+    if (this.config.inJoint) {
+      newVotes = 0;
+      for (const m of this.config.newMembers) {
+        if (voters.has(m)) newVotes += 1;
+      }
+      newSize = this.config.newMembers.length;
     }
     return isJointQuorum(
       oldVotes,
       this.config.oldMembers.length,
       newVotes,
-      this.config.newMembers.length,
+      newSize,
       this.config.inJoint,
     );
   }
@@ -540,16 +553,18 @@ export class RaftNode {
   }
 
   private advanceLeaderCommit(messages: RaftMessage[]): boolean {
-    if (this.role !== "leader" || this.config.oldMembers.length === 0) return false;
-    if (this.config.inJoint && this.config.newMembers.length === 0) return false;
+    if (this.role !== "leader" || !isValidVotingConfig(this.config)) return false;
     this.matchIndex.set(this.id, this.lastLogIndex());
 
     const relOldMatches = this.config.oldMembers.map(m =>
       Math.max(0, (this.matchIndex.get(m) ?? 0) - this.snapshotIndex),
     );
-    const relNewMatches = this.config.newMembers.map(m =>
-      Math.max(0, (this.matchIndex.get(m) ?? 0) - this.snapshotIndex),
-    );
+    const relNewMatches = this.config.inJoint
+      ? this.config.newMembers.map(m =>
+          Math.max(0, (this.matchIndex.get(m) ?? 0) - this.snapshotIndex),
+        )
+      : relOldMatches;
+    const newSize = this.config.inJoint ? this.config.newMembers.length : this.config.oldMembers.length;
     const relCommit = Math.max(0, this.commitIndex - this.snapshotIndex);
 
     const nextRel = computeJointCommitIndex(
@@ -557,7 +572,7 @@ export class RaftNode {
       relOldMatches,
       this.config.oldMembers.length,
       relNewMatches,
-      this.config.newMembers.length,
+      newSize,
       this.config.inJoint,
       this.currentTerm,
       relCommit,
@@ -800,9 +815,12 @@ export class RaftNode {
   compact(
     compactTo: number,
     snapshotData: string,
-    snapshotAppliedIndex: number = this.lastApplied,
+    snapshotAppliedIndex: number,
   ): { ok: boolean; ready: NodeReady } {
     if (
+      !Number.isInteger(compactTo) ||
+      !Number.isInteger(snapshotAppliedIndex) ||
+      snapshotAppliedIndex < 0 ||
       !canCompactLog(
         this.snapshotIndex,
         this.commitIndex,
@@ -1307,7 +1325,9 @@ export class RaftNode {
   }
 
   private handleInstallSnapshotReq(msg: Extract<RaftMessage, { type: "InstallSnapshotReq" }>): NodeReady {
-    if (!isValidClusterConfigShape(msg.config)) {
+    // Reject malformed, empty-membership, or duplicate-voter snapshots fail-closed
+    // BEFORE mutating term, vote, role, leaderId, timers, or persisted state.
+    if (!isValidClusterConfigShape(msg.config) || !isValidVotingConfig(msg.config)) {
       return {
         messages: [
           {
@@ -1353,7 +1373,6 @@ export class RaftNode {
     this.lastLeaderContactTick = this.tickCount;
     this.resetElectionTimer();
 
-    const hasValidConfig = isValidVotingConfig(msg.config);
     if (
       !canAcceptSnapshot(
         this.currentTerm,
@@ -1373,8 +1392,8 @@ export class RaftNode {
             term: this.currentTerm,
             from: this.id,
             to: msg.from,
-            success: hasValidConfig,
-            matchIdx: hasValidConfig ? Math.max(this.snapshotIndex, this.commitIndex) : 0,
+            success: true,
+            matchIdx: Math.max(this.snapshotIndex, this.commitIndex),
           },
         ],
         committedEntries: [],

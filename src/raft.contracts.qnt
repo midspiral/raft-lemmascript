@@ -125,22 +125,22 @@ module raft_contracts {
   pure def isValidConfigPayload_valid(p: EntryPayload): Set[bool] =
     Set(true, false).filter(_r => isValidConfigPayload_ensures(p, _r))
 
-  pure def lastConfigOffsetInPrefixFrom_requires(log: List[LogEntry], idx: int): bool =
-    ((0 <= idx)) and ((idx <= log.length()))
+  pure def lastConfigOffsetInRange_requires(log: List[LogEntry], lo: int, hi: int): bool =
+    ((0 <= lo)) and ((lo <= hi)) and ((hi <= log.length()))
 
-  pure def lastConfigOffsetInPrefixFrom_ensures(log: List[LogEntry], idx: int, res: int): bool =
-    (((res == (-1)) or ((0 <= res) and (res < idx)))) and
+  pure def lastConfigOffsetInRange_ensures(log: List[LogEntry], lo: int, hi: int, res: int): bool =
+    (((res == (-1)) or ((lo <= res) and (res < hi)))) and
     (((res >= 0) implies EntryPayload_is_config(log[res].payload))) and
-    (((res >= 0) implies (res + 1).to((idx - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))) and
-    (((res == (-1)) implies 0.to((idx - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))
+    (((res >= 0) implies (res + 1).to((hi - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))) and
+    (((res == (-1)) implies lo.to((hi - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))
 
-  // Nondeterministic oracle: ALL return values permitted by lastConfigOffsetInPrefixFrom's LemmaScript contract
-  pure def lastConfigOffsetInPrefixFrom_valid(log: List[LogEntry], idx: int): Set[int] =
-    Set((-1)).union(0.to((idx - 1))).filter(_r => lastConfigOffsetInPrefixFrom_ensures(log, idx, _r))
+  // Nondeterministic oracle: ALL return values permitted by lastConfigOffsetInRange's LemmaScript contract
+  pure def lastConfigOffsetInRange_valid(log: List[LogEntry], lo: int, hi: int): Set[int] =
+    Set((-1)).union(lo.to((hi - 1))).filter(_r => lastConfigOffsetInRange_ensures(log, lo, hi, _r))
 
-  // Contract-backed selector (unique when lastConfigOffsetInPrefixFrom's contract is uniquely determining)
-  pure def lastConfigOffsetInPrefixFrom(log: List[LogEntry], idx: int): int =
-    lastConfigOffsetInPrefixFrom_valid(log, idx).fold(-1, (_acc, _r) => _r)
+  // Contract-backed selector (unique when lastConfigOffsetInRange's contract is uniquely determining)
+  pure def lastConfigOffsetInRange(log: List[LogEntry], lo: int, hi: int): int =
+    lastConfigOffsetInRange_valid(log, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def lastConfigOffsetInPrefix_requires(log: List[LogEntry], count: int): bool =
     ((0 <= count)) and ((count <= log.length()))
@@ -588,7 +588,7 @@ module raft_contracts {
     Set((if (((conflictTerm > 0) and (conflictIndex < currentNext))) conflictIndex else (if ((currentNext > 1)) (currentNext - 1) else 1))).filter(_r => nextIndexOnReject_ensures(currentNext, conflictTerm, conflictIndex, _r))
 
   pure def isJointQuorum_requires(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool): bool =
-    ((oldSize >= 1)) and ((newSize >= 1))
+    ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1)))
 
   pure def isJointQuorum(oldVotes: int, oldSize: int, newVotes: int, newSize: int, inJoint: bool): bool =
     (isQuorum(oldVotes, oldSize) and (not(inJoint) or isQuorum(newVotes, newSize)))
@@ -614,7 +614,7 @@ module raft_contracts {
     Set(true, false).filter(_r => canStartConfigChange_ensures(isLeader, inJoint, commitIndex, lastConfigIndex, _r))
 
   pure def canCommitJointIndex_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool =
-    ((oldSize >= 1)) and ((newSize >= 1)) and ((currentCommit >= 0)) and ((1 <= idx)) and ((idx <= log.length()))
+    ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1))) and ((currentCommit >= 0)) and ((1 <= idx)) and ((idx <= log.length()))
 
   pure def canCommitJointIndex(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool =
     (((idx > currentCommit) and (log[(idx - 1)].term == currentTerm)) and isJointQuorum(countReplicatedAt(oldMatchIndices, idx), oldSize, countReplicatedAt(newMatchIndices, idx), newSize, inJoint))
@@ -627,7 +627,7 @@ module raft_contracts {
     Set(true, false).filter(_r => canCommitJointIndex_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx, _r))
 
   pure def computeJointCommitIndexFrom_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool =
-    ((oldSize >= 1)) and ((newSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length())) and ((currentCommit <= idx)) and ((idx <= log.length()))
+    ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1))) and ((0 <= currentCommit)) and ((currentCommit <= log.length())) and ((currentCommit <= idx)) and ((idx <= log.length()))
 
   pure def computeJointCommitIndexFrom_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int, res: int): bool =
     ((currentCommit <= res)) and
@@ -644,7 +644,7 @@ module raft_contracts {
     computeJointCommitIndexFrom_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx).fold(-1, (_acc, _r) => _r)
 
   pure def computeJointCommitIndex_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): bool =
-    ((oldSize >= 1)) and ((newSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length()))
+    ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1))) and ((0 <= currentCommit)) and ((currentCommit <= log.length()))
 
   pure def computeJointCommitIndex_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, res: int): bool =
     ((currentCommit <= res)) and

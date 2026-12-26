@@ -94,7 +94,7 @@ Look at the architecture of `raft-lemmascript`:
        │
        ├──▶ LemmaScript / Dafny (src/raft.dfy)
        │      Proves: code ⇒ contract for ALL cluster sizes N >= 1, ALL log lengths L >= 0
-       │      Result: 130 verified, 0 errors
+       │      Result: 131 verified, 0 errors
        │
        └──▶ lemmascript-quint (src/raft.contracts.qnt)
               Compiles //@ contracts directly into Quint predicates & nondeterministic *_valid oracles
@@ -143,7 +143,7 @@ npm run verify:core
 Generated: .../raft-lemmascript/src/raft.dfy.gen
 Running dafny verify...
 
-Dafny program verifier finished with 130 verified, 0 errors
+Dafny program verifier finished with 131 verified, 0 errors
 ```
 
 Open [`src/raft.ts`](src/raft.ts) and look at three functions to see what Dafny just proved for *all* $N \ge 1, L \ge 0$:
@@ -211,7 +211,7 @@ This runs two `quint-connect` MBT harnesses:
 npm test
 ```
 
-Runs 34 tests covering:
+Runs 36 tests covering:
 - Constructive quorum intersection up to $N = 51$ nodes and 7-node / 250-entry commit calculations.
 - `RaftNode` edge cases: Figure 2 Step 5 commit capping, stale `AppendEntriesResp` `nextIndex` bounds + snapshot repair, non-voting joining startup, removed-leader commit broadcast, and 1-node shrink.
 - Full 3-node → 4-node `FileStorage` (disk `fsync`) lifecycle: leader crash + disk reload, network partition + stale-leader heal, automatic §7 snapshotting + `InstallSnapshot`, and live §6 joint-consensus reconfiguration.
@@ -224,7 +224,7 @@ Runs 34 tests covering:
 
 | File | Role |
 |---|---|
-| [`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) | Unbounded §5/§6/§7 Raft math + semantic `EntryPayload` + 130 Dafny VCs |
+| [`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) | Unbounded §5/§6/§7 Raft math + semantic `EntryPayload` + 131 Dafny VCs |
 | [`src/codec.ts`](src/codec.ts) | Strict versioned WAL v3 & RPC v2 boundary codecs |
 | [`src/raft.contracts.qnt`](src/raft.contracts.qnt) | Auto-generated Quint contracts & `*_valid` oracles |
 | [`specs/raft.qnt`](specs/raft.qnt), [`raft_snapshot.qnt`](specs/raft_snapshot.qnt), [`raft_membership.qnt`](specs/raft_membership.qnt) | Multi-node Quint protocols (§5, §7, §6) |

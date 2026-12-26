@@ -16,11 +16,13 @@ import {
   canAcceptSnapshot,
   canCompactLog,
   computeCommitIndex,
+  computeJointCommitIndex,
   countVotes,
   findFirstConflict,
   findQuorumOverlap,
   hasValidConfigAfterPrefix,
   hasValidMembers,
+  isJointQuorum,
   isQuorum,
   isValidVotingConfig,
   mergeLog,
@@ -406,46 +408,76 @@ test("RaftNode §7+§6 (NC-5a): joining node cannot compact into empty-membershi
   assert.deepEqual(s4.snapshotConfig.oldMembers, ["s1", "s2", "s3"]);
   assert.equal(s4.snapshotConfig.inJoint, true);
 
-  // Existing voter rejects empty-membership and duplicate-member InstallSnapshotReq
-  const s2 = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"] });
+  // Existing voter rejects empty-membership and duplicate-member InstallSnapshotReq fail-closed
+  // BEFORE mutating term, vote, role, leaderId, or persisting anything (even with a higher term!)
+  const leader = new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"] });
+  leader.startElection();
+  leader.stepMessage({
+    type: "RequestVoteResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s2",
+    to: "s1",
+    granted: true,
+  });
+  assert.equal(leader.role, "leader");
+  assert.equal(leader.currentTerm, 1);
+  assert.equal(leader.votedFor, "s1");
+
   assert.equal(
-    canAcceptSnapshot(0, 2, 0, 0, 5, { oldMembers: ["s1", "s1"], newMembers: ["s1", "s1"], inJoint: false }),
+    canAcceptSnapshot(1, 9, 0, 0, 5, { oldMembers: ["s1", "s1"], newMembers: ["s1", "s1"], inJoint: false }),
     false,
   );
-  const badSnapReady = s2.stepMessage({
+  const emptySnapMsg: RaftMessage = {
     type: "InstallSnapshotReq",
     protocolVersion: RPC_PROTOCOL_VERSION,
-    term: 2,
+    term: 9,
     from: "s4",
-    to: "s2",
+    to: "s1",
     lastIncludedIndex: 5,
     lastIncludedTerm: 1,
     data: "{}",
     config: { oldMembers: [], newMembers: [], inJoint: false },
-  });
-  assert.equal(s2.snapshotIndex, 0);
-  assert.deepEqual(s2.config.oldMembers, ["s1", "s2", "s3"]);
+  };
+  assert.throws(() => decodeRaftMessage(emptySnapMsg), /Invalid InstallSnapshotReq/);
+  const badSnapReady = leader.stepMessage(emptySnapMsg);
+  assert.equal(badSnapReady.persist, undefined, "empty-config snapshot must not persist higher term");
+  assert.equal(leader.role, "leader", "empty-config snapshot must not demote leader");
+  assert.equal(leader.currentTerm, 1, "empty-config snapshot must not bump term");
+  assert.equal(leader.votedFor, "s1", "empty-config snapshot must not clear vote");
+  assert.equal(leader.leaderId, "s1", "empty-config snapshot must not overwrite leaderId");
+  assert.equal(leader.snapshotIndex, 0);
+  assert.deepEqual(leader.config.oldMembers, ["s1", "s2", "s3"]);
   assert.equal(badSnapReady.messages.length, 1);
   assert.equal(badSnapReady.messages[0].type, "InstallSnapshotResp");
   assert.equal(badSnapReady.messages[0].success, false);
 
-  const dupSnapReady = s2.stepMessage({
+  const dupSnapMsg: RaftMessage = {
     type: "InstallSnapshotReq",
     protocolVersion: RPC_PROTOCOL_VERSION,
-    term: 2,
+    term: 10,
     from: "s4",
-    to: "s2",
+    to: "s1",
     lastIncludedIndex: 5,
     lastIncludedTerm: 1,
     data: "{}",
     config: { oldMembers: ["s1", "s1", "s2"], newMembers: ["s1", "s1", "s2"], inJoint: false },
-  });
-  assert.equal(s2.snapshotIndex, 0);
+  };
+  assert.throws(() => decodeRaftMessage(dupSnapMsg), /Invalid InstallSnapshotReq/);
+  const dupSnapReady = leader.stepMessage(dupSnapMsg);
+  assert.equal(dupSnapReady.persist, undefined, "duplicate-voter snapshot must not persist higher term");
+  assert.equal(leader.role, "leader", "duplicate-voter snapshot must not demote leader");
+  assert.equal(leader.currentTerm, 1, "duplicate-voter snapshot must not bump term");
+  assert.equal(leader.votedFor, "s1", "duplicate-voter snapshot must not clear vote");
+  assert.equal(leader.leaderId, "s1", "duplicate-voter snapshot must not overwrite leaderId");
+  assert.equal(leader.snapshotIndex, 0);
   assert.equal(dupSnapReady.messages.length, 1);
   assert.equal(dupSnapReady.messages[0].type, "InstallSnapshotResp");
   assert.equal(dupSnapReady.messages[0].success, false);
 
-  // Duplicate/empty members rejected by constructor and proposeConfigChange
+  // Duplicate/empty members rejected across explicit initialMembers, peers fallback, id, and proposeConfigChange
+  assert.throws(() => new RaftNode({ id: "", peers: ["s2"] }), /non-empty/);
+  assert.throws(() => new RaftNode({ id: "s1", peers: ["s2", ""] }), /non-empty/);
   assert.throws(() => new RaftNode({ id: "s1", initialMembers: ["s1", "s1"] }), /pairwise distinct/);
   const solo = new RaftNode({ id: "s1", initialMembers: ["s1"] });
   solo.startElection();
@@ -453,38 +485,166 @@ test("RaftNode §7+§6 (NC-5a): joining node cannot compact into empty-membershi
   assert.equal(solo.proposeConfigChange(["s1", ""]).ok, false);
 });
 
-test("RaftNode §7 (NC-5b): compaction rejects snapshot-to-index mismatch and unapplied indices", () => {
+test("RaftNode §7 (NC-5b): compaction requires explicit capture index and rejects snapshot-to-index mismatch", () => {
   const s1 = new RaftNode({ id: "s1", initialMembers: ["s1"], appendNoOpOnElection: false });
+  const kv = new KVStateMachine();
   s1.startElection();
   assert.equal(s1.role, "leader");
 
-  // Apply 2 increments -> commitIndex = 2, lastApplied = 2
-  s1.propose("inc");
-  s1.propose("inc");
-  assert.equal(s1.commitIndex, 2);
-  assert.equal(s1.lastApplied, 2);
+  // Commit write #1 (index 1) and write #2 (index 2), capture KV snapshot at index 2
+  const r1 = s1.propose(JSON.stringify({ op: "set", key: "k1", value: "v1" }));
+  const r2 = s1.propose(JSON.stringify({ op: "set", key: "k2", value: "v2" }));
+  for (const e of [...r1.ready.committedEntries, ...r2.ready.committedEntries]) {
+    if (e.payload.tag === "command") kv.apply(e.payload.command, e.index);
+  }
+  const snapAt2 = kv.snapshot();
+  const snapAt2Index = kv.lastAppliedIndex;
+  assert.equal(snapAt2Index, 2);
+
+  // Commit write #3 (index 3) AFTER capturing snapAt2 -> lastApplied is now 3!
+  const r3 = s1.propose(JSON.stringify({ op: "set", key: "k3", value: "v3" }));
+  for (const e of r3.ready.committedEntries) {
+    if (e.payload.tag === "command") kv.apply(e.payload.command, e.index);
+  }
+  assert.equal(s1.commitIndex, 3);
+  assert.equal(s1.lastApplied, 3);
 
   // Verified contract directly rejects compactTo != snapshotAppliedIndex and compactTo > lastApplied
-  assert.equal(canCompactLog(0, 2, 2, 2, s1.snapshotConfig, s1.log, 1), false);
-  assert.equal(canCompactLog(0, 2, 1, 2, s1.snapshotConfig, s1.log, 2), false);
-  assert.equal(canCompactLog(0, 2, 2, 2, s1.snapshotConfig, s1.log, 2), true);
+  assert.equal(canCompactLog(0, 3, 3, 2, s1.snapshotConfig, s1.log, 3), false);
+  assert.equal(canCompactLog(0, 3, 2, 3, s1.snapshotConfig, s1.log, 3), false);
+  assert.equal(canCompactLog(0, 3, 3, 3, s1.snapshotConfig, s1.log, 2), false);
+  assert.equal(canCompactLog(0, 3, 3, 2, s1.snapshotConfig, s1.log, 2), true);
 
-  // Attempting to compact through index 1 using a snapshot captured at applied index 2 MUST be refused
-  // (otherwise replaying index 2 on top of snap@2 would duplicate increment -> 3!)
-  const mismatch = s1.compact(1, JSON.stringify({ count: 2 }), 2);
-  assert.equal(mismatch.ok, false);
+  // Omitting snapshotAppliedIndex (legacy 2-arg call) MUST fail closed instead of defaulting to lastApplied!
+  const omittedCaptureIdx = (s1.compact as unknown as (to: number, data: string) => { ok: boolean })(3, snapAt2);
+  assert.equal(omittedCaptureIdx.ok, false, "omitting explicit snapshotAppliedIndex must fail closed");
   assert.equal(s1.snapshotIndex, 0);
 
-  // Attempting to compact through index 2 using a stale snapshot captured at index 1 MUST also be refused
-  const staleSnap = s1.compact(2, JSON.stringify({ count: 1 }), 1);
-  assert.equal(staleSnap.ok, false);
+  // Compacting through index 3 with stale snapAt2 (captured at index 2) MUST fail (would lose k3!)
+  const staleAt3 = s1.compact(3, snapAt2, snapAt2Index);
+  assert.equal(staleAt3.ok, false);
   assert.equal(s1.snapshotIndex, 0);
 
-  // Matching boundary compact(2, snap@2, 2) succeeds cleanly
-  const ok = s1.compact(2, JSON.stringify({ count: 2 }), 2);
-  assert.equal(ok.ok, true);
+  // Compacting through index 2 with snapAt3 (captured at index 3) MUST fail (would replay index 3!)
+  const snapAt3 = kv.snapshot();
+  const aheadAt2 = s1.compact(2, snapAt3, 3);
+  assert.equal(aheadAt2.ok, false);
+  assert.equal(s1.snapshotIndex, 0);
+
+  // Matching boundary compact(2, snapAt2, 2) retains index 3 in suffix so restart preserves k1, k2, AND k3!
+  assert.equal(s1.compact(2, snapAt2, snapAt2Index).ok, true);
   assert.equal(s1.snapshotIndex, 2);
-  assert.equal(s1.log.length, 0);
+  assert.equal(s1.log.length, 1);
+  const restarted = new RaftNode({ id: "s1", initialMembers: ["s1"], persisted: s1.persistedSnapshot() });
+  const kvRestart = new KVStateMachine();
+  kvRestart.restore(restarted.snapshotData);
+  assert.equal(kvRestart.get("k1"), "v1");
+  assert.equal(kvRestart.get("k2"), "v2");
+  assert.equal(restarted.log[0].payload.tag, "command");
+  if (restarted.log[0].payload.tag === "command") {
+    kvRestart.apply(restarted.log[0].payload.command, 3);
+  }
+  assert.equal(kvRestart.get("k3"), "v3");
+});
+
+test("RaftNode large-log recovery & compaction (20,001 entries): O(log n) config lookup and O(1)-stack suffix compaction do not overflow", () => {
+  const entries: LogEntry[] = [];
+  for (let i = 1; i <= 20001; i++) {
+    if (i === 10000) {
+      entries.push(configEntry(1, { oldMembers: ["s1", "s2", "s3"], newMembers: ["s1", "s2", "s3"], inJoint: false }));
+    } else {
+      entries.push(commandEntry(1, `cmd-${i}`));
+    }
+  }
+  const wal: PersistedState = {
+    formatVersion: WAL_FORMAT_VERSION,
+    currentTerm: 1,
+    votedFor: "s1",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: { oldMembers: ["s1"], newMembers: ["s1"], inJoint: false },
+    log: entries,
+  };
+
+  // Recovery with 20,001 entries must not stack overflow and must find the config at index 10,000
+  const decoded = decodePersistedState(wal);
+  const node = new RaftNode({ id: "s1", initialMembers: ["s1"], persisted: decoded });
+  assert.equal(node.lastLogIndex(), 20001);
+  assert.deepEqual(node.config.oldMembers, ["s1", "s2", "s3"]);
+  assert.equal(node.lastConfigIndex, 10000);
+
+  // Advance commit/applied through all 20,001 entries and exercise BOTH small-prefix (retaining 20,000)
+  // and full-prefix (scanning 20,000) live compactions without stack overflow!
+  node.stepMessage({
+    type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s2",
+    to: "s1",
+    prevLogIdx: 20001,
+    prevLogTerm: 1,
+    entries: [],
+    leaderCommit: 20001,
+  });
+  assert.equal(node.commitIndex, 20001);
+  assert.equal(node.lastApplied, 20001);
+
+  const partial = node.compact(1, "snap-1", 1);
+  assert.equal(partial.ok, true);
+  assert.equal(node.snapshotIndex, 1);
+  assert.equal(node.log.length, 20000);
+
+  const full = node.compact(20001, "snap-20001", 20001);
+  assert.equal(full.ok, true);
+  assert.equal(node.snapshotIndex, 20001);
+  assert.equal(node.log.length, 0);
+  assert.deepEqual(node.snapshotConfig.oldMembers, ["s1", "s2", "s3"]);
+});
+
+test("RaftNode & verified core: valid non-joint config with empty newMembers satisfies preconditions across WAL recovery, election, and commit", () => {
+  const nonJointEmptyNew = { oldMembers: ["s1", "s2", "s3"], newMembers: [] as string[], inJoint: false };
+  assert.equal(isValidVotingConfig(nonJointEmptyNew), true);
+  // Preconditions on verified helpers accept newSize = 0 when inJoint === false
+  assert.equal(isJointQuorum(2, 3, 0, 0, false), true);
+  assert.equal(computeJointCommitIndex([commandEntry(1, "A")], [1, 1, 0], 3, [], 0, false, 1, 0), 1);
+
+  const wal: PersistedState = {
+    formatVersion: WAL_FORMAT_VERSION,
+    currentTerm: 1,
+    votedFor: "",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: nonJointEmptyNew,
+    log: [],
+  };
+  const s1 = new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], persisted: decodePersistedState(wal) });
+  assert.deepEqual(s1.config.newMembers, []);
+  s1.startElection();
+  s1.stepMessage({
+    type: "RequestVoteResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 2,
+    from: "s2",
+    to: "s1",
+    granted: true,
+  });
+  assert.equal(s1.role, "leader");
+  const prop = s1.propose("after-nonjoint-recovery");
+  assert.equal(prop.ok, true);
+  s1.stepMessage({
+    type: "AppendEntriesResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 2,
+    from: "s2",
+    to: "s1",
+    success: true,
+    matchIdx: prop.index!,
+    conflictTerm: 0,
+    conflictIndex: 1,
+  });
+  assert.equal(s1.commitIndex, prop.index);
 });
 
 test("RaftNode §5+§6: application commands matching legacy internal prefixes never collide with internal entries", () => {

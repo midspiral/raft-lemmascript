@@ -141,18 +141,21 @@ export function isValidConfigPayload(p: EntryPayload): boolean {
 }
 
 //@ inline-ensures
-export function lastConfigOffsetInPrefixFrom(log: LogEntry[], idx: number): number {
+export function lastConfigOffsetInRange(log: LogEntry[], lo: number, hi: number): number {
   //@ verify
-  //@ contract Scans log[0..idx-1] right-to-left for the rightmost config entry offset, or -1 if none exists.
-  //@ requires 0 <= idx && idx <= log.length
-  //@ decreases idx
-  //@ ensures \result === -1 || (0 <= \result && \result < idx)
+  //@ contract Right-first divide-and-conquer search in log[lo..hi-1] for the rightmost config entry offset, or -1 if none exists (O(log n) stack depth).
+  //@ requires 0 <= lo && lo <= hi && hi <= log.length
+  //@ decreases hi - lo
+  //@ ensures \result === -1 || (lo <= \result && \result < hi)
   //@ ensures \result >= 0 ==> log[\result].payload.tag === "config"
-  //@ ensures \result >= 0 ==> forall(j, \result < j && j < idx ==> log[j].payload.tag !== "config")
-  //@ ensures \result === -1 ==> forall(j, 0 <= j && j < idx ==> log[j].payload.tag !== "config")
-  if (idx === 0) return -1;
-  if (log[idx - 1].payload.tag === "config") return idx - 1;
-  return lastConfigOffsetInPrefixFrom(log, idx - 1);
+  //@ ensures \result >= 0 ==> forall(j, \result < j && j < hi ==> log[j].payload.tag !== "config")
+  //@ ensures \result === -1 ==> forall(j, lo <= j && j < hi ==> log[j].payload.tag !== "config")
+  if (lo === hi) return -1;
+  if (hi - lo === 1) return log[lo].payload.tag === "config" ? lo : -1;
+  const mid = lo + Math.floor((hi - lo) / 2);
+  const right = lastConfigOffsetInRange(log, mid, hi);
+  if (right >= 0) return right;
+  return lastConfigOffsetInRange(log, lo, mid);
 }
 
 //@ inline-ensures
@@ -164,7 +167,7 @@ export function lastConfigOffsetInPrefix(log: LogEntry[], count: number): number
   //@ ensures \result >= 0 ==> log[\result].payload.tag === "config"
   //@ ensures \result >= 0 ==> forall(j, \result < j && j < count ==> log[j].payload.tag !== "config")
   //@ ensures \result === -1 ==> forall(j, 0 <= j && j < count ==> log[j].payload.tag !== "config")
-  return lastConfigOffsetInPrefixFrom(log, count);
+  return lastConfigOffsetInRange(log, 0, count);
 }
 
 export function hasValidConfigAfterPrefix(
@@ -393,33 +396,27 @@ export function takePrefix(log: LogEntry[], count: number): LogEntry[] {
   //@ verify
   //@ contract Exact log prefix: returns the first count entries of log unchanged.
   //@ requires 0 <= count && count <= log.length
-  //@ decreases count
   //@ ensures \result.length === count
   //@ ensures forall(i, 0 <= i && i < count ==> \result[i] === log[i])
-  if (count === 0) return [];
-  return [log[0], ...takePrefix(log.slice(1), count - 1)];
+  return log.slice(0, count);
 }
 
 export function sliceFrom(entries: LogEntry[], offset: number): LogEntry[] {
   //@ verify
   //@ contract Exact log suffix from offset: returns entries[offset..entries.length-1] unchanged.
   //@ requires 0 <= offset && offset <= entries.length
-  //@ decreases entries.length - offset
   //@ ensures \result.length === entries.length - offset
   //@ ensures forall(i, 0 <= i && i < \result.length ==> \result[i] === entries[offset + i])
-  if (offset === entries.length) return [];
-  return [entries[offset], ...sliceFrom(entries, offset + 1)];
+  return entries.slice(offset);
 }
 
 export function concatLogs(prefix: LogEntry[], suffix: LogEntry[]): LogEntry[] {
   //@ verify
   //@ contract Concatenates two logs while preserving every element in exact order.
-  //@ decreases prefix.length
   //@ ensures \result.length === prefix.length + suffix.length
   //@ ensures forall(i, 0 <= i && i < prefix.length ==> \result[i] === prefix[i])
   //@ ensures forall(j, 0 <= j && j < suffix.length ==> \result[prefix.length + j] === suffix[j])
-  if (prefix.length === 0) return suffix;
-  return [prefix[0], ...concatLogs(prefix.slice(1), suffix)];
+  return prefix.concat(suffix);
 }
 
 export function mergeLog(
@@ -676,7 +673,7 @@ export function isJointQuorum(
 ): boolean {
   //@ verify
   //@ contract Raft §6 Joint-Consensus quorum predicate: requires a strict majority of C_old, and whenever inJoint is true ALSO requires a strict majority of C_new.
-  //@ requires oldSize >= 1 && newSize >= 1
+  //@ requires oldSize >= 1 && (!inJoint || newSize >= 1)
   //@ ensures \result === (isQuorum(oldVotes, oldSize) && (!inJoint || isQuorum(newVotes, newSize)))
   return isQuorum(oldVotes, oldSize) && (!inJoint || isQuorum(newVotes, newSize));
 }
@@ -707,7 +704,7 @@ export function canCommitJointIndex(
 ): boolean {
   //@ verify
   //@ contract Joint-consensus Figure 8 commit guard (§5.4.2 + §6): advances commitIndex to idx iff idx > currentCommit, log[idx - 1].term === currentTerm, and both C_old (and C_new when inJoint) have replicated idx to a strict majority.
-  //@ requires oldSize >= 1 && newSize >= 1 && currentCommit >= 0 && 1 <= idx && idx <= log.length
+  //@ requires oldSize >= 1 && (!inJoint || newSize >= 1) && currentCommit >= 0 && 1 <= idx && idx <= log.length
   //@ ensures \result === (idx > currentCommit && log[idx - 1].term === currentTerm && isJointQuorum(countReplicatedAt(oldMatchIndices, idx), oldSize, countReplicatedAt(newMatchIndices, idx), newSize, inJoint))
   return (
     idx > currentCommit &&
@@ -735,7 +732,7 @@ export function computeJointCommitIndexFrom(
 ): number {
   //@ verify
   //@ contract Downward scan from idx for the highest joint-consensus commit-eligible index, falling back to currentCommit.
-  //@ requires oldSize >= 1 && newSize >= 1 && 0 <= currentCommit && currentCommit <= log.length
+  //@ requires oldSize >= 1 && (!inJoint || newSize >= 1) && 0 <= currentCommit && currentCommit <= log.length
   //@ requires currentCommit <= idx && idx <= log.length
   //@ decreases idx - currentCommit
   //@ ensures currentCommit <= \result && \result <= idx
@@ -782,7 +779,7 @@ export function computeJointCommitIndex(
 ): number {
   //@ verify
   //@ contract Joint-consensus leader commit advancement (§5.4.2 + §6): returns the highest index > currentCommit satisfying canCommitJointIndex, or currentCommit if none qualifies.
-  //@ requires oldSize >= 1 && newSize >= 1 && 0 <= currentCommit && currentCommit <= log.length
+  //@ requires oldSize >= 1 && (!inJoint || newSize >= 1) && 0 <= currentCommit && currentCommit <= log.length
   //@ ensures currentCommit <= \result && \result <= log.length
   //@ ensures \result > currentCommit ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, \result)
   //@ ensures forall(k, \result < k && k <= log.length ==> !canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))

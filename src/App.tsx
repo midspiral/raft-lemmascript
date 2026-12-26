@@ -543,8 +543,8 @@ export function App() {
 
       <footer className="footer">
         <span>
-          Pure helpers in <code>src/raft.ts</code> proved in Dafny (130 VCs, 0 axioms); bounded protocols
-          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 34 unit/integration tests.
+          Pure helpers in <code>src/raft.ts</code> proved in Dafny (131 VCs, 0 axioms); bounded protocols
+          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 36 unit/integration tests.
         </span>
         <span>
           Want real OS processes, disk <code>fsync</code> &amp; <code>SIGKILL</code>? Run{" "}

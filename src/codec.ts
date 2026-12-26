@@ -282,7 +282,8 @@ export function decodeRaftMessage(raw: unknown): RaftMessage {
         !isNonNegInt(m.lastIncludedIndex) ||
         !isNonNegInt(m.lastIncludedTerm) ||
         typeof m.data !== "string" ||
-        !isValidClusterConfigShape(m.config)
+        !isValidClusterConfigShape(m.config) ||
+        !isValidVotingConfig(m.config)
       ) {
         throw new Error("Invalid InstallSnapshotReq fields");
       }
