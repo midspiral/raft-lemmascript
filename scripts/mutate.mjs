@@ -64,7 +64,7 @@ export const MUTATION_SUITES = {
     main: "raft_membership",
     invariant: "MembershipSafety",
     fns: "isJointQuorum,canCommitJointIndex",
-    maxSamples: 400,
+    maxSamples: 800,
     maxSteps: 30,
     expected: {
       killed: [

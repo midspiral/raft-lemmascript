@@ -475,14 +475,40 @@ test("RaftNode §7+§6 (NC-5a): joining node cannot compact into empty-membershi
   assert.equal(dupSnapReady.messages[0].type, "InstallSnapshotResp");
   assert.equal(dupSnapReady.messages[0].success, false);
 
-  // Duplicate/empty members rejected across explicit initialMembers, peers fallback, id, and proposeConfigChange
+  // Duplicate/empty/sparse member arrays rejected across bootstrap, proposeConfigChange, and snapshots
+  const sparsePeers = ["s2", , "s3"] as unknown as string[];
+  const sparseMembers = ["s1", , "s3"] as unknown as string[];
   assert.throws(() => new RaftNode({ id: "", peers: ["s2"] }), /non-empty/);
   assert.throws(() => new RaftNode({ id: "s1", peers: ["s2", ""] }), /non-empty/);
+  assert.throws(() => new RaftNode({ id: "s1", peers: sparsePeers }), /non-empty/);
   assert.throws(() => new RaftNode({ id: "s1", initialMembers: ["s1", "s1"] }), /pairwise distinct/);
+  assert.throws(() => new RaftNode({ id: "s1", initialMembers: sparseMembers }), /dense array/);
+
+  const sparseSnapMsg: RaftMessage = {
+    type: "InstallSnapshotReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 11,
+    from: "s4",
+    to: "s1",
+    lastIncludedIndex: 5,
+    lastIncludedTerm: 1,
+    data: "{}",
+    config: { oldMembers: sparseMembers, newMembers: sparseMembers, inJoint: false },
+  };
+  assert.throws(() => decodeRaftMessage(sparseSnapMsg), /Invalid InstallSnapshotReq/);
+  const sparseSnapReady = leader.stepMessage(sparseSnapMsg);
+  assert.equal(sparseSnapReady.persist, undefined, "sparse-member snapshot must not persist higher term");
+  assert.equal(leader.role, "leader", "sparse-member snapshot must not demote leader");
+  assert.equal(leader.currentTerm, 1, "sparse-member snapshot must not bump term");
+  assert.equal(sparseSnapReady.messages.length, 1);
+  assert.equal(sparseSnapReady.messages[0].type, "InstallSnapshotResp");
+  assert.equal(sparseSnapReady.messages[0].success, false);
+
   const solo = new RaftNode({ id: "s1", initialMembers: ["s1"] });
   solo.startElection();
   assert.equal(solo.proposeConfigChange(["s1", "s1"]).ok, false);
   assert.equal(solo.proposeConfigChange(["s1", ""]).ok, false);
+  assert.equal(solo.proposeConfigChange(sparseMembers).ok, false);
 });
 
 test("RaftNode §7 (NC-5b): compaction requires explicit capture index and rejects snapshot-to-index mismatch", () => {

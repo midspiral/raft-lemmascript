@@ -44,6 +44,7 @@ import {
 import {
   RPC_PROTOCOL_VERSION,
   WAL_FORMAT_VERSION,
+  areValidLogEntries,
   cloneConfig,
   cloneEntry,
   clonePayload,
@@ -51,8 +52,9 @@ import {
   configEntry,
   configFromPayload,
   decodePersistedState,
+  isNonEmptyStringArray,
+  isStringArray,
   isValidClusterConfigShape,
-  isValidLogEntry,
   noopEntry,
 } from "./codec";
 import { clonePersistedState, type PersistedState } from "./storage-memory";
@@ -237,7 +239,7 @@ export class RaftNode {
     if (typeof options.id !== "string" || options.id === "") {
       throw new Error("RaftNode id must be a non-empty string");
     }
-    if (options.peers !== undefined && options.peers.some(p => typeof p !== "string" || p === "")) {
+    if (options.peers !== undefined && !isNonEmptyStringArray(options.peers)) {
       throw new Error("peers must contain non-empty member IDs");
     }
     this.id = options.id;
@@ -249,8 +251,11 @@ export class RaftNode {
     this.autoAdvanceCommit = options.autoAdvanceCommit ?? true;
     this.rng = options.rng ?? Math.random;
 
-    if (!options.join && options.initialMembers !== undefined && options.initialMembers.length > 0) {
-      if (!hasValidMembers(options.initialMembers)) {
+    if (!options.join && options.initialMembers !== undefined) {
+      if (!isStringArray(options.initialMembers)) {
+        throw new Error("initialMembers must be a dense array of non-empty member IDs");
+      }
+      if (options.initialMembers.length > 0 && !hasValidMembers(options.initialMembers)) {
         throw new Error("initialMembers must contain non-empty, pairwise distinct member IDs");
       }
     }
@@ -772,7 +777,7 @@ export class RaftNode {
 
   // ── Public API: Joint-Consensus Membership Change (§6) ──
   proposeConfigChange(newMembers: string[]): { ok: boolean; reason?: string; ready: NodeReady } {
-    if (!hasValidMembers(newMembers)) {
+    if (!isStringArray(newMembers) || !hasValidMembers(newMembers)) {
       return {
         ok: false,
         reason: "Cluster membership must be non-empty with distinct non-blank member IDs",
@@ -1067,7 +1072,7 @@ export class RaftNode {
   private handleAppendEntriesReq(msg: Extract<RaftMessage, { type: "AppendEntriesReq" }>): NodeReady {
     // Reject mixed-version / untagged RPC entries (missing valid semantic EntryPayload)
     // fail-closed before mutating term, lease, or log state.
-    if (!Array.isArray(msg.entries) || !msg.entries.every(isValidLogEntry)) {
+    if (!areValidLogEntries(msg.entries)) {
       return {
         messages: [
           {

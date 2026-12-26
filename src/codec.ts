@@ -89,8 +89,28 @@ function isNonNegInt(v: unknown): v is number {
   return typeof v === "number" && Number.isInteger(v) && v >= 0;
 }
 
-function isStringArray(v: unknown): v is string[] {
-  return Array.isArray(v) && v.every(item => typeof item === "string");
+export function isStringArray(v: unknown): v is string[] {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < v.length; i++) {
+    if (!(i in v) || typeof v[i] !== "string") return false;
+  }
+  return true;
+}
+
+export function isNonEmptyStringArray(v: unknown): v is string[] {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < v.length; i++) {
+    if (!(i in v) || typeof v[i] !== "string" || v[i] === "") return false;
+  }
+  return true;
+}
+
+export function areValidLogEntries(v: unknown): v is LogEntry[] {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < v.length; i++) {
+    if (!(i in v) || !isValidLogEntry(v[i])) return false;
+  }
+  return true;
 }
 
 export function isValidClusterConfigShape(v: unknown): v is ClusterConfig {
@@ -242,7 +262,7 @@ export function decodeRaftMessage(raw: unknown): RaftMessage {
       if (!isNonNegInt(m.prevLogIdx) || !isNonNegInt(m.prevLogTerm) || !isNonNegInt(m.leaderCommit)) {
         throw new Error("Invalid AppendEntriesReq: prevLogIdx/prevLogTerm/leaderCommit must be non-negative integers");
       }
-      if (!Array.isArray(m.entries) || !m.entries.every(isValidLogEntry)) {
+      if (!areValidLogEntries(m.entries)) {
         throw new Error("Invalid AppendEntriesReq: every entry must be a valid semantic LogEntry");
       }
       return {

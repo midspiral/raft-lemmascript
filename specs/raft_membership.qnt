@@ -39,8 +39,6 @@ module raft_membership {
 
   pure val JOINT_ENTRY_PAYLOAD: EntryPayload =
     Config({ oldMembers: C_OLD_LIST, newMembers: C_NEW_LIST, inJoint: true })
-  pure val NEW_ENTRY_PAYLOAD: EntryPayload =
-    Config({ oldMembers: C_NEW_LIST, newMembers: C_NEW_LIST, inJoint: false })
   pure val DATA_ENTRY_PAYLOAD: EntryPayload =
     Command({ command: "DATA" })
 
@@ -154,6 +152,7 @@ module raft_membership {
       cand.in(ALL_NODES),
       cAllowed,
       cand.in(voters),
+      term > c.currentTerm,
       term >= 1 and term <= MAX_TERM,
       allGrant,
       qValid.size() > 0,
@@ -242,7 +241,9 @@ module raft_membership {
       n.config.inJoint,
       n.commitIndex >= n.lastConfigIndex,
       n.log.length() < MAX_LOG,
-      val nextLog = n.log.append({ term: n.currentTerm, payload: NEW_ENTRY_PAYLOAD })
+      val finalPayload: EntryPayload =
+        Config({ oldMembers: n.config.newMembers, newMembers: n.config.newMembers, inJoint: false })
+      val nextLog = n.log.append({ term: n.currentTerm, payload: finalPayload })
       val updated: MNode = {
         ...n,
         log: nextLog,
@@ -385,7 +386,7 @@ module raft_membership {
       nondet voters = VOTER_SETS.oneOf()
       nondet cand = voters.oneOf()
       val hi = voters.fold(0, (acc, v) => max2(acc, nodes.get(v).currentTerm))
-      val candTerms = Set(max2(1, hi), hi + 1).filter(t => t >= 1 and t <= MAX_TERM)
+      val candTerms = Set(max2(1, hi), hi + 1).filter(t => t > nodes.get(cand).currentTerm and t >= 1 and t <= MAX_TERM)
       all {
         candTerms.size() > 0,
         nondet term = candTerms.oneOf()
@@ -544,8 +545,6 @@ module raft_expansion {
 
   pure val JOINT_ENTRY_PAYLOAD: EntryPayload =
     Config({ oldMembers: C_OLD_LIST, newMembers: C_NEW_LIST, inJoint: true })
-  pure val NEW_ENTRY_PAYLOAD: EntryPayload =
-    Config({ oldMembers: C_NEW_LIST, newMembers: C_NEW_LIST, inJoint: false })
   pure val DATA_ENTRY_PAYLOAD: EntryPayload =
     Command({ command: "DATA" })
 
@@ -657,6 +656,7 @@ module raft_expansion {
       cand.in(ALL_NODES),
       cAllowed,
       cand.in(voters),
+      term > c.currentTerm,
       term >= 1 and term <= MAX_TERM,
       allGrant,
       qValid.size() > 0,
@@ -743,7 +743,9 @@ module raft_expansion {
       n.config.inJoint,
       n.commitIndex >= n.lastConfigIndex,
       n.log.length() < MAX_LOG,
-      val nextLog = n.log.append({ term: n.currentTerm, payload: NEW_ENTRY_PAYLOAD })
+      val finalPayload: EntryPayload =
+        Config({ oldMembers: n.config.newMembers, newMembers: n.config.newMembers, inJoint: false })
+      val nextLog = n.log.append({ term: n.currentTerm, payload: finalPayload })
       val updated: ENode = {
         ...n,
         log: nextLog,
@@ -884,7 +886,7 @@ module raft_expansion {
       nondet voters = VOTER_SETS.oneOf()
       nondet cand = voters.oneOf()
       val hi = voters.fold(0, (acc, v) => max2(acc, nodes.get(v).currentTerm))
-      val candTerms = Set(max2(1, hi), hi + 1).filter(t => t >= 1 and t <= MAX_TERM)
+      val candTerms = Set(max2(1, hi), hi + 1).filter(t => t > nodes.get(cand).currentTerm and t >= 1 and t <= MAX_TERM)
       all {
         candTerms.size() > 0,
         nondet term = candTerms.oneOf()
