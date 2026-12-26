@@ -59,7 +59,7 @@ curl -X POST http://127.0.0.1:8001/cluster/reconfigure -d '{"members":["s2","s3"
 
 ## Verification Summary (What Is Proved vs. Simulated vs. Tested)
 
-1. **Deductively Proved Pure Helpers, Recovery Equivalence & `DurabilityGate` ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) + [`proofs/raft_recovery.dfy`](proofs/raft_recovery.dfy) — `243 verified, 0 errors`, zero axioms):**
+1. **Deductively Proved Pure Helpers, Recovery Equivalence & `DurabilityGate` ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) + [`proofs/raft_recovery.dfy`](proofs/raft_recovery.dfy) — `237 verified, 0 errors`, zero axioms):**
    - Semantic log entries (`EntryPayload`: `"command" | "config" | "noop"`), structural equality (`logEntryEquals` / `logsAgreeUpTo`), unique non-empty member validation (`hasValidMembers`, `isValidVotingConfig`), and $O(\log n)$-stack prefix config lookup (`lastConfigOffsetInPrefix`, `hasValidConfigAfterPrefix`).
    - Constructive unbounded quorum intersection (`findQuorumOverlap`) and joint-quorum intersection (`jointQuorum_intersects_both`) for all $N \ge 1$.
    - Safe `AppendEntries` reconciliation (`mergeLog` + `mergeLog_preserves_committed` + `mergeLog_preserves_semantic_entries`) for all $L \ge 0$.
@@ -74,16 +74,16 @@ curl -X POST http://127.0.0.1:8001/cluster/reconfigure -d '{"members":["s2","s3"
    - `test/mbt.ts`: 60 traces / **2,160 steps** against `RaftCluster` (`specs/raft.qnt`).
    - `test/mbt-node.ts`: 120 traces / **5,497 steps** against 3 real sans-I/O `RaftNode` + `MemoryStorage` instances (`specs/raft.qnt`).
    - **`test/mbt-integrated.ts` (zero-reconstruction integrated MBT):** 150 traces / **9,016 steps** (+ deterministic 23-step overwritten-proposal replay) against 4 real `RaftNode`s (`s1..s3` original voters + `s4` non-voting joiner) + `FaultDisk` (pre- and post-rename persistence faults) + non-idempotent `HistoryStateMachine`s (both with and without `reset()`), checking **all 6 RPC bags** verbatim from emitted `RaftNode` messages (0 reconstructed RPCs), `durable` vs. `disk`, `gatePhase`, `applyStatus`, `config`, `nextIndex`/`matchIndex`, `appliedHistory`, and `ackedClientWrites` across **19/19 required actions** (**16,673 total verified MBT steps** across all 3 harnesses, 0 diffs).
-   - `test/raft.test.ts`, `test/integration.test.ts`, `test/state-machine-conformance.test.ts` & [`test/negative-controls.test.ts`](test/negative-controls.test.ts): **61 tests** (53 unit, integration & independent `KVRefModel` conformance tests plus **8 consolidated mandatory negative controls NC-1a, NC-1b, NC-2, NC-3, NC-4, NC-5a, NC-5b, NC-6** proving injected historical bugs fail loudly across boundary codecs, zero-reconstruction integrated MBT, `KVRefModel`, `DurabilityGate`, verified compaction guards, and the mutation CI gate).
+   - `test/raft.test.ts`, `test/integration.test.ts`, `test/state-machine-conformance.test.ts` & [`test/negative-controls.test.ts`](test/negative-controls.test.ts): **65 tests** (57 unit, integration & independent `KVRefModel` conformance tests plus **8 consolidated mandatory negative controls NC-1a, NC-1b, NC-2, NC-3, NC-4, NC-5a, NC-5b, NC-6** proving injected historical bugs fail loudly across boundary codecs, zero-reconstruction integrated MBT, `KVRefModel`, `DurabilityGate`, verified compaction guards, and the mutation CI gate).
 
 ## Commands
 
 ```sh
 npm run dev                 # Interactive Raft & Figure 8 visualizer (Vite)
 npm run build               # Typecheck + production bundle
-npm run verify:core         # Dafny verification of src/raft.ts + proofs/raft_recovery.dfy (243 VCs, 0 errors)
+npm run verify:core         # Dafny verification of src/raft.ts + proofs/raft_recovery.dfy (237 VCs, 0 errors)
 npm run quint:check         # lemmascript-quint check + all 6 Quint modules (§5, §7, §6, integrated) + 29 observations
-npm test                    # 61 tests (53 unit/integration/KVRefModel conformance + 8 consolidated negative controls)
+npm test                    # 65 tests (57 unit/integration/KVRefModel conformance + 8 consolidated negative controls)
 npm run test:nc             # 8 consolidated mandatory negative controls (NC-1a..NC-6)
 npm run test:mbt            # Three-tier quint-connect MBT (RaftCluster + RaftNode + integrated zero-reconstruction, 16,673 steps)
 npm run test:mbt:integrated # Zero-reconstruction integrated MBT only (150 traces / 9,016 steps)

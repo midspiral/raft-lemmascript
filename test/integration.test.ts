@@ -1540,3 +1540,117 @@ test("RaftServer fail-closed second layer: internal transition exception in prop
     await s1.stop();
   }
 });
+
+test("ISSUES.md P2: reused log index across leadership terms clears superseded waiter and never expires replacement proposal early", async () => {
+  const net = new InMemoryNetwork();
+  const kvs = new Map<string, KVStateMachine>();
+  const servers: RaftServer[] = [];
+
+  for (const id of ["s1", "s2", "s3"]) {
+    const kv = new KVStateMachine();
+    kvs.set(id, kv);
+    servers.push(
+      new RaftServer({
+        id,
+        initialMembers: ["s1", "s2", "s3"],
+        storage: new MemoryStorage(),
+        transport: new InMemoryTransport(id, net),
+        stateMachine: kv,
+        tickIntervalMs: 5,
+        // s1 election/CheckQuorum = 300ms; s2/s3 lease = 100ms (< 300ms) & election = 500ms (> 300ms)
+        electionTimeoutMin: id === "s1" ? 60 : 20,
+        electionTimeoutMax: id === "s1" ? 60 : 100,
+        heartbeatInterval: 6,
+        preVote: true,
+        rng: () => (id === "s2" ? 0.9 : 0.99),
+      }),
+    );
+  }
+  const [s1, s2, s3] = servers;
+
+  try {
+    await Promise.all(servers.map(s => s.start()));
+    await waitUntil(() => s1.node.role === "leader" && s1.node.commitIndex >= 1, "s1 elected leader in term 1");
+    await waitUntil(() => s2.node.commitIndex >= 1 && s3.node.commitIndex >= 1, "initial no-op replicated");
+    const baseLen = s1.node.lastLogIndex();
+
+    // 1. Isolate s1 and propose 3 uncommitted commands at indices baseLen+1, baseLen+2, baseLen+3.
+    //    Give the 3rd proposal (at reusedIdx = baseLen+3) a 1050ms timer that remains armed past
+    //    re-election (~825ms) and expires while the replacement proposal is still in flight (~200ms < 300ms CheckQuorum).
+    net.isolate("s1");
+    const p1 = s1.propose(JSON.stringify({ op: "set", key: "old1", value: "1" }), 1050);
+    const p2 = s1.propose(JSON.stringify({ op: "set", key: "old2", value: "2" }), 1050);
+    const p3 = s1.propose(JSON.stringify({ op: "set", key: "old3", value: "3" }), 1050);
+    const oldDeadlineAt = Date.now() + 1050;
+    const reusedIdx = baseLen + 3;
+    await waitUntil(() => s1.node.lastLogIndex() === reusedIdx, "s1 appended 3 uncommitted entries");
+
+    // 2. {s2, s3} elect a term-2 leader (log grows to baseLen+1 via §8 no-op and commits baseLen+1).
+    await waitUntil(
+      () => findLeader([s2, s3]) !== undefined && findLeader([s2, s3])!.node.commitIndex >= baseLen + 1,
+      "{s2,s3} elect term-2 leader and commit baseLen+1",
+    );
+    const term2Leader = findLeader([s2, s3])!;
+    const otherFollower = term2Leader.id === "s2" ? s3 : s2;
+
+    // 3. Heal s1 so term2Leader replicates baseLen+1 and truncates s1's uncommitted [baseLen+1..baseLen+3]
+    //    back down to length baseLen+1. Note p3 (at reusedIdx = baseLen+3) is NOT yet overwritten by commitIndex!
+    net.heal();
+    await waitUntil(
+      () => s1.node.role === "follower" && s1.node.lastLogIndex() === baseLen + 1 && s1.node.commitIndex >= baseLen + 1,
+      "s1 truncated back to baseLen+1",
+    );
+
+    // 4. Stop term2Leader and let s1 win leadership with otherFollower (appending §8 no-op at baseLen+2).
+    await term2Leader.stop();
+    await waitUntil(
+      () => s1.node.role === "leader" && s1.node.commitIndex >= baseLen + 2,
+      "s1 re-elected leader and commits no-op at baseLen+2",
+    );
+    assert.equal(s1.node.lastLogIndex(), baseLen + 2);
+    assert.ok(Date.now() < oldDeadlineAt, "p3 original timer must still be armed when reusedIdx is overwritten");
+
+    // 5. Delay AppendEntriesResp carrying matchIdx >= reusedIdx until after p3's original 750ms deadline,
+    //    while letting lower-matchIdx traffic/heartbeats pass (so CheckQuorum stays healthy).
+    const delayedResps: RaftMessage[] = [];
+    let holdReusedAck = true;
+    const origDeliver = net.deliver.bind(net);
+    net.deliver = (msg: RaftMessage) => {
+      if (holdReusedAck && msg.type === "AppendEntriesResp" && msg.success && msg.matchIdx >= reusedIdx) {
+        delayedResps.push(msg);
+        return;
+      }
+      origDeliver(msg);
+    };
+
+    const replacement = s1.propose(JSON.stringify({ op: "set", key: "winner", value: "yes" }), 2500);
+    await waitUntil(() => s1.node.lastLogIndex() === reusedIdx, "replacement appended at exact reusedIdx");
+
+    // Superseded p3 must have been rejected immediately when reusedIdx was overwritten (not hanging until timeout)
+    const oldRes3 = await p3;
+    assert.equal(oldRes3.ok, false);
+    assert.match(oldRes3.error ?? "", /overwritten/i);
+
+    // Wait past p3's original 750ms timer deadline while replacement is still uncommitted
+    const remainingMs = Math.max(0, oldDeadlineAt - Date.now()) + 80;
+    await new Promise(r => setTimeout(r, remainingMs));
+
+    // Release delayed acks so replacement commits well before its 2500ms deadline
+    holdReusedAck = false;
+    net.deliver = origDeliver;
+    for (const m of delayedResps) origDeliver(m);
+
+    const repRes = await replacement;
+    assert.equal(repRes.ok, true, `replacement proposal must succeed, got: ${repRes.error}`);
+    assert.equal(repRes.index, reusedIdx);
+    await waitUntil(
+      () => kvs.get("s1")!.get("winner") === "yes" && kvs.get(otherFollower.id)!.get("winner") === "yes",
+      "replacement applied on surviving majority",
+    );
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok, false);
+    assert.equal(r2.ok, false);
+  } finally {
+    await Promise.all(servers.map(s => s.stop()));
+  }
+});

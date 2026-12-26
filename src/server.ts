@@ -477,17 +477,37 @@ export class RaftServer<R = unknown> {
       const propIndex = res.index;
       const propTerm = res.term;
 
+      // Clear and reject any superseded waiter still occupying `propIndex` from an earlier term.
+      const superseded = this.pendingProposals.get(propIndex);
+      if (superseded) {
+        this.pendingProposals.delete(propIndex);
+        clearTimeout(superseded.timer);
+        superseded.resolve({
+          ok: false,
+          leaderId: this._node?.leaderId ?? null,
+          error: "Entry overwritten after leadership change",
+        });
+      }
+
       // Register pending promise BEFORE processReady so single-node commits resolve inside Stage 3B.
+      let pendingRef!: PendingProposal<R>;
       const wait = new Promise<ProposeResult<R>>(resolve => {
         const timer = setTimeout(() => {
-          this.pendingProposals.delete(propIndex);
+          if (this.pendingProposals.get(propIndex) === pendingRef) {
+            this.pendingProposals.delete(propIndex);
+          }
           resolve({ ok: false, leaderId: this._node?.leaderId ?? null, error: "Commit timeout" });
         }, timeoutMs);
-        this.pendingProposals.set(propIndex, { index: propIndex, term: propTerm, command, resolve, timer });
+        pendingRef = { index: propIndex, term: propTerm, command, resolve, timer };
+        this.pendingProposals.set(propIndex, pendingRef);
       });
 
       const ok = await this.processReady(res.ready);
       if (!ok) {
+        if (this.pendingProposals.get(propIndex) === pendingRef) {
+          this.pendingProposals.delete(propIndex);
+          clearTimeout(pendingRef.timer);
+        }
         return {
           immediate: {
             ok: false,
