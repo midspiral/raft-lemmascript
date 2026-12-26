@@ -24,49 +24,50 @@ import {
   compactLogSuffix,
   computeJointCommitIndex,
   findFirstConflict,
+  hasValidMembers,
   installSnapshotSuffix,
   isJointQuorum,
   isLogUpToDate,
+  isValidVotingConfig,
+  lastConfigOffsetInPrefix,
   mergeLog,
   nextIndexOnReject,
   snapLastLogIndex,
   snapLastLogTerm,
   snapPrevLogMatches,
   snapTermAt,
+  type ClusterConfig,
+  type EntryPayload,
+  type LogEntry,
   type Role,
 } from "./raft";
 import {
+  RPC_PROTOCOL_VERSION,
   WAL_FORMAT_VERSION,
-  clonePersistedState,
-  isValidClusterConfig,
-  isValidRaftLogEntry,
-  validatePersistedState,
-  type ClusterConfig,
-  type EntryKind,
-  type PersistedState,
-  type RaftLogEntry,
-} from "./storage-memory";
+  cloneConfig,
+  cloneEntry,
+  clonePayload,
+  commandEntry,
+  configEntry,
+  configFromPayload,
+  decodePersistedState,
+  isValidClusterConfigShape,
+  isValidLogEntry,
+  noopEntry,
+} from "./codec";
+import { clonePersistedState, type PersistedState } from "./storage-memory";
 
-export const CONFIG_CMD_PREFIX = "__raft_cfg__:";
-export const NOOP_CMD = "__raft_noop__";
-
-export function isNoOpCommand(command: string): boolean {
-  return command === NOOP_CMD;
-}
-
-export function entryKind(entry: Pick<RaftLogEntry, "kind">): EntryKind {
-  return entry.kind;
-}
+export { RPC_PROTOCOL_VERSION, WAL_FORMAT_VERSION };
 
 export interface IndexedEntry {
   index: number;
   term: number;
-  command: string;
-  kind: EntryKind;
+  payload: EntryPayload;
 }
 
 export type RaftMessage =
   | {
+      protocolVersion: number;
       type: "PreVoteReq";
       term: number;
       from: string;
@@ -75,6 +76,7 @@ export type RaftMessage =
       lastLogTerm: number;
     }
   | {
+      protocolVersion: number;
       type: "PreVoteResp";
       term: number;
       from: string;
@@ -82,6 +84,7 @@ export type RaftMessage =
       granted: boolean;
     }
   | {
+      protocolVersion: number;
       type: "RequestVoteReq";
       term: number;
       from: string;
@@ -90,6 +93,7 @@ export type RaftMessage =
       lastLogTerm: number;
     }
   | {
+      protocolVersion: number;
       type: "RequestVoteResp";
       term: number;
       from: string;
@@ -97,16 +101,18 @@ export type RaftMessage =
       granted: boolean;
     }
   | {
+      protocolVersion: number;
       type: "AppendEntriesReq";
       term: number;
       from: string;
       to: string;
       prevLogIdx: number;
       prevLogTerm: number;
-      entries: RaftLogEntry[];
+      entries: LogEntry[];
       leaderCommit: number;
     }
   | {
+      protocolVersion: number;
       type: "AppendEntriesResp";
       term: number;
       from: string;
@@ -117,6 +123,7 @@ export type RaftMessage =
       conflictIndex: number;
     }
   | {
+      protocolVersion: number;
       type: "InstallSnapshotReq";
       term: number;
       from: string;
@@ -127,6 +134,7 @@ export type RaftMessage =
       config: ClusterConfig;
     }
   | {
+      protocolVersion: number;
       type: "InstallSnapshotResp";
       term: number;
       from: string;
@@ -175,36 +183,6 @@ export interface RaftNodeOptions {
   rng?: () => number;
 }
 
-export function encodeConfigCommand(cfg: ClusterConfig): string {
-  return CONFIG_CMD_PREFIX + JSON.stringify(cfg);
-}
-
-export function decodeConfigCommand(command: string): ClusterConfig | null {
-  const raw = command.startsWith(CONFIG_CMD_PREFIX) ? command.slice(CONFIG_CMD_PREFIX.length) : command;
-  try {
-    const parsed = JSON.parse(raw) as ClusterConfig;
-    if (Array.isArray(parsed.oldMembers) && Array.isArray(parsed.newMembers)) {
-      return {
-        oldMembers: [...parsed.oldMembers],
-        newMembers: [...parsed.newMembers],
-        inJoint: Boolean(parsed.inJoint),
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-export function decodeEntryConfig(entry: RaftLogEntry): ClusterConfig | null {
-  if (entry.kind !== "config") return null;
-  return decodeConfigCommand(entry.command);
-}
-
-function cloneEntry(e: RaftLogEntry): RaftLogEntry {
-  return { term: e.term, command: e.command, kind: entryKind(e) };
-}
-
 function uniqueSorted(ids: string[]): string[] {
   return [...new Set(ids)].sort();
 }
@@ -226,7 +204,7 @@ export class RaftNode {
   snapshotTerm = 0;
   snapshotData = "";
   snapshotConfig: ClusterConfig;
-  log: RaftLogEntry[] = [];
+  log: LogEntry[] = [];
 
   // Volatile state
   role: Role = "follower";
@@ -265,16 +243,22 @@ export class RaftNode {
     this.autoAdvanceCommit = options.autoAdvanceCommit ?? true;
     this.rng = options.rng ?? Math.random;
 
+    if (!options.join && options.initialMembers !== undefined && options.initialMembers.length > 0) {
+      if (!hasValidMembers(options.initialMembers)) {
+        throw new Error("initialMembers must contain non-empty, pairwise distinct member IDs");
+      }
+    }
+
     const initialMembers = options.join
       ? []
       : options.initialMembers !== undefined
-        ? uniqueSorted(options.initialMembers)
+        ? [...options.initialMembers].sort()
         : uniqueSorted([options.id, ...(options.peers ?? [])]);
-    this.snapshotConfig = { oldMembers: initialMembers, newMembers: initialMembers, inJoint: false };
-    this.config = { ...this.snapshotConfig, oldMembers: [...initialMembers], newMembers: [...initialMembers] };
+    this.snapshotConfig = { oldMembers: initialMembers, newMembers: [...initialMembers], inJoint: false };
+    this.config = cloneConfig(this.snapshotConfig);
 
     if (options.persisted) {
-      const p = validatePersistedState(options.persisted);
+      const p = decodePersistedState(options.persisted);
       this.currentTerm = p.currentTerm;
       this.votedFor = p.votedFor;
       this.snapshotIndex = p.snapshotIndex;
@@ -307,21 +291,17 @@ export class RaftNode {
   }
 
   private recomputeConfigFromLog(): void {
-    let cfg: ClusterConfig = {
-      oldMembers: [...this.snapshotConfig.oldMembers],
-      newMembers: [...this.snapshotConfig.newMembers],
-      inJoint: this.snapshotConfig.inJoint,
-    };
-    let lastCfgIdx = this.snapshotIndex;
-    for (let i = 0; i < this.log.length; i++) {
-      const decoded = decodeEntryConfig(this.log[i]);
-      if (decoded) {
-        cfg = decoded;
-        lastCfgIdx = this.snapshotIndex + i + 1;
+    const offset = lastConfigOffsetInPrefix(this.log, this.log.length);
+    if (offset >= 0) {
+      const cfg = configFromPayload(this.log[offset].payload);
+      if (cfg) {
+        this.config = cfg;
+        this.lastConfigIndex = this.snapshotIndex + offset + 1;
+        return;
       }
     }
-    this.config = cfg;
-    this.lastConfigIndex = lastCfgIdx;
+    this.config = cloneConfig(this.snapshotConfig);
+    this.lastConfigIndex = this.snapshotIndex;
   }
 
   lastLogIndex(): number {
@@ -359,8 +339,7 @@ export class RaftNode {
         out.push({
           index: this.lastApplied,
           term: entry.term,
-          command: entry.command,
-          kind: entryKind(entry),
+          payload: clonePayload(entry.payload),
         });
       }
     }
@@ -443,7 +422,7 @@ export class RaftNode {
     const prevLastIdx = this.lastLogIndex();
     if (this.appendNoOpOnElection) {
       // Raft §8: commit a current-term no-op on election so prior-term entries become visible after restart.
-      this.log = [...this.log, { term: this.currentTerm, command: "", kind: "noop" }];
+      this.log = [...this.log, noopEntry(this.currentTerm)];
       dirty = true;
     }
     const lastIdx = this.lastLogIndex();
@@ -476,6 +455,7 @@ export class RaftNode {
     const nextIdx = this.nextIndex.get(peer) ?? 1;
     if (nextIdx <= this.snapshotIndex) {
       return {
+        protocolVersion: RPC_PROTOCOL_VERSION,
         type: "InstallSnapshotReq",
         term: this.currentTerm,
         from: this.id,
@@ -483,11 +463,7 @@ export class RaftNode {
         lastIncludedIndex: this.snapshotIndex,
         lastIncludedTerm: this.snapshotTerm,
         data: this.snapshotData,
-        config: {
-          oldMembers: [...this.snapshotConfig.oldMembers],
-          newMembers: [...this.snapshotConfig.newMembers],
-          inJoint: this.snapshotConfig.inJoint,
-        },
+        config: cloneConfig(this.snapshotConfig),
       };
     }
     const prevLogIdx = nextIdx - 1;
@@ -495,6 +471,7 @@ export class RaftNode {
     const sliceStart = prevLogIdx - this.snapshotIndex;
     const entries = this.log.slice(sliceStart).map(cloneEntry);
     return {
+      protocolVersion: RPC_PROTOCOL_VERSION,
       type: "AppendEntriesReq",
       term: this.currentTerm,
       from: this.id,
@@ -597,7 +574,7 @@ export class RaftNode {
           newMembers: [...this.config.newMembers],
           inJoint: false,
         };
-        this.log = [...this.log, { term: this.currentTerm, command: JSON.stringify(finalCfg), kind: "config" }];
+        this.log = [...this.log, configEntry(this.currentTerm, finalCfg)];
         this.recomputeConfigFromLog();
         const cNewIndex = this.lastLogIndex();
         this.matchIndex.set(this.id, cNewIndex);
@@ -685,6 +662,7 @@ export class RaftNode {
     for (const peer of this.allConfigMembers()) {
       if (peer === this.id) continue;
       messages.push({
+        protocolVersion: RPC_PROTOCOL_VERSION,
         type: "PreVoteReq",
         term: nextTerm,
         from: this.id,
@@ -729,6 +707,7 @@ export class RaftNode {
     for (const peer of this.allConfigMembers()) {
       if (peer === this.id) continue;
       messages.push({
+        protocolVersion: RPC_PROTOCOL_VERSION,
         type: "RequestVoteReq",
         term: this.currentTerm,
         from: this.id,
@@ -756,7 +735,7 @@ export class RaftNode {
     if (this.role !== "leader") {
       return { ok: false, leaderId: this.leaderId, ready: { messages: [], committedEntries: [] } };
     }
-    this.log = [...this.log, { term: this.currentTerm, command, kind: "command" }];
+    this.log = [...this.log, commandEntry(this.currentTerm, command)];
     const idx = this.lastLogIndex();
     this.matchIndex.set(this.id, idx);
     const messages = this.broadcastAppendEntries();
@@ -778,10 +757,14 @@ export class RaftNode {
 
   // ── Public API: Joint-Consensus Membership Change (§6) ──
   proposeConfigChange(newMembers: string[]): { ok: boolean; reason?: string; ready: NodeReady } {
-    const clean = uniqueSorted(newMembers);
-    if (clean.length === 0) {
-      return { ok: false, reason: "Cluster cannot be empty", ready: { messages: [], committedEntries: [] } };
+    if (!hasValidMembers(newMembers)) {
+      return {
+        ok: false,
+        reason: "Cluster membership must be non-empty with distinct non-blank member IDs",
+        ready: { messages: [], committedEntries: [] },
+      };
     }
+    const clean = [...newMembers].sort();
     if (!canStartConfigChange(this.role === "leader", this.config.inJoint, this.commitIndex, this.lastConfigIndex)) {
       return {
         ok: false,
@@ -794,7 +777,7 @@ export class RaftNode {
       newMembers: clean,
       inJoint: true,
     };
-    this.log = [...this.log, { term: this.currentTerm, command: JSON.stringify(jointCfg), kind: "config" }];
+    this.log = [...this.log, configEntry(this.currentTerm, jointCfg)];
     this.recomputeConfigFromLog();
     this.matchIndex.set(this.id, this.lastLogIndex());
     for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
@@ -814,28 +797,29 @@ export class RaftNode {
   }
 
   // ── Public API: Local Log Compaction / Snapshot (§7) ──
-  compact(compactTo: number, snapshotData: string): { ok: boolean; ready: NodeReady } {
-    if (!canCompactLog(this.snapshotIndex, this.commitIndex, this.log, compactTo)) {
+  compact(
+    compactTo: number,
+    snapshotData: string,
+    snapshotAppliedIndex: number = this.lastApplied,
+  ): { ok: boolean; ready: NodeReady } {
+    if (
+      !canCompactLog(
+        this.snapshotIndex,
+        this.commitIndex,
+        this.lastApplied,
+        snapshotAppliedIndex,
+        this.snapshotConfig,
+        this.log,
+        compactTo,
+      )
+    ) {
       return { ok: false, ready: { messages: [], committedEntries: [] } };
     }
     const newSnapTerm = snapTermAt(this.snapshotIndex, this.snapshotTerm, this.log, compactTo);
-    // Compute config at compactTo
-    let cfg: ClusterConfig = {
-      oldMembers: [...this.snapshotConfig.oldMembers],
-      newMembers: [...this.snapshotConfig.newMembers],
-      inJoint: this.snapshotConfig.inJoint,
-    };
     const count = compactTo - this.snapshotIndex;
-    for (let i = 0; i < count; i++) {
-      const dec = decodeEntryConfig(this.log[i]);
-      if (dec) cfg = dec;
-    }
-    // Never produce a snapshot with empty membership (e.g. a joining node compacting
-    // entries preceding its first configuration entry).
-    if (cfg.oldMembers.length === 0 || (cfg.inJoint && cfg.newMembers.length === 0)) {
-      return { ok: false, ready: { messages: [], committedEntries: [] } };
-    }
-    this.log = compactLogSuffix(this.snapshotIndex, this.log, compactTo) as RaftLogEntry[];
+    const cfgOffset = lastConfigOffsetInPrefix(this.log, count);
+    const cfg = cfgOffset >= 0 ? configFromPayload(this.log[cfgOffset].payload)! : cloneConfig(this.snapshotConfig);
+    this.log = compactLogSuffix(this.snapshotIndex, this.log, compactTo);
     this.snapshotIndex = compactTo;
     this.snapshotTerm = newSnapTerm;
     this.snapshotData = snapshotData;
@@ -849,6 +833,59 @@ export class RaftNode {
 
   // ── Public API: Inbound RPC Handler ──
   stepMessage(msg: RaftMessage): NodeReady {
+    if (msg.protocolVersion !== RPC_PROTOCOL_VERSION) {
+      // Fail closed on mixed-version / unversioned RPCs without mutating consensus state.
+      if (msg.type === "AppendEntriesReq") {
+        return {
+          messages: [
+            {
+              protocolVersion: RPC_PROTOCOL_VERSION,
+              type: "AppendEntriesResp",
+              term: this.currentTerm,
+              from: this.id,
+              to: msg.from,
+              success: false,
+              matchIdx: 0,
+              conflictTerm: 0,
+              conflictIndex: Math.max(1, this.lastLogIndex() + 1),
+            },
+          ],
+          committedEntries: [],
+        };
+      }
+      if (msg.type === "InstallSnapshotReq") {
+        return {
+          messages: [
+            {
+              protocolVersion: RPC_PROTOCOL_VERSION,
+              type: "InstallSnapshotResp",
+              term: this.currentTerm,
+              from: this.id,
+              to: msg.from,
+              success: false,
+              matchIdx: 0,
+            },
+          ],
+          committedEntries: [],
+        };
+      }
+      if (msg.type === "RequestVoteReq" || msg.type === "PreVoteReq") {
+        return {
+          messages: [
+            {
+              protocolVersion: RPC_PROTOCOL_VERSION,
+              type: msg.type === "PreVoteReq" ? "PreVoteResp" : "RequestVoteResp",
+              term: this.currentTerm,
+              from: this.id,
+              to: msg.from,
+              granted: false,
+            },
+          ],
+          committedEntries: [],
+        };
+      }
+      return { messages: [], committedEntries: [] };
+    }
     switch (msg.type) {
       case "PreVoteReq":
         return this.handlePreVoteReq(msg);
@@ -884,6 +921,7 @@ export class RaftNode {
     return {
       messages: [
         {
+          protocolVersion: RPC_PROTOCOL_VERSION,
           type: "PreVoteResp",
           term: grant ? msg.term : this.currentTerm,
           from: this.id,
@@ -924,6 +962,7 @@ export class RaftNode {
       return {
         messages: [
           {
+            protocolVersion: RPC_PROTOCOL_VERSION,
             type: "RequestVoteResp",
             term: this.currentTerm,
             from: this.id,
@@ -972,6 +1011,7 @@ export class RaftNode {
     }
 
     const resp: RaftMessage = {
+      protocolVersion: RPC_PROTOCOL_VERSION,
       type: "RequestVoteResp",
       term: this.currentTerm,
       from: this.id,
@@ -1007,12 +1047,13 @@ export class RaftNode {
   }
 
   private handleAppendEntriesReq(msg: Extract<RaftMessage, { type: "AppendEntriesReq" }>): NodeReady {
-    // Reject mixed-version / untagged RPC entries (missing explicit `kind` or corrupt
-    // config payload) fail-closed before mutating term, lease, or log state.
-    if (!Array.isArray(msg.entries) || !msg.entries.every(isValidRaftLogEntry)) {
+    // Reject mixed-version / untagged RPC entries (missing valid semantic EntryPayload)
+    // fail-closed before mutating term, lease, or log state.
+    if (!Array.isArray(msg.entries) || !msg.entries.every(isValidLogEntry)) {
       return {
         messages: [
           {
+            protocolVersion: RPC_PROTOCOL_VERSION,
             type: "AppendEntriesResp",
             term: this.currentTerm,
             from: this.id,
@@ -1037,6 +1078,7 @@ export class RaftNode {
         persist: dirty ? this.persistedSnapshot() : undefined,
         messages: [
           {
+            protocolVersion: RPC_PROTOCOL_VERSION,
             type: "AppendEntriesResp",
             term: this.currentTerm,
             from: this.id,
@@ -1070,6 +1112,7 @@ export class RaftNode {
           persist: dirty ? this.persistedSnapshot() : undefined,
           messages: [
             {
+              protocolVersion: RPC_PROTOCOL_VERSION,
               type: "AppendEntriesResp",
               term: this.currentTerm,
               from: this.id,
@@ -1090,6 +1133,7 @@ export class RaftNode {
           persist: dirty ? this.persistedSnapshot() : undefined,
           messages: [
             {
+              protocolVersion: RPC_PROTOCOL_VERSION,
               type: "AppendEntriesResp",
               term: this.currentTerm,
               from: this.id,
@@ -1104,7 +1148,7 @@ export class RaftNode {
         };
       }
       const trimmedEntries = msg.entries.slice(skip).map(cloneEntry);
-      const nextLog = mergeLog(this.log, 0, trimmedEntries) as RaftLogEntry[];
+      const nextLog = mergeLog(this.log, 0, trimmedEntries);
       if (nextLog !== this.log) {
         this.log = nextLog;
         this.recomputeConfigFromLog();
@@ -1118,6 +1162,7 @@ export class RaftNode {
         persist: dirty ? this.persistedSnapshot() : undefined,
         messages: [
           {
+            protocolVersion: RPC_PROTOCOL_VERSION,
             type: "AppendEntriesResp",
             term: this.currentTerm,
             from: this.id,
@@ -1155,6 +1200,7 @@ export class RaftNode {
         persist: dirty ? this.persistedSnapshot() : undefined,
         messages: [
           {
+            protocolVersion: RPC_PROTOCOL_VERSION,
             type: "AppendEntriesResp",
             term: this.currentTerm,
             from: this.id,
@@ -1173,7 +1219,7 @@ export class RaftNode {
     const normalizedEntries = msg.entries.map(cloneEntry);
     const prevConflict = findFirstConflict(this.log, localPrev, normalizedEntries);
     if (prevConflict < normalizedEntries.length) {
-      this.log = mergeLog(this.log, localPrev, normalizedEntries) as RaftLogEntry[];
+      this.log = mergeLog(this.log, localPrev, normalizedEntries);
       this.recomputeConfigFromLog();
       dirty = true;
     }
@@ -1189,6 +1235,7 @@ export class RaftNode {
       persist: dirty ? this.persistedSnapshot() : undefined,
       messages: [
         {
+          protocolVersion: RPC_PROTOCOL_VERSION,
           type: "AppendEntriesResp",
           term: this.currentTerm,
           from: this.id,
@@ -1260,6 +1307,22 @@ export class RaftNode {
   }
 
   private handleInstallSnapshotReq(msg: Extract<RaftMessage, { type: "InstallSnapshotReq" }>): NodeReady {
+    if (!isValidClusterConfigShape(msg.config)) {
+      return {
+        messages: [
+          {
+            protocolVersion: RPC_PROTOCOL_VERSION,
+            type: "InstallSnapshotResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            success: false,
+            matchIdx: 0,
+          },
+        ],
+        committedEntries: [],
+      };
+    }
     let dirty = false;
     if (msg.term > this.currentTerm) {
       this.stepDown(msg.term);
@@ -1270,6 +1333,7 @@ export class RaftNode {
         persist: dirty ? this.persistedSnapshot() : undefined,
         messages: [
           {
+            protocolVersion: RPC_PROTOCOL_VERSION,
             type: "InstallSnapshotResp",
             term: this.currentTerm,
             from: this.id,
@@ -1289,18 +1353,22 @@ export class RaftNode {
     this.lastLeaderContactTick = this.tickCount;
     this.resetElectionTimer();
 
-    const hasValidConfig =
-      isValidClusterConfig(msg.config) &&
-      msg.config.oldMembers.length > 0 &&
-      (!msg.config.inJoint || msg.config.newMembers.length > 0);
+    const hasValidConfig = isValidVotingConfig(msg.config);
     if (
-      !hasValidConfig ||
-      !canAcceptSnapshot(this.currentTerm, msg.term, this.snapshotIndex, this.commitIndex, msg.lastIncludedIndex)
+      !canAcceptSnapshot(
+        this.currentTerm,
+        msg.term,
+        this.snapshotIndex,
+        this.commitIndex,
+        msg.lastIncludedIndex,
+        msg.config,
+      )
     ) {
       return {
         persist: dirty ? this.persistedSnapshot() : undefined,
         messages: [
           {
+            protocolVersion: RPC_PROTOCOL_VERSION,
             type: "InstallSnapshotResp",
             term: this.currentTerm,
             from: this.id,
@@ -1318,15 +1386,11 @@ export class RaftNode {
       this.log,
       msg.lastIncludedIndex,
       msg.lastIncludedTerm,
-    ) as RaftLogEntry[];
+    );
     this.snapshotIndex = msg.lastIncludedIndex;
     this.snapshotTerm = msg.lastIncludedTerm;
     this.snapshotData = msg.data;
-    this.snapshotConfig = {
-      oldMembers: [...msg.config.oldMembers],
-      newMembers: [...msg.config.newMembers],
-      inJoint: msg.config.inJoint,
-    };
+    this.snapshotConfig = cloneConfig(msg.config);
     this.commitIndex = Math.max(this.commitIndex, msg.lastIncludedIndex);
     this.lastApplied = Math.max(this.lastApplied, msg.lastIncludedIndex);
     this.recomputeConfigFromLog();
@@ -1336,6 +1400,7 @@ export class RaftNode {
       persist: this.persistedSnapshot(),
       messages: [
         {
+          protocolVersion: RPC_PROTOCOL_VERSION,
           type: "InstallSnapshotResp",
           term: this.currentTerm,
           from: this.id,
@@ -1349,11 +1414,7 @@ export class RaftNode {
         index: msg.lastIncludedIndex,
         term: msg.lastIncludedTerm,
         data: msg.data,
-        config: {
-          oldMembers: [...msg.config.oldMembers],
-          newMembers: [...msg.config.newMembers],
-          inJoint: msg.config.inJoint,
-        },
+        config: cloneConfig(msg.config),
       },
     };
   }

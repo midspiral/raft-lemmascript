@@ -2,10 +2,175 @@
 // Regenerate with: lemmascript-quint emit raft.ts
 module raft_contracts {
 
+  type ClusterConfig = {
+    oldMembers: List[str],
+    newMembers: List[str],
+    inJoint: bool,
+  }
+
+  type EntryPayload =
+    | Command({ command: str })
+    | Config({ oldMembers: List[str], newMembers: List[str], inJoint: bool })
+    | Noop
+
+  pure def EntryPayload_is_command(x: EntryPayload): bool = match x { | Command(_) => true | _ => false }
+  pure def EntryPayload_is_config(x: EntryPayload): bool = match x { | Config(_) => true | _ => false }
+  pure def EntryPayload_is_noop(x: EntryPayload): bool = match x { | Noop => true | _ => false }
+  pure def EntryPayload_command(x: EntryPayload): str = match x { | Command(v) => v.command | _ => "" }
+  pure def EntryPayload_oldMembers(x: EntryPayload): List[str] = match x { | Config(v) => v.oldMembers | _ => [] }
+  pure def EntryPayload_newMembers(x: EntryPayload): List[str] = match x { | Config(v) => v.newMembers | _ => [] }
+  pure def EntryPayload_inJoint(x: EntryPayload): bool = match x { | Config(v) => v.inJoint | _ => false }
+
   type LogEntry = {
     term: int,
-    command: str,
+    payload: EntryPayload,
   }
+
+  pure def stringArrayEqualsFrom_requires(a: List[str], b: List[str], idx: int): bool =
+    ((a.length() == b.length())) and ((0 <= idx)) and ((idx <= a.length()))
+
+  pure def stringArrayEqualsFrom(a: List[str], b: List[str], idx: int): bool =
+    idx.to((a.length() - 1)).forall(i => (a[i] == b[i]))
+
+  pure def stringArrayEqualsFrom_ensures(a: List[str], b: List[str], idx: int, res: bool): bool =
+    ((res == idx.to((a.length() - 1)).forall(i => (a[i] == b[i]))))
+
+  // Nondeterministic oracle: ALL return values permitted by stringArrayEqualsFrom's LemmaScript contract
+  pure def stringArrayEqualsFrom_valid(a: List[str], b: List[str], idx: int): Set[bool] =
+    Set(true, false).filter(_r => stringArrayEqualsFrom_ensures(a, b, idx, _r))
+
+  pure def stringArrayEquals(a: List[str], b: List[str]): bool =
+    ((a.length() == b.length()) and a.indices().forall(i => (a[i] == b[i])))
+
+  pure def stringArrayEquals_ensures(a: List[str], b: List[str], res: bool): bool =
+    ((res == ((a.length() == b.length()) and a.indices().forall(i => (a[i] == b[i])))))
+
+  // Nondeterministic oracle: ALL return values permitted by stringArrayEquals's LemmaScript contract
+  pure def stringArrayEquals_valid(a: List[str], b: List[str]): Set[bool] =
+    Set(true, false).filter(_r => stringArrayEquals_ensures(a, b, _r))
+
+  pure def entryPayloadEquals(a: EntryPayload, b: EntryPayload): bool =
+    (((EntryPayload_is_noop(a) and EntryPayload_is_noop(b)) or ((EntryPayload_is_command(a) and EntryPayload_is_command(b)) and (EntryPayload_command(a) == EntryPayload_command(b)))) or ((((EntryPayload_is_config(a) and EntryPayload_is_config(b)) and (EntryPayload_inJoint(a) == EntryPayload_inJoint(b))) and stringArrayEquals(EntryPayload_oldMembers(a), EntryPayload_oldMembers(b))) and stringArrayEquals(EntryPayload_newMembers(a), EntryPayload_newMembers(b))))
+
+  pure def entryPayloadEquals_ensures(a: EntryPayload, b: EntryPayload, res: bool): bool =
+    ((res == (((EntryPayload_is_noop(a) and EntryPayload_is_noop(b)) or ((EntryPayload_is_command(a) and EntryPayload_is_command(b)) and (EntryPayload_command(a) == EntryPayload_command(b)))) or ((((EntryPayload_is_config(a) and EntryPayload_is_config(b)) and (EntryPayload_inJoint(a) == EntryPayload_inJoint(b))) and stringArrayEquals(EntryPayload_oldMembers(a), EntryPayload_oldMembers(b))) and stringArrayEquals(EntryPayload_newMembers(a), EntryPayload_newMembers(b))))))
+
+  // Nondeterministic oracle: ALL return values permitted by entryPayloadEquals's LemmaScript contract
+  pure def entryPayloadEquals_valid(a: EntryPayload, b: EntryPayload): Set[bool] =
+    Set(true, false).filter(_r => entryPayloadEquals_ensures(a, b, _r))
+
+  pure def logEntryEquals(a: LogEntry, b: LogEntry): bool =
+    ((a.term == b.term) and entryPayloadEquals(a.payload, b.payload))
+
+  pure def logEntryEquals_ensures(a: LogEntry, b: LogEntry, res: bool): bool =
+    ((res == ((a.term == b.term) and entryPayloadEquals(a.payload, b.payload))))
+
+  // Nondeterministic oracle: ALL return values permitted by logEntryEquals's LemmaScript contract
+  pure def logEntryEquals_valid(a: LogEntry, b: LogEntry): Set[bool] =
+    Set(true, false).filter(_r => logEntryEquals_ensures(a, b, _r))
+
+  pure def memberAbsentFrom_requires(members: List[str], target: str, idx: int): bool =
+    ((0 <= idx)) and ((idx <= members.length()))
+
+  pure def memberAbsentFrom(members: List[str], target: str, idx: int): bool =
+    idx.to((members.length() - 1)).forall(j => (members[j] != target))
+
+  pure def memberAbsentFrom_ensures(members: List[str], target: str, idx: int, res: bool): bool =
+    ((res == idx.to((members.length() - 1)).forall(j => (members[j] != target))))
+
+  // Nondeterministic oracle: ALL return values permitted by memberAbsentFrom's LemmaScript contract
+  pure def memberAbsentFrom_valid(members: List[str], target: str, idx: int): Set[bool] =
+    Set(true, false).filter(_r => memberAbsentFrom_ensures(members, target, idx, _r))
+
+  pure def membersValidFrom_requires(members: List[str], idx: int): bool =
+    ((0 <= idx)) and ((idx <= members.length()))
+
+  pure def membersValidFrom(members: List[str], idx: int): bool =
+    (idx.to((members.length() - 1)).forall(a => (members[a] != "")) and idx.to((members.length() - 1)).forall(a => (a + 1).to((members.length() - 1)).forall(b => (members[a] != members[b]))))
+
+  pure def membersValidFrom_ensures(members: List[str], idx: int, res: bool): bool =
+    ((res == (idx.to((members.length() - 1)).forall(a => (members[a] != "")) and idx.to((members.length() - 1)).forall(a => (a + 1).to((members.length() - 1)).forall(b => (members[a] != members[b]))))))
+
+  // Nondeterministic oracle: ALL return values permitted by membersValidFrom's LemmaScript contract
+  pure def membersValidFrom_valid(members: List[str], idx: int): Set[bool] =
+    Set(true, false).filter(_r => membersValidFrom_ensures(members, idx, _r))
+
+  pure def hasValidMembers(members: List[str]): bool =
+    (((members.length() >= 1) and members.indices().forall(i => (members[i] != ""))) and members.indices().forall(i => (i + 1).to((members.length() - 1)).forall(j => (members[i] != members[j]))))
+
+  pure def hasValidMembers_ensures(members: List[str], res: bool): bool =
+    ((res == (((members.length() >= 1) and members.indices().forall(i => (members[i] != ""))) and members.indices().forall(i => (i + 1).to((members.length() - 1)).forall(j => (members[i] != members[j]))))))
+
+  // Nondeterministic oracle: ALL return values permitted by hasValidMembers's LemmaScript contract
+  pure def hasValidMembers_valid(members: List[str]): Set[bool] =
+    Set(true, false).filter(_r => hasValidMembers_ensures(members, _r))
+
+  pure def isValidVotingConfig(cfg: ClusterConfig): bool =
+    (hasValidMembers(cfg.oldMembers) and (not(cfg.inJoint) or hasValidMembers(cfg.newMembers)))
+
+  pure def isValidVotingConfig_ensures(cfg: ClusterConfig, res: bool): bool =
+    ((res == (hasValidMembers(cfg.oldMembers) and (not(cfg.inJoint) or hasValidMembers(cfg.newMembers)))))
+
+  // Nondeterministic oracle: ALL return values permitted by isValidVotingConfig's LemmaScript contract
+  pure def isValidVotingConfig_valid(cfg: ClusterConfig): Set[bool] =
+    Set(true, false).filter(_r => isValidVotingConfig_ensures(cfg, _r))
+
+  pure def isValidConfigPayload(p: EntryPayload): bool =
+    ((EntryPayload_is_config(p) and hasValidMembers(EntryPayload_oldMembers(p))) and (not(EntryPayload_inJoint(p)) or hasValidMembers(EntryPayload_newMembers(p))))
+
+  pure def isValidConfigPayload_ensures(p: EntryPayload, res: bool): bool =
+    ((res == ((EntryPayload_is_config(p) and hasValidMembers(EntryPayload_oldMembers(p))) and (not(EntryPayload_inJoint(p)) or hasValidMembers(EntryPayload_newMembers(p))))))
+
+  // Nondeterministic oracle: ALL return values permitted by isValidConfigPayload's LemmaScript contract
+  pure def isValidConfigPayload_valid(p: EntryPayload): Set[bool] =
+    Set(true, false).filter(_r => isValidConfigPayload_ensures(p, _r))
+
+  pure def lastConfigOffsetInPrefixFrom_requires(log: List[LogEntry], idx: int): bool =
+    ((0 <= idx)) and ((idx <= log.length()))
+
+  pure def lastConfigOffsetInPrefixFrom_ensures(log: List[LogEntry], idx: int, res: int): bool =
+    (((res == (-1)) or ((0 <= res) and (res < idx)))) and
+    (((res >= 0) implies EntryPayload_is_config(log[res].payload))) and
+    (((res >= 0) implies (res + 1).to((idx - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))) and
+    (((res == (-1)) implies 0.to((idx - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))
+
+  // Nondeterministic oracle: ALL return values permitted by lastConfigOffsetInPrefixFrom's LemmaScript contract
+  pure def lastConfigOffsetInPrefixFrom_valid(log: List[LogEntry], idx: int): Set[int] =
+    Set((-1)).union(0.to((idx - 1))).filter(_r => lastConfigOffsetInPrefixFrom_ensures(log, idx, _r))
+
+  // Contract-backed selector (unique when lastConfigOffsetInPrefixFrom's contract is uniquely determining)
+  pure def lastConfigOffsetInPrefixFrom(log: List[LogEntry], idx: int): int =
+    lastConfigOffsetInPrefixFrom_valid(log, idx).fold(-1, (_acc, _r) => _r)
+
+  pure def lastConfigOffsetInPrefix_requires(log: List[LogEntry], count: int): bool =
+    ((0 <= count)) and ((count <= log.length()))
+
+  pure def lastConfigOffsetInPrefix_ensures(log: List[LogEntry], count: int, res: int): bool =
+    (((res == (-1)) or ((0 <= res) and (res < count)))) and
+    (((res >= 0) implies EntryPayload_is_config(log[res].payload))) and
+    (((res >= 0) implies (res + 1).to((count - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))) and
+    (((res == (-1)) implies 0.to((count - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))
+
+  // Nondeterministic oracle: ALL return values permitted by lastConfigOffsetInPrefix's LemmaScript contract
+  pure def lastConfigOffsetInPrefix_valid(log: List[LogEntry], count: int): Set[int] =
+    Set((-1)).union(0.to((count - 1))).filter(_r => lastConfigOffsetInPrefix_ensures(log, count, _r))
+
+  // Contract-backed selector (unique when lastConfigOffsetInPrefix's contract is uniquely determining)
+  pure def lastConfigOffsetInPrefix(log: List[LogEntry], count: int): int =
+    lastConfigOffsetInPrefix_valid(log, count).fold(-1, (_acc, _r) => _r)
+
+  pure def hasValidConfigAfterPrefix_requires(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): bool =
+    ((0 <= count)) and ((count <= log.length()))
+
+  pure def hasValidConfigAfterPrefix(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): bool =
+    (if ((lastConfigOffsetInPrefix(log, count) < 0)) isValidVotingConfig(snapshotConfig) else isValidConfigPayload(log[lastConfigOffsetInPrefix(log, count)].payload))
+
+  pure def hasValidConfigAfterPrefix_ensures(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int, res: bool): bool =
+    ((res == (if ((lastConfigOffsetInPrefix(log, count) < 0)) isValidVotingConfig(snapshotConfig) else isValidConfigPayload(log[lastConfigOffsetInPrefix(log, count)].payload))))
+
+  // Nondeterministic oracle: ALL return values permitted by hasValidConfigAfterPrefix's LemmaScript contract
+  pure def hasValidConfigAfterPrefix_valid(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): Set[bool] =
+    Set(true, false).filter(_r => hasValidConfigAfterPrefix_ensures(snapshotConfig, log, count, _r))
 
   pure def lastLogIndex(log: List[LogEntry]): int =
     log.length()
@@ -51,10 +216,10 @@ module raft_contracts {
     ((0 <= len)) and ((len <= a.length())) and ((len <= b.length()))
 
   pure def logsAgreeUpTo(a: List[LogEntry], b: List[LogEntry], len: int): bool =
-    0.to((len - 1)).forall(i => ((a[i].term == b[i].term) and (a[i].command == b[i].command)))
+    0.to((len - 1)).forall(i => logEntryEquals(a[i], b[i]))
 
   pure def logsAgreeUpTo_ensures(a: List[LogEntry], b: List[LogEntry], len: int, res: bool): bool =
-    ((res == 0.to((len - 1)).forall(i => ((a[i].term == b[i].term) and (a[i].command == b[i].command)))))
+    ((res == 0.to((len - 1)).forall(i => logEntryEquals(a[i], b[i]))))
 
   // Nondeterministic oracle: ALL return values permitted by logsAgreeUpTo's LemmaScript contract
   pure def logsAgreeUpTo_valid(a: List[LogEntry], b: List[LogEntry], len: int): Set[bool] =
@@ -369,18 +534,18 @@ module raft_contracts {
   pure def snapPrevLogMatches_valid(snapshotIndex: int, snapshotTerm: int, log: List[LogEntry], prevLogIndex: int, prevLogTerm: int): Set[bool] =
     Set(true, false).filter(_r => snapPrevLogMatches_ensures(snapshotIndex, snapshotTerm, log, prevLogIndex, prevLogTerm, _r))
 
-  pure def canCompactLog_requires(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int): bool =
-    ((snapshotIndex >= 0)) and ((commitIndex >= snapshotIndex)) and ((commitIndex <= (snapshotIndex + log.length())))
+  pure def canCompactLog_requires(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): bool =
+    ((snapshotIndex >= 0)) and ((commitIndex >= snapshotIndex)) and ((commitIndex <= (snapshotIndex + log.length()))) and ((0 <= lastApplied)) and ((lastApplied <= commitIndex)) and ((snapshotAppliedIndex >= 0))
 
-  pure def canCompactLog(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int): bool =
-    ((compactTo > snapshotIndex) and (compactTo <= commitIndex))
+  pure def canCompactLog(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): bool =
+    (((((compactTo > snapshotIndex) and (compactTo <= commitIndex)) and (compactTo <= lastApplied)) and (compactTo == snapshotAppliedIndex)) and hasValidConfigAfterPrefix(snapshotConfig, log, (compactTo - snapshotIndex)))
 
-  pure def canCompactLog_ensures(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int, res: bool): bool =
-    ((res == ((compactTo > snapshotIndex) and (compactTo <= commitIndex))))
+  pure def canCompactLog_ensures(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int, res: bool): bool =
+    ((res == (((((compactTo > snapshotIndex) and (compactTo <= commitIndex)) and (compactTo <= lastApplied)) and (compactTo == snapshotAppliedIndex)) and hasValidConfigAfterPrefix(snapshotConfig, log, (compactTo - snapshotIndex)))))
 
   // Nondeterministic oracle: ALL return values permitted by canCompactLog's LemmaScript contract
-  pure def canCompactLog_valid(snapshotIndex: int, commitIndex: int, log: List[LogEntry], compactTo: int): Set[bool] =
-    Set(true, false).filter(_r => canCompactLog_ensures(snapshotIndex, commitIndex, log, compactTo, _r))
+  pure def canCompactLog_valid(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): Set[bool] =
+    Set(true, false).filter(_r => canCompactLog_ensures(snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, snapshotConfig, log, compactTo, _r))
 
   pure def compactLogSuffix_requires(snapshotIndex: int, log: List[LogEntry], compactTo: int): bool =
     ((snapshotIndex >= 0)) and ((snapshotIndex <= compactTo)) and ((compactTo <= (snapshotIndex + log.length())))
@@ -389,18 +554,18 @@ module raft_contracts {
     ((res.length() == ((snapshotIndex + log.length()) - compactTo))) and
     (res.indices().forall(i => (res[i] == log[((compactTo - snapshotIndex) + i)])))
 
-  pure def canAcceptSnapshot_requires(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int): bool =
+  pure def canAcceptSnapshot_requires(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int, reqConfig: ClusterConfig): bool =
     ((currentTerm >= 0)) and ((reqTerm >= 0)) and ((snapshotIndex >= 0)) and ((commitIndex >= snapshotIndex)) and ((lastIncludedIndex >= 0))
 
-  pure def canAcceptSnapshot(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int): bool =
-    (((reqTerm >= currentTerm) and (lastIncludedIndex > snapshotIndex)) and (lastIncludedIndex > commitIndex))
+  pure def canAcceptSnapshot(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int, reqConfig: ClusterConfig): bool =
+    ((((reqTerm >= currentTerm) and (lastIncludedIndex > snapshotIndex)) and (lastIncludedIndex > commitIndex)) and isValidVotingConfig(reqConfig))
 
-  pure def canAcceptSnapshot_ensures(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int, res: bool): bool =
-    ((res == (((reqTerm >= currentTerm) and (lastIncludedIndex > snapshotIndex)) and (lastIncludedIndex > commitIndex))))
+  pure def canAcceptSnapshot_ensures(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int, reqConfig: ClusterConfig, res: bool): bool =
+    ((res == ((((reqTerm >= currentTerm) and (lastIncludedIndex > snapshotIndex)) and (lastIncludedIndex > commitIndex)) and isValidVotingConfig(reqConfig))))
 
   // Nondeterministic oracle: ALL return values permitted by canAcceptSnapshot's LemmaScript contract
-  pure def canAcceptSnapshot_valid(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int): Set[bool] =
-    Set(true, false).filter(_r => canAcceptSnapshot_ensures(currentTerm, reqTerm, snapshotIndex, commitIndex, lastIncludedIndex, _r))
+  pure def canAcceptSnapshot_valid(currentTerm: int, reqTerm: int, snapshotIndex: int, commitIndex: int, lastIncludedIndex: int, reqConfig: ClusterConfig): Set[bool] =
+    Set(true, false).filter(_r => canAcceptSnapshot_ensures(currentTerm, reqTerm, snapshotIndex, commitIndex, lastIncludedIndex, reqConfig, _r))
 
   pure def installSnapshotSuffix_requires(snapshotIndex: int, log: List[LogEntry], lastIncludedIndex: int, lastIncludedTerm: int): bool =
     ((snapshotIndex >= 0)) and ((lastIncludedIndex > snapshotIndex))

@@ -28,9 +28,157 @@
 
 export type Role = "follower" | "candidate" | "leader";
 
+export interface ClusterConfig {
+  oldMembers: string[];
+  newMembers: string[];
+  inJoint: boolean;
+}
+
+export type EntryPayload =
+  | { tag: "command"; command: string }
+  | { tag: "config"; oldMembers: string[]; newMembers: string[]; inJoint: boolean }
+  | { tag: "noop" };
+
 export interface LogEntry {
   term: number;
+  payload: EntryPayload;
+}
+
+export interface IndexedCommand {
+  index: number;
   command: string;
+}
+
+// ── 0. Semantic equality & unique voting membership validation ─
+
+//@ inline-ensures
+export function stringArrayEqualsFrom(a: string[], b: string[], idx: number): boolean {
+  //@ verify
+  //@ contract Suffix string-array equality from idx.
+  //@ requires a.length === b.length && 0 <= idx && idx <= a.length
+  //@ decreases a.length - idx
+  //@ ensures \result === forall(i, idx <= i && i < a.length ==> a[i] === b[i])
+  if (idx === a.length) return true;
+  if (a[idx] !== b[idx]) return false;
+  return stringArrayEqualsFrom(a, b, idx + 1);
+}
+
+export function stringArrayEquals(a: string[], b: string[]): boolean {
+  //@ verify
+  //@ contract Exact element-wise equality on string arrays.
+  //@ ensures \result === (a.length === b.length && forall(i, 0 <= i && i < a.length ==> a[i] === b[i]))
+  if (a.length !== b.length) return false;
+  return stringArrayEqualsFrom(a, b, 0);
+}
+
+export function entryPayloadEquals(a: EntryPayload, b: EntryPayload): boolean {
+  //@ verify
+  //@ contract Structural equality on semantic EntryPayload variants (command, config, noop).
+  //@ ensures \result === ((a.tag === "noop" && b.tag === "noop") || (a.tag === "command" && b.tag === "command" && a.command === b.command) || (a.tag === "config" && b.tag === "config" && a.inJoint === b.inJoint && stringArrayEquals(a.oldMembers, b.oldMembers) && stringArrayEquals(a.newMembers, b.newMembers)))
+  if (a.tag === "noop" && b.tag === "noop") return true;
+  if (a.tag === "command" && b.tag === "command") return a.command === b.command;
+  if (a.tag === "config" && b.tag === "config") {
+    return (
+      a.inJoint === b.inJoint &&
+      stringArrayEquals(a.oldMembers, b.oldMembers) &&
+      stringArrayEquals(a.newMembers, b.newMembers)
+    );
+  }
+  return false;
+}
+
+export function logEntryEquals(a: LogEntry, b: LogEntry): boolean {
+  //@ verify
+  //@ contract Exact semantic equality on LogEntry (term and EntryPayload).
+  //@ ensures \result === (a.term === b.term && entryPayloadEquals(a.payload, b.payload))
+  return a.term === b.term && entryPayloadEquals(a.payload, b.payload);
+}
+
+//@ inline-ensures
+export function memberAbsentFrom(members: string[], target: string, idx: number): boolean {
+  //@ verify
+  //@ contract True iff target does not occur in members[idx..members.length-1].
+  //@ requires 0 <= idx && idx <= members.length
+  //@ decreases members.length - idx
+  //@ ensures \result === forall(j, idx <= j && j < members.length ==> members[j] !== target)
+  if (idx === members.length) return true;
+  if (members[idx] === target) return false;
+  return memberAbsentFrom(members, target, idx + 1);
+}
+
+//@ inline-ensures
+export function membersValidFrom(members: string[], idx: number): boolean {
+  //@ verify
+  //@ contract True iff every member in members[idx..] is non-empty and pairwise distinct.
+  //@ requires 0 <= idx && idx <= members.length
+  //@ decreases members.length - idx
+  //@ ensures \result === (forall(a, idx <= a && a < members.length ==> members[a] !== "") && forall(a, idx <= a && a < members.length ==> forall(b, a < b && b < members.length ==> members[a] !== members[b])))
+  if (idx === members.length) return true;
+  if (members[idx] === "") return false;
+  if (!memberAbsentFrom(members, members[idx], idx + 1)) return false;
+  return membersValidFrom(members, idx + 1);
+}
+
+export function hasValidMembers(members: string[]): boolean {
+  //@ verify
+  //@ contract Valid voting member list: non-empty, no blank IDs, and pairwise distinct (no duplicate voters).
+  //@ ensures \result === (members.length >= 1 && forall(i, 0 <= i && i < members.length ==> members[i] !== "") && forall(i, 0 <= i && i < members.length ==> forall(j, i < j && j < members.length ==> members[i] !== members[j])))
+  return members.length >= 1 && membersValidFrom(members, 0);
+}
+
+export function isValidVotingConfig(cfg: ClusterConfig): boolean {
+  //@ verify
+  //@ contract Valid ClusterConfig: oldMembers is a valid non-empty unique voter set, and when inJoint is true newMembers is too.
+  //@ ensures \result === (hasValidMembers(cfg.oldMembers) && (!cfg.inJoint || hasValidMembers(cfg.newMembers)))
+  return hasValidMembers(cfg.oldMembers) && (!cfg.inJoint || hasValidMembers(cfg.newMembers));
+}
+
+export function isValidConfigPayload(p: EntryPayload): boolean {
+  //@ verify
+  //@ contract True iff EntryPayload is a config entry carrying valid non-empty unique voting member lists.
+  //@ ensures \result === (p.tag === "config" && hasValidMembers(p.oldMembers) && (!p.inJoint || hasValidMembers(p.newMembers)))
+  return p.tag === "config" && hasValidMembers(p.oldMembers) && (!p.inJoint || hasValidMembers(p.newMembers));
+}
+
+//@ inline-ensures
+export function lastConfigOffsetInPrefixFrom(log: LogEntry[], idx: number): number {
+  //@ verify
+  //@ contract Scans log[0..idx-1] right-to-left for the rightmost config entry offset, or -1 if none exists.
+  //@ requires 0 <= idx && idx <= log.length
+  //@ decreases idx
+  //@ ensures \result === -1 || (0 <= \result && \result < idx)
+  //@ ensures \result >= 0 ==> log[\result].payload.tag === "config"
+  //@ ensures \result >= 0 ==> forall(j, \result < j && j < idx ==> log[j].payload.tag !== "config")
+  //@ ensures \result === -1 ==> forall(j, 0 <= j && j < idx ==> log[j].payload.tag !== "config")
+  if (idx === 0) return -1;
+  if (log[idx - 1].payload.tag === "config") return idx - 1;
+  return lastConfigOffsetInPrefixFrom(log, idx - 1);
+}
+
+//@ inline-ensures
+export function lastConfigOffsetInPrefix(log: LogEntry[], count: number): number {
+  //@ verify
+  //@ contract Rightmost config entry offset in log[0..count-1], or -1 if the prefix contains no config entries.
+  //@ requires 0 <= count && count <= log.length
+  //@ ensures \result === -1 || (0 <= \result && \result < count)
+  //@ ensures \result >= 0 ==> log[\result].payload.tag === "config"
+  //@ ensures \result >= 0 ==> forall(j, \result < j && j < count ==> log[j].payload.tag !== "config")
+  //@ ensures \result === -1 ==> forall(j, 0 <= j && j < count ==> log[j].payload.tag !== "config")
+  return lastConfigOffsetInPrefixFrom(log, count);
+}
+
+export function hasValidConfigAfterPrefix(
+  snapshotConfig: ClusterConfig,
+  log: LogEntry[],
+  count: number,
+): boolean {
+  //@ verify
+  //@ contract True iff the effective membership after folding log[0..count-1] from snapshotConfig is a valid non-empty unique voting configuration.
+  //@ requires 0 <= count && count <= log.length
+  //@ ensures \result === (lastConfigOffsetInPrefix(log, count) < 0 ? isValidVotingConfig(snapshotConfig) : isValidConfigPayload(log[lastConfigOffsetInPrefix(log, count)].payload))
+  const idx = lastConfigOffsetInPrefix(log, count);
+  if (idx < 0) return isValidVotingConfig(snapshotConfig);
+  return isValidConfigPayload(log[idx].payload);
 }
 
 // ── 1. Log indexing & term inspection (1-based Raft indices) ──
@@ -73,14 +221,14 @@ export function isTermMonotonic(log: LogEntry[]): boolean {
 
 export function logsAgreeUpTo(a: LogEntry[], b: LogEntry[], len: number): boolean {
   //@ verify
-  //@ contract Prefix agreement: two logs have identical terms and commands across the first len entries.
+  //@ contract Prefix agreement: two logs have identical terms and semantic payloads across the first len entries.
   //@ requires 0 <= len && len <= a.length && len <= b.length
-  //@ ensures \result === forall(i, 0 <= i && i < len ==> a[i].term === b[i].term && a[i].command === b[i].command)
+  //@ ensures \result === forall(i, 0 <= i && i < len ==> logEntryEquals(a[i], b[i]))
   for (let i = 0; i < len; i++) {
     //@ invariant 0 <= i && i <= len
-    //@ invariant forall(j, 0 <= j && j < i ==> a[j].term === b[j].term && a[j].command === b[j].command)
+    //@ invariant forall(j, 0 <= j && j < i ==> logEntryEquals(a[j], b[j]))
     //@ decreases len - i
-    if (a[i].term !== b[i].term || a[i].command !== b[i].command) return false;
+    if (!logEntryEquals(a[i], b[i])) return false;
   }
   return true;
 }
@@ -427,14 +575,26 @@ export function snapPrevLogMatches(
 export function canCompactLog(
   snapshotIndex: number,
   commitIndex: number,
+  lastApplied: number,
+  snapshotAppliedIndex: number,
+  snapshotConfig: ClusterConfig,
   log: LogEntry[],
   compactTo: number,
 ): boolean {
   //@ verify
-  //@ contract Log compaction safety guard (§7): a node may only advance its snapshot to compactTo when compactTo strictly exceeds snapshotIndex and never exceeds commitIndex (never compacting uncommitted entries).
+  //@ contract Log compaction safety guard (§7): a node may advance its snapshot to compactTo only when compactTo strictly exceeds snapshotIndex, never exceeds commitIndex or lastApplied, matches snapshotAppliedIndex exactly, and yields a valid non-empty unique voting configuration at compactTo.
   //@ requires snapshotIndex >= 0 && commitIndex >= snapshotIndex && commitIndex <= snapshotIndex + log.length
-  //@ ensures \result === (compactTo > snapshotIndex && compactTo <= commitIndex)
-  return compactTo > snapshotIndex && compactTo <= commitIndex;
+  //@ requires 0 <= lastApplied && lastApplied <= commitIndex && snapshotAppliedIndex >= 0
+  //@ ensures \result === (compactTo > snapshotIndex && compactTo <= commitIndex && compactTo <= lastApplied && compactTo === snapshotAppliedIndex && hasValidConfigAfterPrefix(snapshotConfig, log, compactTo - snapshotIndex))
+  if (
+    compactTo <= snapshotIndex ||
+    compactTo > commitIndex ||
+    compactTo > lastApplied ||
+    compactTo !== snapshotAppliedIndex
+  ) {
+    return false;
+  }
+  return hasValidConfigAfterPrefix(snapshotConfig, log, compactTo - snapshotIndex);
 }
 
 export function compactLogSuffix(
@@ -456,12 +616,18 @@ export function canAcceptSnapshot(
   snapshotIndex: number,
   commitIndex: number,
   lastIncludedIndex: number,
+  reqConfig: ClusterConfig,
 ): boolean {
   //@ verify
-  //@ contract InstallSnapshot admission (§7): accepts a snapshot only from a current or newer term and only when lastIncludedIndex strictly advances past both snapshotIndex and commitIndex.
+  //@ contract InstallSnapshot admission (§7): accepts a snapshot only from a current or newer term, only when lastIncludedIndex strictly advances past both snapshotIndex and commitIndex, and only when reqConfig is a valid non-empty unique voting configuration.
   //@ requires currentTerm >= 0 && reqTerm >= 0 && snapshotIndex >= 0 && commitIndex >= snapshotIndex && lastIncludedIndex >= 0
-  //@ ensures \result === (reqTerm >= currentTerm && lastIncludedIndex > snapshotIndex && lastIncludedIndex > commitIndex)
-  return reqTerm >= currentTerm && lastIncludedIndex > snapshotIndex && lastIncludedIndex > commitIndex;
+  //@ ensures \result === (reqTerm >= currentTerm && lastIncludedIndex > snapshotIndex && lastIncludedIndex > commitIndex && isValidVotingConfig(reqConfig))
+  return (
+    reqTerm >= currentTerm &&
+    lastIncludedIndex > snapshotIndex &&
+    lastIncludedIndex > commitIndex &&
+    isValidVotingConfig(reqConfig)
+  );
 }
 
 export function installSnapshotSuffix(

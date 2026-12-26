@@ -94,7 +94,7 @@ Look at the architecture of `raft-lemmascript`:
        │
        ├──▶ LemmaScript / Dafny (src/raft.dfy)
        │      Proves: code ⇒ contract for ALL cluster sizes N >= 1, ALL log lengths L >= 0
-       │      Result: 107 verified, 0 errors
+       │      Result: 130 verified, 0 errors
        │
        └──▶ lemmascript-quint (src/raft.contracts.qnt)
               Compiles //@ contracts directly into Quint predicates & nondeterministic *_valid oracles
@@ -143,7 +143,7 @@ npm run verify:core
 Generated: .../raft-lemmascript/src/raft.dfy.gen
 Running dafny verify...
 
-Dafny program verifier finished with 107 verified, 0 errors
+Dafny program verifier finished with 130 verified, 0 errors
 ```
 
 Open [`src/raft.ts`](src/raft.ts) and look at three functions to see what Dafny just proved for *all* $N \ge 1, L \ge 0$:
@@ -181,13 +181,14 @@ npm run test:mutate
 
 *(You can also run one suite at a time: `node scripts/mutate.mjs core`, `node scripts/mutate.mjs snapshot`, or `node scripts/mutate.mjs membership`.)*
 
-Without editing `src/raft.ts`, `lemmascript-quint` removes each `//@ ensures` clause and boolean conjunct one by one from the emitted Quint contracts in a temp sandbox, and asks Quint whether global Raft safety still holds (26 clauses tested: **18 killed, 4 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error**). Watch for these exact lines in the output:
+Without editing `src/raft.ts`, `lemmascript-quint` removes each `//@ ensures` clause and boolean conjunct one by one from the emitted Quint contracts in a temp sandbox, and asks Quint whether global Raft safety still holds (30 clauses tested: **19 killed, 7 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error**). Watch for these exact lines in the output:
 
 ```text
 [killed] canGrantVote[0.1]        drop votedFor check                   (3-state counterexample  — Election Safety!)
 [killed] canGrantVote[0.2]        drop isLogUpToDate                    (14-state counterexample — Leader Completeness!)
 [killed] canCommitIndex[0.1]      drop (log[idx - 1].term === currentTerm) (15-state counterexample — RAFT FIGURE 8!)
-[killed] canCompactLog[0.1]       drop (compactTo <= commitIndex)       (26-state counterexample — Uncommitted Compaction!)
+[killed] canCompactLog[0.2]       drop (compactTo <= lastApplied)       (7-state counterexample  — Unapplied Compaction!)
+[killed] canCompactLog[0.3]       drop (compactTo === snapshotAppliedIndex) (22-state counterexample — Snapshot Boundary Mismatch!)
 [killed] isJointQuorum[0.0]       drop isQuorum(oldVotes, oldSize)      (9-state counterexample  — §6 Split-Brain!)
 [killed] isJointQuorum[0.1]       drop (!inJoint || isQuorum(newVotes)) (25-state counterexample — §6 Split-Brain!)
 ```
@@ -210,7 +211,7 @@ This runs two `quint-connect` MBT harnesses:
 npm test
 ```
 
-Runs 33 tests covering:
+Runs 34 tests covering:
 - Constructive quorum intersection up to $N = 51$ nodes and 7-node / 250-entry commit calculations.
 - `RaftNode` edge cases: Figure 2 Step 5 commit capping, stale `AppendEntriesResp` `nextIndex` bounds + snapshot repair, non-voting joining startup, removed-leader commit broadcast, and 1-node shrink.
 - Full 3-node → 4-node `FileStorage` (disk `fsync`) lifecycle: leader crash + disk reload, network partition + stale-leader heal, automatic §7 snapshotting + `InstallSnapshot`, and live §6 joint-consensus reconfiguration.
@@ -223,7 +224,8 @@ Runs 33 tests covering:
 
 | File | Role |
 |---|---|
-| [`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) | Unbounded §5/§6/§7 Raft math + 107 Dafny VCs |
+| [`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) | Unbounded §5/§6/§7 Raft math + semantic `EntryPayload` + 130 Dafny VCs |
+| [`src/codec.ts`](src/codec.ts) | Strict versioned WAL v3 & RPC v2 boundary codecs |
 | [`src/raft.contracts.qnt`](src/raft.contracts.qnt) | Auto-generated Quint contracts & `*_valid` oracles |
 | [`specs/raft.qnt`](specs/raft.qnt), [`raft_snapshot.qnt`](specs/raft_snapshot.qnt), [`raft_membership.qnt`](specs/raft_membership.qnt) | Multi-node Quint protocols (§5, §7, §6) |
 | [`src/node.ts`](src/node.ts) | Production sans-I/O `RaftNode` state machine |

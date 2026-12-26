@@ -9,8 +9,9 @@
 
 ## Four-Layer Architecture
 
-### 1. Unbounded Verified Core ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) → 107 VCs, 0 errors)
+### 1. Unbounded Verified Core ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) → 130 VCs, 0 errors)
 Verified in Dafny with zero axioms:
+- **Semantic Log Entries & Config Validation:** `EntryPayload` (`"command" | "config" | "noop"`), `LogEntry = { term, payload }`, structural equality (`entryPayloadEquals`, `logEntryEquals`, `logsAgreeUpTo`), unique non-empty member validation (`hasValidMembers`, `isValidVotingConfig`, `isValidConfigPayload`), and rightmost prefix config lookup (`lastConfigOffsetInPrefix`, `hasValidConfigAfterPrefix`).
 - **§5 Election & Quorum Math:** `isQuorum`, `countVotes`, `countBothVotes`, constructive unbounded **Quorum Intersection** (`findQuorumOverlap`), `isLogUpToDate`, `canGrantVote`.
 - **§5 Log Matching & Reconciliation:** `prevLogMatches`, `canAcceptAppend`, `findFirstConflict`, `mergeLog` + `mergeLog_preserves_committed` (never truncates a longer matching suffix on reordered RPCs; never overwrites committed prefixes).
 - **§5.4.2 Figure 8 Commit Rule:** `countReplicatedAt`, `canCommitIndex`, `computeCommitIndex`, `advanceFollowerCommit`, plus safe `nextIndexOnReject` backtracking.
@@ -40,13 +41,13 @@ All three specs import `src/raft.contracts.qnt` directly:
 - **Dual `quint-connect` MBT:**
   - [`test/mbt.ts`](test/mbt.ts): 60 traces / **2,160 steps** locking `RaftCluster` + RPC sets to `specs/raft.qnt`.
   - [`test/mbt-node.ts`](test/mbt-node.ts): 120 traces / **5,497 steps** locking 3 independent `RaftNode` + `MemoryStorage` instances (exercising real `AppendEntriesResp` successes/rejections, `advanceCommit()`, outgoing messages, `nextIndex` bounds, and storage reload on `restart`) to `specs/raft.qnt`.
-- **Unit & Integration Suite ([`test/raft.test.ts`](test/raft.test.ts), [`test/integration.test.ts`](test/integration.test.ts)):** 33 tests covering real `FileStorage` + `HttpTransport`, leader crash/disk reload, WAL v2 & mixed-version RPC validation, KV `__proto__` snapshot safety, full-cluster restart recovery via §8 no-op, persistence & directory-`fsync` failure injection, asymmetric & 5-node partition recovery via §9.6 Pre-Vote + leader CheckQuorum, automatic §7 snapshot compaction + empty-membership snapshot rejection, live §6 reconfiguration + removed-follower lease protection, 3→5 expansion under partition, custom `StateMachine` in-place restart & entry-kind isolation, and mutation CI gate enforcement.
+- **Unit & Integration Suite ([`test/raft.test.ts`](test/raft.test.ts), [`test/integration.test.ts`](test/integration.test.ts)):** 34 tests covering real `FileStorage` + `HttpTransport`, leader crash/disk reload, WAL v3 & RPC v2 boundary codec validation (`src/codec.ts`, NC-1a), KV `__proto__` snapshot safety, full-cluster restart recovery via §8 no-op, persistence & directory-`fsync` failure injection, asymmetric & 5-node partition recovery via §9.6 Pre-Vote + leader CheckQuorum, automatic §7 snapshot compaction + empty/duplicate-member config rejection (NC-5a) + snapshot-to-index mismatch rejection (NC-5b), live §6 reconfiguration + removed-follower lease protection, 3→5 expansion under partition, custom `StateMachine` in-place restart & entry-payload isolation, and mutation CI gate enforcement.
 
 ---
 
 ## Automated Contract Mutation Findings (`npm run test:mutate`)
 
-Without modifying `src/raft.ts`, `lemmascript-quint mutate` drops each safety clause/conjunct in the emitted Quint contracts (`*_valid`) and checks whether Raft's global safety invariants catch the weakened contract (**26 clauses tested: 18 killed, 4 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error** across all 3 specs; the 2 `emit-error` clauses are `findFirstConflict[0..1]` and the 2 `typecheck-error` clauses are `computeCommitIndex[0..1]`, where dropping return-range bounds removes the finite enumeration domain for `*_valid`):
+Without modifying `src/raft.ts`, `lemmascript-quint mutate` drops each safety clause/conjunct in the emitted Quint contracts (`*_valid`) and checks whether Raft's global safety invariants catch the weakened contract (**30 clauses tested: 19 killed, 7 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error** across all 3 specs; the 2 `emit-error` clauses are `findFirstConflict[0..1]` and the 2 `typecheck-error` clauses are `computeCommitIndex[0..1]`, where dropping return-range bounds removes the finite enumeration domain for `*_valid`):
 
 ### Core Raft §5 (`specs/raft.qnt` / `raft_abstract`)
 | Clause | Dropped Condition | Outcome | Bug Rediscovered |
@@ -64,11 +65,15 @@ Without modifying `src/raft.ts`, `lemmascript-quint mutate` drops each safety cl
 ### Log Compaction & Snapshots §7 (`specs/raft_snapshot.qnt`)
 | Clause | Dropped Condition | Outcome | Bug Rediscovered |
 |---|---|---|---|
-| `canCompactLog[0.0]` | `compactTo > snapshotIndex` | **Killed** (29 states) | Snapshot index regression |
-| **`canCompactLog[0.1]`** | **`compactTo <= commitIndex`** | **Killed** (26 states) | **Compacting uncommitted entries (§7)** |
-| `canAcceptSnapshot[0.0]` | `reqTerm >= currentTerm` | **Killed** (18 states) | Stale leader installs old snapshot |
-| `canAcceptSnapshot[0.2]` | `lastIncludedIndex > commitIndex` | **Killed** (30 states) | Snapshot overwrites committed state |
+| `canCompactLog[0.0]` | `compactTo > snapshotIndex` | **Killed** (25 states) | Snapshot index regression |
+| **`canCompactLog[0.2]`** | **`compactTo <= lastApplied`** | **Killed** (7 states) | **Compacting unapplied / uncommitted entries (§7)** |
+| **`canCompactLog[0.3]`** | **`compactTo === snapshotAppliedIndex`** | **Killed** (22 states) | **Snapshot-to-index mismatch (replaying already-snapshotted suffix)** |
+| `canCompactLog[0.1]` | `compactTo <= commitIndex` | Survived | Logically implied by `lastApplied <= commitIndex` + `[0.2]` |
+| `canCompactLog[0.4]` | `hasValidConfigAfterPrefix(...)` | Survived | Guards non-voting joiner snapshots (covered by NC-5a; integrated model in M4) |
+| `canAcceptSnapshot[0.0]` | `reqTerm >= currentTerm` | **Killed** (20 states) | Stale leader installs old snapshot |
+| `canAcceptSnapshot[0.2]` | `lastIncludedIndex > commitIndex` | **Killed** (26 states) | Snapshot overwrites committed state |
 | `canAcceptSnapshot[0.1]` | `lastIncludedIndex > snapshotIndex` | Survived | Logically implied by `commitIndex >= snapshotIndex` + `[0.2]` |
+| `canAcceptSnapshot[0.3]` | `isValidVotingConfig(reqConfig)` | Survived | Defensive guard against invalid peer config (covered by NC-5a) |
 
 ### Joint-Consensus Membership §6 (`specs/raft_membership.qnt`)
 | Clause | Dropped Condition | Outcome | Bug Rediscovered |

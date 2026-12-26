@@ -14,8 +14,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { RPC_PROTOCOL_VERSION } from "../src/codec";
 import { KVStateMachine, type StateMachine } from "../src/kv";
 import type { RaftMessage } from "../src/node";
 import { RaftServer } from "../src/server";
@@ -379,7 +381,7 @@ test("persistence failure injection: failed storage.save fails closed so retrans
     const persistedS2 = await s2Inner.load();
     assert.ok(persistedS2 !== null);
     assert.equal(
-      persistedS2.log.some(e => e.command.includes("durable_only")),
+      persistedS2.log.some(e => e.payload.tag === "command" && e.payload.command.includes("durable_only")),
       false,
       "failed save must not exist in durable storage",
     );
@@ -452,7 +454,11 @@ test("leader persistence failure on propose() fails closed and never transmits u
     assert.ok(s1.lastError?.message.includes("leader disk full"));
     await new Promise(r => setTimeout(r, 80));
     assert.equal(
-      sentFromS1.some(m => m.type === "AppendEntriesReq" && m.entries.some(e => e.command.includes("never_sent"))),
+      sentFromS1.some(
+        m =>
+          m.type === "AppendEntriesReq" &&
+          m.entries.some(e => e.payload.tag === "command" && e.payload.command.includes("never_sent")),
+      ),
       false,
       "unsaved entry must never be transmitted to followers",
     );
@@ -733,6 +739,7 @@ test("removed follower kept alive (both reachable and partitioned-then-healed) d
     for (const target of ["s2", "s3", "s4"]) {
       net.deliver({
         type: "RequestVoteReq",
+        protocolVersion: RPC_PROTOCOL_VERSION,
         term: stableTerm + 10,
         from: "s1",
         to: target,
@@ -1089,6 +1096,7 @@ test("real HttpTransport (node:http TCP sockets) + FileStorage 3-node replicated
     t1.setPeerAddress("self", t1.address);
     await t1.send({
       type: "RequestVoteReq",
+      protocolVersion: RPC_PROTOCOL_VERSION,
       term: 1,
       from: "s1",
       to: "self",
@@ -1171,6 +1179,38 @@ test("real HttpTransport (node:http TCP sockets) + FileStorage 3-node replicated
       () => [kv1, kv2, kv3].every(kv => kv.get("hello") === "raft-over-http" && kv.get("nodes") === "3"),
       "all 3 HTTP nodes converge on KV writes",
     );
+
+    // NC-1a (HTTP wire boundary): legacy unversioned / untagged RPCs are rejected with HTTP 400
+    const statusCode = await new Promise<number>((resolve, reject) => {
+      const target = new URL("/raft/rpc", t1.address);
+      const body = JSON.stringify({
+        type: "AppendEntriesReq",
+        term: 99,
+        from: "rogue",
+        to: "s1",
+        prevLogIdx: 0,
+        prevLogTerm: 0,
+        entries: [{ term: 99, command: "__raft_noop__" }],
+        leaderCommit: 0,
+      });
+      const req = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname,
+          method: "POST",
+          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+        },
+        res => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end(body);
+    });
+    assert.equal(statusCode, 400, "HttpTransport must reject unversioned/legacy RPCs with HTTP 400");
+    assert.ok(s1.node.currentTerm < 99, "rejected HTTP RPC must not advance receiver term");
   } finally {
     await Promise.all([s1.stop(), s2.stop(), s3.stop()]);
     rmSync(workDir, { recursive: true, force: true });

@@ -20,14 +20,22 @@ module raft_snapshot {
   pure val MAX_TERM: int = 4
   pure val MAX_LOGICAL_LEN: int = 4
 
+  pure val CLUSTER_CFG: ClusterConfig = {
+    oldMembers: NODES,
+    newMembers: NODES,
+    inJoint: false,
+  }
+
   type SNode = {
     currentTerm: int,
     votedFor: str,
     snapshotIndex: int,
     snapshotTerm: int,
+    snapshotConfig: ClusterConfig,
     log: List[LogEntry], // suffix entries for logical indices (snapshotIndex + 1 .. snapshotIndex + log.length())
     role: str,
     commitIndex: int,    // logical 1-based commit index (>= snapshotIndex)
+    lastApplied: int,    // logical 1-based applied index (snapshotIndex <= lastApplied <= commitIndex)
     matchIndex: str -> int,
   }
 
@@ -38,9 +46,11 @@ module raft_snapshot {
     votedFor: "",
     snapshotIndex: 0,
     snapshotTerm: 0,
+    snapshotConfig: CLUSTER_CFG,
     log: [],
     role: "follower",
     commitIndex: 0,
+    lastApplied: 0,
     matchIndex: ZERO_MATCH,
   }
 
@@ -158,7 +168,7 @@ module raft_snapshot {
 
   action clientRequest(leader: str, cmd: str): bool = {
     val n = nodes.get(leader)
-    val nextLog = n.log.append({ term: n.currentTerm, command: cmd })
+    val nextLog = n.log.append({ term: n.currentTerm, payload: Command({ command: cmd }) })
     val newLogicalLen = snapLastLogIndex(n.snapshotIndex, nextLog)
     all {
       leader.in(NODE_SET),
@@ -259,20 +269,60 @@ module raft_snapshot {
     }
   }
 
-  // Local log compaction via LemmaScript's `canCompactLog_valid` + `compactLogSuffix`
-  action compact(id: str, compactTo: int): bool = {
+  // Apply one committed entry so `lastApplied` advances toward `commitIndex`
+  action applyCommitted(id: str): bool = {
     val n = nodes.get(id)
-    val reqOk = canCompactLog_requires(n.snapshotIndex, n.commitIndex, n.log, compactTo)
-    val validCompact = canCompactLog_valid(n.snapshotIndex, n.commitIndex, n.log, compactTo)
+    all {
+      id.in(NODE_SET),
+      n.lastApplied < n.commitIndex,
+      nodes' = nodes.set(id, { ...n, lastApplied: n.lastApplied + 1 }),
+      leadersByTerm' = leadersByTerm,
+      committedEntry' = committedEntry,
+      commitConflict' = commitConflict,
+      snapshotViolated' = snapshotViolated,
+      contractsOk' = contractsOk,
+      compactedWitness' = compactedWitness,
+      installedSnapshotWitness' = installedSnapshotWitness,
+      snapshotRetainedSuffixWitness' = snapshotRetainedSuffixWitness,
+    }
+  }
+
+  // Local log compaction via LemmaScript's `canCompactLog_valid` + `compactLogSuffix`
+  action compact(id: str, compactTo: int, snapAppliedIdx: int): bool = {
+    val n = nodes.get(id)
+    val reqOk = canCompactLog_requires(
+      n.snapshotIndex,
+      n.commitIndex,
+      n.lastApplied,
+      snapAppliedIdx,
+      n.snapshotConfig,
+      n.log,
+      compactTo,
+    )
+    val validCompact = canCompactLog_valid(
+      n.snapshotIndex,
+      n.commitIndex,
+      n.lastApplied,
+      snapAppliedIdx,
+      n.snapshotConfig,
+      n.log,
+      compactTo,
+    )
     all {
       id.in(NODE_SET),
       compactTo >= 0 and compactTo <= logicalLen(n),
+      snapAppliedIdx >= 0 and snapAppliedIdx <= logicalLen(n),
       validCompact.size() > 0,
       nondet allowed = validCompact.oneOf()
       if (allowed) {
         val badRegression = compactTo <= n.snapshotIndex
         val badUncommitted = compactTo > n.commitIndex
-        if (badRegression or badUncommitted) {
+        val badUnapplied = compactTo > n.lastApplied
+        val badSnapMismatch = compactTo != snapAppliedIdx
+        val badConfig =
+          not(badRegression) and not(badUncommitted) and
+          not(hasValidConfigAfterPrefix(n.snapshotConfig, n.log, compactTo - n.snapshotIndex))
+        if (badRegression or badUncommitted or badUnapplied or badSnapMismatch or badConfig) {
           all {
             nodes' = nodes,
             leadersByTerm' = leadersByTerm,
@@ -325,8 +375,22 @@ module raft_snapshot {
   action installSnapshot(leader: str, target: str): bool = {
     val l = nodes.get(leader)
     val t = nodes.get(target)
-    val accReq = canAcceptSnapshot_requires(t.currentTerm, l.currentTerm, t.snapshotIndex, t.commitIndex, l.snapshotIndex)
-    val validAcc = canAcceptSnapshot_valid(t.currentTerm, l.currentTerm, t.snapshotIndex, t.commitIndex, l.snapshotIndex)
+    val accReq = canAcceptSnapshot_requires(
+      t.currentTerm,
+      l.currentTerm,
+      t.snapshotIndex,
+      t.commitIndex,
+      l.snapshotIndex,
+      l.snapshotConfig,
+    )
+    val validAcc = canAcceptSnapshot_valid(
+      t.currentTerm,
+      l.currentTerm,
+      t.snapshotIndex,
+      t.commitIndex,
+      l.snapshotIndex,
+      l.snapshotConfig,
+    )
     all {
       leader.in(NODE_SET),
       target.in(NODE_SET),
@@ -339,7 +403,8 @@ module raft_snapshot {
         val badStale = l.currentTerm < t.currentTerm
         val badRegressSnap = l.snapshotIndex <= t.snapshotIndex
         val badRegressCommit = l.snapshotIndex <= t.commitIndex
-        if (badStale or badRegressSnap or badRegressCommit) {
+        val badConfig = not(isValidVotingConfig(l.snapshotConfig))
+        if (badStale or badRegressSnap or badRegressCommit or badConfig) {
           all {
             nodes' = nodes,
             leadersByTerm' = leadersByTerm,
@@ -367,8 +432,10 @@ module raft_snapshot {
             role: "follower",
             snapshotIndex: l.snapshotIndex,
             snapshotTerm: l.snapshotTerm,
+            snapshotConfig: l.snapshotConfig,
             log: nextSuffix,
             commitIndex: max2(t.commitIndex, l.snapshotIndex),
+            lastApplied: max2(t.lastApplied, l.snapshotIndex),
             matchIndex: ZERO_MATCH,
           }
           val lNext: SNode = {
@@ -448,12 +515,22 @@ module raft_snapshot {
       },
     },
     all {
+      val applyable = NODE_SET.filter(id => nodes.get(id).lastApplied < nodes.get(id).commitIndex)
+      all {
+        applyable.size() > 0,
+        nondet id = applyable.oneOf()
+        applyCommitted(id),
+      },
+    },
+    all {
       val compactable = NODE_SET.filter(id => logicalLen(nodes.get(id)) > 0)
       all {
         compactable.size() > 0,
         nondet id = compactable.oneOf()
-        nondet compactTo = 0.to(logicalLen(nodes.get(id))).oneOf()
-        compact(id, compactTo),
+        val n = nodes.get(id)
+        nondet compactTo = 0.to(logicalLen(n)).oneOf()
+        nondet snapAppliedIdx = Set(n.lastApplied, compactTo).oneOf()
+        compact(id, compactTo, snapAppliedIdx),
       },
     },
     all {
@@ -474,8 +551,10 @@ module raft_snapshot {
     NODE_SET.forall(s => {
       val n = nodes.get(s)
       0 <= n.snapshotIndex and
-      n.snapshotIndex <= n.commitIndex and
+      n.snapshotIndex <= n.lastApplied and
+      n.lastApplied <= n.commitIndex and
       n.commitIndex <= logicalLen(n) and
+      isValidVotingConfig(n.snapshotConfig) and
       (n.snapshotIndex > 0 implies (
         n.snapshotIndex.in(committedEntry.keys()) and
         n.snapshotTerm == committedEntry.get(n.snapshotIndex).term
@@ -510,8 +589,10 @@ module raft_snapshot {
       .then(replicate("s1", "s2", 0))
       .then(advanceCommit("s1"))
       .expect(nodes.get("s1").commitIndex == 2)
-      // s1 compacts through index 1, keeping suffix [(1, "B")]
-      .then(compact("s1", 1))
+      .then(applyCommitted("s1"))
+      .expect(nodes.get("s1").lastApplied == 1)
+      // s1 compacts through index 1 at matching applied index 1, keeping suffix [(1, "B")]
+      .then(compact("s1", 1, 1))
       .expect(nodes.get("s1").snapshotIndex == 1 and nodes.get("s1").log.length() == 1 and compactedWitness)
       // InstallSnapshot to s3 (empty log -> discards/sets snapshotIndex=1)
       .then(installSnapshot("s1", "s3"))

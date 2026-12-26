@@ -15,7 +15,9 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { RPC_PROTOCOL_VERSION } from "../src/codec";
 import { RaftNode, type RaftMessage } from "../src/node";
+import { logEntryEquals, type EntryPayload, type LogEntry } from "../src/raft";
 import { MemoryStorage } from "../src/storage";
 
 const localBin = resolve("node_modules/.bin");
@@ -69,12 +71,54 @@ function aeReqKey(term: number, from: string, to: string, prevLogIdx: number, le
   return `${term}:${from}:${to}:${prevLogIdx}:${leaderCommit}`;
 }
 
+function decodePayload(raw: Record<string, unknown>): EntryPayload {
+  if (raw.tag === "Command") {
+    const v = raw.value as Record<string, unknown>;
+    return { tag: "command", command: String(v.command) };
+  }
+  if (raw.tag === "Config") {
+    const v = raw.value as Record<string, unknown>;
+    return {
+      tag: "config",
+      oldMembers: (v.oldMembers as unknown[]).map(String),
+      newMembers: (v.newMembers as unknown[]).map(String),
+      inJoint: Boolean(v.inJoint),
+    };
+  }
+  if (raw.tag === "Noop") {
+    return { tag: "noop" };
+  }
+  throw new Error(`Unexpected Quint EntryPayload: ${JSON.stringify(raw)}`);
+}
+
+function projectPayload(p: EntryPayload): unknown {
+  if (p.tag === "command") {
+    return { tag: "Command", value: { command: p.command } };
+  }
+  if (p.tag === "config") {
+    return {
+      tag: "Config",
+      value: {
+        oldMembers: [...p.oldMembers],
+        newMembers: [...p.newMembers],
+        inJoint: p.inJoint,
+      },
+    };
+  }
+  return { tag: "Noop", value: [] };
+}
+
+function projectLogEntry(e: LogEntry): unknown {
+  return { term: BigInt(e.term), payload: projectPayload(e.payload) };
+}
+
 function assertValidOutgoingAppendEntries(
   leader: RaftNode,
   msg: RaftMessage,
   expectedPeer?: string,
 ): AEReqMsg {
   assert.equal(msg.type, "AppendEntriesReq");
+  assert.equal(msg.protocolVersion, RPC_PROTOCOL_VERSION);
   assert.equal(msg.from, leader.id);
   assert.equal(msg.term, leader.currentTerm);
   assert.equal(msg.leaderCommit, leader.commitIndex);
@@ -103,24 +147,14 @@ function assertValidOutgoingAppendEntries(
   );
   for (let i = 0; i < expectedSuffix.length; i++) {
     assert.equal(
-      msg.entries[i].term,
-      expectedSuffix[i].term,
-      `AppendEntriesReq entry[${i}].term mismatch for ${leader.id}->${msg.to}`,
+      logEntryEquals(msg.entries[i], expectedSuffix[i]),
+      true,
+      `AppendEntriesReq entry[${i}] semantic mismatch for ${leader.id}->${msg.to}`,
     );
     assert.equal(
-      msg.entries[i].command,
-      expectedSuffix[i].command,
-      `AppendEntriesReq entry[${i}].command mismatch for ${leader.id}->${msg.to}`,
-    );
-    assert.equal(
-      msg.entries[i].kind,
-      expectedSuffix[i].kind,
-      `AppendEntriesReq entry[${i}].kind mismatch for ${leader.id}->${msg.to}`,
-    );
-    assert.equal(
-      msg.entries[i].kind,
+      msg.entries[i].payload.tag,
       "command",
-      `AppendEntriesReq entry[${i}].kind expected "command" for ${leader.id}->${msg.to}, got ${String(msg.entries[i].kind)}`,
+      `AppendEntriesReq entry[${i}].payload.tag expected "command" for ${leader.id}->${msg.to}, got ${msg.entries[i].payload.tag}`,
     );
   }
   return msg;
@@ -142,7 +176,7 @@ function projectState(
     nodesOut.set(id, {
       currentTerm: BigInt(n.currentTerm),
       votedFor: n.votedFor,
-      log: n.log.map(e => ({ term: BigInt(e.term), command: e.command })),
+      log: n.log.map(projectLogEntry),
       role: n.role,
       commitIndex: BigInt(n.commitIndex),
       votesGranted: n.role === "follower" ? new Set<string>() : new Set(n.votesGranted),
@@ -413,11 +447,11 @@ const report = await runQuintMBT({
             const raw = picks.req as Record<string, unknown>;
             const entries = (raw.entries as Record<string, unknown>[]).map(e => ({
               term: toNum(e.term),
-              command: String(e.command),
-              kind: "command" as const,
+              payload: decodePayload(e.payload as Record<string, unknown>),
             }));
             const msg: AEReqMsg = {
               type: "AppendEntriesReq",
+              protocolVersion: RPC_PROTOCOL_VERSION,
               term: toNum(raw.term),
               from: String(raw.from),
               to: String(raw.to),
@@ -433,9 +467,7 @@ const report = await runQuintMBT({
             if (emitted && emitted.entries.length === msg.entries.length) {
               assert.equal(emitted.prevLogTerm, msg.prevLogTerm);
               for (let i = 0; i < msg.entries.length; i++) {
-                assert.equal(emitted.entries[i].term, msg.entries[i].term);
-                assert.equal(emitted.entries[i].command, msg.entries[i].command);
-                assert.equal(emitted.entries[i].kind, msg.entries[i].kind);
+                assert.equal(logEntryEquals(emitted.entries[i], msg.entries[i]), true);
               }
               stats.aeReqMatchedDeliveries += 1;
             }

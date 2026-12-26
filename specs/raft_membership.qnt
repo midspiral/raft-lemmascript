@@ -57,20 +57,24 @@ module raft_membership {
 
   pure def max2(a: int, b: int): int = if (a > b) a else b
 
+  pure val JOINT_ENTRY_PAYLOAD: EntryPayload =
+    Config({ oldMembers: C_OLD_LIST, newMembers: C_NEW_LIST, inJoint: true })
+  pure val NEW_ENTRY_PAYLOAD: EntryPayload =
+    Config({ oldMembers: C_NEW_LIST, newMembers: C_NEW_LIST, inJoint: false })
+  pure val DATA_ENTRY_PAYLOAD: EntryPayload =
+    Command({ command: "DATA" })
+
   pure def configOfLog(id: str, log: List[LogEntry]): str = {
-    val base = if (id.in(C_OLD)) "old" else "joining"
-    log.foldl(base, (acc, e) =>
-      if (e.command == "CFG_JOINT") "joint"
-      else if (e.command == "CFG_NEW") "new"
-      else acc
-    )
+    val off = lastConfigOffsetInPrefix(log, log.length())
+    if (off < 0) (if (id.in(C_OLD)) "old" else "joining")
+    else if (EntryPayload_inJoint(log[off].payload)) "joint"
+    else "new"
   }
 
-  pure def lastConfigIdxOfLog(log: List[LogEntry]): int =
-    log.indices().fold(0, (acc, i) =>
-      if (log[i].command == "CFG_JOINT" or log[i].command == "CFG_NEW") i + 1
-      else acc
-    )
+  pure def lastConfigIdxOfLog(log: List[LogEntry]): int = {
+    val off = lastConfigOffsetInPrefix(log, log.length())
+    if (off < 0) 0 else off + 1
+  }
 
   pure def matchListFor(m: str -> int, members: List[str]): List[int] =
     members.foldl([], (acc, id) => acc.append(m.get(id)))
@@ -181,7 +185,7 @@ module raft_membership {
       nondet ok = validStart.oneOf()
       all {
         ok,
-        val nextLog = n.log.append({ term: n.currentTerm, command: "CFG_JOINT" })
+        val nextLog = n.log.append({ term: n.currentTerm, payload: JOINT_ENTRY_PAYLOAD })
         val updated: MNode = {
           ...n,
           log: nextLog,
@@ -213,7 +217,7 @@ module raft_membership {
       n.configMode == "joint",
       n.commitIndex >= n.lastConfigIndex,
       n.log.length() < MAX_LOG,
-      val nextLog = n.log.append({ term: n.currentTerm, command: "CFG_NEW" })
+      val nextLog = n.log.append({ term: n.currentTerm, payload: NEW_ENTRY_PAYLOAD })
       val updated: MNode = {
         ...n,
         log: nextLog,
@@ -237,7 +241,7 @@ module raft_membership {
 
   action clientRequest(leader: str): bool = {
     val n = nodes.get(leader)
-    val nextLog = n.log.append({ term: n.currentTerm, command: "DATA" })
+    val nextLog = n.log.append({ term: n.currentTerm, payload: DATA_ENTRY_PAYLOAD })
     all {
       leader.in(ALL_NODES),
       n.role == "leader",
@@ -499,20 +503,24 @@ module raft_expansion {
 
   pure def max2(a: int, b: int): int = if (a > b) a else b
 
+  pure val JOINT_ENTRY_PAYLOAD: EntryPayload =
+    Config({ oldMembers: C_OLD_LIST, newMembers: C_NEW_LIST, inJoint: true })
+  pure val NEW_ENTRY_PAYLOAD: EntryPayload =
+    Config({ oldMembers: C_NEW_LIST, newMembers: C_NEW_LIST, inJoint: false })
+  pure val DATA_ENTRY_PAYLOAD: EntryPayload =
+    Command({ command: "DATA" })
+
   pure def configOfLog(id: str, log: List[LogEntry]): str = {
-    val base = if (id.in(C_OLD)) "old" else "joining"
-    log.foldl(base, (acc, e) =>
-      if (e.command == "CFG_JOINT") "joint"
-      else if (e.command == "CFG_NEW") "new"
-      else acc
-    )
+    val off = lastConfigOffsetInPrefix(log, log.length())
+    if (off < 0) (if (id.in(C_OLD)) "old" else "joining")
+    else if (EntryPayload_inJoint(log[off].payload)) "joint"
+    else "new"
   }
 
-  pure def lastConfigIdxOfLog(log: List[LogEntry]): int =
-    log.indices().fold(0, (acc, i) =>
-      if (log[i].command == "CFG_JOINT" or log[i].command == "CFG_NEW") i + 1
-      else acc
-    )
+  pure def lastConfigIdxOfLog(log: List[LogEntry]): int = {
+    val off = lastConfigOffsetInPrefix(log, log.length())
+    if (off < 0) 0 else off + 1
+  }
 
   pure def matchListFor(m: str -> int, members: List[str]): List[int] =
     members.foldl([], (acc, id) => acc.append(m.get(id)))
@@ -619,7 +627,7 @@ module raft_expansion {
       nondet ok = validStart.oneOf()
       all {
         ok,
-        val nextLog = n.log.append({ term: n.currentTerm, command: "CFG_JOINT" })
+        val nextLog = n.log.append({ term: n.currentTerm, payload: JOINT_ENTRY_PAYLOAD })
         val updated: ENode = {
           ...n,
           log: nextLog,
@@ -650,7 +658,7 @@ module raft_expansion {
       n.configMode == "joint",
       n.commitIndex >= n.lastConfigIndex,
       n.log.length() < MAX_LOG,
-      val nextLog = n.log.append({ term: n.currentTerm, command: "CFG_NEW" })
+      val nextLog = n.log.append({ term: n.currentTerm, payload: NEW_ENTRY_PAYLOAD })
       val updated: ENode = {
         ...n,
         log: nextLog,
@@ -674,7 +682,7 @@ module raft_expansion {
 
   action clientRequest(leader: str): bool = {
     val n = nodes.get(leader)
-    val nextLog = n.log.append({ term: n.currentTerm, command: "DATA" })
+    val nextLog = n.log.append({ term: n.currentTerm, payload: DATA_ENTRY_PAYLOAD })
     all {
       leader.in(ALL_NODES),
       n.role == "leader",

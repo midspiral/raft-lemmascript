@@ -4,6 +4,7 @@
 
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { decodeRaftMessage } from "./codec";
 import type { RaftMessage } from "./node";
 import type { MessageHandler, RaftTransport } from "./transport-memory";
 
@@ -72,7 +73,8 @@ export class HttpTransport implements RaftTransport {
       req.on("data", chunk => chunks.push(chunk as Buffer));
       req.on("end", () => {
         try {
-          const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as RaftMessage;
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const msg = decodeRaftMessage(parsed);
           if (!this.blockedPeers.has(msg.from)) {
             void onMessage(msg);
           }

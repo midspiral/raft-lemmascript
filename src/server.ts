@@ -257,8 +257,8 @@ export class RaftServer<R = unknown> {
     // 3. Apply newly committed log entries in exact index order
     for (const entry of ready.committedEntries) {
       let result: R | undefined;
-      if (entry.kind === "command") {
-        result = this.stateMachine.apply(entry.command, entry.index);
+      if (entry.payload.tag === "command") {
+        result = this.stateMachine.apply(entry.payload.command, entry.index);
       }
       const pending = this.pendingProposals.get(entry.index);
       if (pending) {
@@ -283,7 +283,7 @@ export class RaftServer<R = unknown> {
       this._node.lastApplied > this._node.snapshotIndex
     ) {
       const snapData = this.stateMachine.snapshot();
-      const compactRes = this._node.compact(this._node.lastApplied, snapData);
+      const compactRes = this._node.compact(this._node.lastApplied, snapData, this._node.lastApplied);
       if (compactRes.ok && compactRes.ready.persist) {
         try {
           await this.storage.save(compactRes.ready.persist);
@@ -377,7 +377,7 @@ export class RaftServer<R = unknown> {
       if (!this.running || this.fatalError || !this._node) return false;
       if (this._node.lastApplied <= this._node.snapshotIndex) return false;
       const snapData = this.stateMachine.snapshot();
-      const res = this._node.compact(this._node.lastApplied, snapData);
+      const res = this._node.compact(this._node.lastApplied, snapData, this._node.lastApplied);
       if (!res.ok) return false;
       return await this.processReady(res.ready);
     });

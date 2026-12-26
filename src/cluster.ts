@@ -22,12 +22,27 @@ import {
   isTermMonotonic,
   lastLogIndex,
   lastLogTerm,
+  logEntryEquals,
   logsAgreeUpTo,
   mergeLog,
   termAt,
   type LogEntry,
   type Role,
 } from "./raft";
+import { cloneEntry, commandEntry } from "./codec";
+
+function formatEntryPayload(e: LogEntry): string {
+  switch (e.payload.tag) {
+    case "command":
+      return e.payload.command;
+    case "noop":
+      return "noop";
+    case "config":
+      return e.payload.inJoint
+        ? `C_joint(${e.payload.oldMembers.join(",")}|${e.payload.newMembers.join(",")})`
+        : `C(${e.payload.oldMembers.join(",")})`;
+  }
+}
 
 export interface NodeState {
   currentTerm: number;
@@ -178,12 +193,12 @@ export class RaftCluster {
       const entry = log[idx - 1];
       const existing = this.committedEntry.get(idx);
       if (existing) {
-        if (existing.term !== entry.term || existing.command !== entry.command) {
+        if (!logEntryEquals(existing, entry)) {
           this.commitConflict = true;
-          this.conflictDetail = `State Machine Safety violated at index ${idx}: previously committed (t${existing.term}:${existing.command}), now committing (t${entry.term}:${entry.command})`;
+          this.conflictDetail = `State Machine Safety violated at index ${idx}: previously committed (t${existing.term}:${formatEntryPayload(existing)}), now committing (t${entry.term}:${formatEntryPayload(entry)})`;
         }
       } else {
-        this.committedEntry.set(idx, { ...entry });
+        this.committedEntry.set(idx, cloneEntry(entry));
         this.committedTerm.set(idx, commitTerm);
       }
     }
@@ -301,7 +316,7 @@ export class RaftCluster {
   clientRequest(leaderId: string, command: string): boolean {
     const n = this.getNode(leaderId);
     if (n.role !== "leader" || n.log.length >= this.maxLog) return false;
-    n.log = [...n.log, { term: n.currentTerm, command }];
+    n.log = [...n.log, commandEntry(n.currentTerm, command)];
     n.matchIndex.set(leaderId, n.log.length);
     return true;
   }
@@ -318,7 +333,7 @@ export class RaftCluster {
       to: targetId,
       prevLogIdx: prevIdx,
       prevLogTerm: termAt(n.log, prevIdx),
-      entries: n.log.slice(prevIdx).map(e => ({ ...e })),
+      entries: n.log.slice(prevIdx).map(cloneEntry),
       leaderCommit: n.commitIndex,
     };
     this.aeReqs.set(keyAEReq(req), req);
@@ -489,9 +504,9 @@ export class RaftCluster {
       for (const [idx, entry] of this.committedEntry.entries()) {
         const cTerm = this.committedTerm.get(idx) ?? 0;
         if (n.currentTerm >= cTerm) {
-          if (idx > n.log.length || n.log[idx - 1].term !== entry.term || n.log[idx - 1].command !== entry.command) {
+          if (idx > n.log.length || !logEntryEquals(n.log[idx - 1], entry)) {
             leaderCompleteness = false;
-            lcDetail = `Leader ${id} in term ${n.currentTerm} is missing committed index ${idx} (t${entry.term}:${entry.command}) from term ${cTerm}!`;
+            lcDetail = `Leader ${id} in term ${n.currentTerm} is missing committed index ${idx} (t${entry.term}:${formatEntryPayload(entry)}) from term ${cTerm}!`;
             break;
           }
         }
@@ -507,7 +522,7 @@ export class RaftCluster {
       }
       for (let idx = 1; idx <= n.commitIndex; idx++) {
         const c = this.committedEntry.get(idx);
-        if (!c || n.log[idx - 1].term !== c.term || n.log[idx - 1].command !== c.command) {
+        if (!c || !logEntryEquals(n.log[idx - 1], c)) {
           stateMachineSafety = false;
           break;
         }

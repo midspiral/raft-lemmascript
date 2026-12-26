@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { KVStateMachine } from "./kv";
-import { decodeEntryConfig, entryKind, type RaftMessage } from "./node";
-import { isJointQuorum } from "./raft";
+import type { RaftMessage } from "./node";
+import { isJointQuorum, type LogEntry } from "./raft";
 import { RaftServer } from "./server";
-import { MemoryStorage, type RaftLogEntry } from "./storage-memory";
+import { MemoryStorage } from "./storage-memory";
 import { InMemoryNetwork, InMemoryTransport } from "./transport-memory";
 
 interface ManagedNode {
@@ -56,27 +56,26 @@ function formatConfig(cfg: { oldMembers: string[]; newMembers: string[]; inJoint
   return `[${cfg.oldMembers.join(",")}]`;
 }
 
-function shortCmd(entry: RaftLogEntry): { label: string; kind: "command" | "config" | "noop" } {
-  const kind = entryKind(entry);
-  if (kind === "noop") {
+function shortCmd(entry: LogEntry): { label: string; kind: "command" | "config" | "noop" } {
+  const p = entry.payload;
+  if (p.tag === "noop") {
     return { label: "barrier", kind: "noop" };
   }
-  const cfg = decodeEntryConfig(entry);
-  if (cfg) {
+  if (p.tag === "config") {
     return {
-      label: cfg.inJoint ? `C_joint(${cfg.newMembers.join(",")})` : `C_new(${cfg.oldMembers.join(",")})`,
+      label: p.inJoint ? `C_joint(${p.newMembers.join(",")})` : `C_new(${p.oldMembers.join(",")})`,
       kind: "config",
     };
   }
   try {
-    const parsed = JSON.parse(entry.command) as { op: string; key?: string; value?: string };
+    const parsed = JSON.parse(p.command) as { op: string; key?: string; value?: string };
     if (parsed.op === "set") return { label: `${parsed.key}=${parsed.value}`, kind: "command" };
     if (parsed.op === "del") return { label: `del ${parsed.key}`, kind: "command" };
     if (parsed.op === "cas") return { label: `cas ${parsed.key}→${parsed.value}`, kind: "command" };
   } catch {
     // fall through
   }
-  return { label: entry.command, kind: "command" };
+  return { label: p.command, kind: "command" };
 }
 
 export function LiveClusterDemo() {

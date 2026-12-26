@@ -1,4 +1,5 @@
 import type { RaftCluster } from "./cluster";
+import { commandEntry } from "./codec";
 
 export interface PlaybookStep {
   title: string;
@@ -175,7 +176,7 @@ export const PLAYBOOKS: Playbook[] = [
             to: "s2",
             prevLogIdx: 0,
             prevLogTerm: 0,
-            entries: [{ term: 1, command: "A" }],
+            entries: [commandEntry(1, "A")],
             leaderCommit: 0,
           });
         },

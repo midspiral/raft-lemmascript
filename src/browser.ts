@@ -3,6 +3,7 @@
  */
 
 export * from "./raft";
+export * from "./codec";
 export * from "./storage-memory";
 export * from "./node";
 export * from "./transport-memory";

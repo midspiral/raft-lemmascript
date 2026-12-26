@@ -1,15 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RaftCluster } from "../src/cluster";
+import {
+  RPC_PROTOCOL_VERSION,
+  commandEntry,
+  configEntry,
+  decodePersistedState,
+  decodeRaftMessage,
+  noopEntry,
+} from "../src/codec";
 import { KVStateMachine } from "../src/kv";
-import { entryKind, RaftNode, type RaftMessage } from "../src/node";
+import { RaftNode, type RaftMessage } from "../src/node";
 import { WAL_FORMAT_VERSION, type PersistedState } from "../src/storage";
 import {
+  canAcceptSnapshot,
+  canCompactLog,
   computeCommitIndex,
   countVotes,
   findFirstConflict,
   findQuorumOverlap,
+  hasValidConfigAfterPrefix,
+  hasValidMembers,
   isQuorum,
+  isValidVotingConfig,
   mergeLog,
   type LogEntry,
 } from "../src/raft";
@@ -30,11 +43,11 @@ test("constructive quorum intersection holds across cluster sizes N = 1..51", ()
 
 test("mergeLog preserves longer matching suffix on reordered AppendEntries (Section 5.3)", () => {
   const followerLog: LogEntry[] = [
-    { term: 1, command: "A" },
-    { term: 1, command: "B" },
-    { term: 2, command: "C" },
+    commandEntry(1, "A"),
+    commandEntry(1, "B"),
+    commandEntry(2, "C"),
   ];
-  const stalePrefix: LogEntry[] = [{ term: 1, command: "A" }];
+  const stalePrefix: LogEntry[] = [commandEntry(1, "A")];
   assert.equal(findFirstConflict(followerLog, 0, stalePrefix), 1);
   const merged = mergeLog(followerLog, 0, stalePrefix);
   assert.deepEqual(merged, followerLog);
@@ -42,20 +55,20 @@ test("mergeLog preserves longer matching suffix on reordered AppendEntries (Sect
 
 test("mergeLog truncates only from the first conflicting term on divergence", () => {
   const followerLog: LogEntry[] = [
-    { term: 1, command: "A" },
-    { term: 1, command: "B" },
-    { term: 1, command: "OLD" },
+    commandEntry(1, "A"),
+    commandEntry(1, "B"),
+    commandEntry(1, "OLD"),
   ];
   const incoming: LogEntry[] = [
-    { term: 1, command: "B" },
-    { term: 3, command: "NEW" },
+    commandEntry(1, "B"),
+    commandEntry(3, "NEW"),
   ];
   assert.equal(findFirstConflict(followerLog, 1, incoming), 1);
   const merged = mergeLog(followerLog, 1, incoming);
   assert.deepEqual(merged, [
-    { term: 1, command: "A" },
-    { term: 1, command: "B" },
-    { term: 3, command: "NEW" },
+    commandEntry(1, "A"),
+    commandEntry(1, "B"),
+    commandEntry(3, "NEW"),
   ]);
 });
 
@@ -122,10 +135,9 @@ test("Raft Figure 8: verified core refuses to commit old-term majority entry; fa
 
 test("7-node cluster & 250-entry unbounded log commit calculation", () => {
   const nodeIds = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
-  const log: LogEntry[] = Array.from({ length: 250 }, (_, i) => ({
-    term: i < 100 ? 1 : 2,
-    command: `cmd-${i + 1}`,
-  }));
+  const log: LogEntry[] = Array.from({ length: 250 }, (_, i) =>
+    commandEntry(i < 100 ? 1 : 2, `cmd-${i + 1}`),
+  );
   // 4 of 7 nodes (quorum!) have reached 210, 3 of 7 have reached 250
   const matchIndices = [250, 250, 250, 210, 120, 80, 0];
   assert.equal(computeCommitIndex(log, matchIndices, nodeIds.length, 2, 0), 210);
@@ -138,15 +150,13 @@ test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unve
   const follower = new RaftNode({ id: "s2", peers: ["s1", "s3"] });
   follower.stepMessage({
     type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 1,
     from: "s1",
     to: "s2",
     prevLogIdx: 0,
     prevLogTerm: 0,
-    entries: [
-      { term: 1, command: "A", kind: "command" },
-      { term: 1, command: "STALE_UNCOMMITTED", kind: "command" },
-    ],
+    entries: [commandEntry(1, "A"), commandEntry(1, "STALE_UNCOMMITTED")],
     leaderCommit: 1,
   });
   assert.equal(follower.commitIndex, 1);
@@ -154,29 +164,31 @@ test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unve
   // New leader sends a partial RPC covering only index 1 with leaderCommit=2
   const r1 = follower.stepMessage({
     type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 2,
     from: "s3",
     to: "s2",
     prevLogIdx: 0,
     prevLogTerm: 0,
-    entries: [{ term: 1, command: "A", kind: "command" }],
+    entries: [commandEntry(1, "A")],
     leaderCommit: 2,
   });
   assert.equal(follower.commitIndex, 1, "must not commit unverified entry #2");
   assert.equal(r1.committedEntries.length, 0);
 
   // Compacted (snapshotIndex > 0) case: stale RPC wholly behind snapshotIndex must not commit unverified suffix
-  assert.equal(follower.compact(1, "snap-1").ok, true);
+  assert.equal(follower.compact(1, "snap-1", 1).ok, true);
   assert.equal(follower.snapshotIndex, 1);
   assert.equal(follower.log.length, 1); // still holds uncommitted entry #2
   const r2 = follower.stepMessage({
     type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 2,
     from: "s3",
     to: "s2",
     prevLogIdx: 0,
     prevLogTerm: 0,
-    entries: [{ term: 1, command: "A", kind: "command" }],
+    entries: [commandEntry(1, "A")],
     leaderCommit: 2,
   });
   assert.equal(follower.commitIndex, 1, "stale pre-snapshot RPC must not commit unverified suffix entry #2");
@@ -186,15 +198,22 @@ test("RaftNode Figure 2 Step 5: partial/stale AppendEntries must not commit unve
 test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex, and equal-matchIdx success repairs nextIndex with snapshots", () => {
   const leader = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
   leader.startElection();
-  const won = leader.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
+  const won = leader.stepMessage({
+    type: "RequestVoteResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s2",
+    to: "s1",
+    granted: true,
+  });
   assert.equal(leader.role, "leader");
   // Raft §8: election appends & persists a current-term no-op at index 1 and ships it immediately
   assert.ok(won.persist, "leader election no-op must be persisted before send");
   assert.equal(leader.lastLogIndex(), 1);
-  assert.equal(entryKind(leader.log[0]), "noop");
+  assert.equal(leader.log[0].payload.tag, "noop");
   assert.ok(
     won.messages.every(
-      m => m.type === "AppendEntriesReq" && m.prevLogIdx === 0 && m.entries.length === 1 && entryKind(m.entries[0]) === "noop",
+      m => m.type === "AppendEntriesReq" && m.prevLogIdx === 0 && m.entries.length === 1 && m.entries[0].payload.tag === "noop",
     ),
   );
 
@@ -202,6 +221,7 @@ test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex, and
   leader.propose("c2"); // index 3
   leader.stepMessage({
     type: "AppendEntriesResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 1,
     from: "s2",
     to: "s1",
@@ -215,12 +235,13 @@ test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex, and
   assert.equal(leader.commitIndex, 3);
 
   // Compact leader through index 3 and append entry #4
-  assert.equal(leader.compact(3, "snap-3").ok, true);
+  assert.equal(leader.compact(3, "snap-3", 3).ok, true);
   leader.propose("c3"); // index 4
 
   // Delayed/stale rejection from earlier in term 1 must not rewind nextIndex or trigger infinite retries
   const staleReject = leader.stepMessage({
     type: "AppendEntriesResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 1,
     from: "s2",
     to: "s1",
@@ -237,6 +258,7 @@ test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex, and
   leader.nextIndex.set("s2", 2);
   const repairedAe = leader.stepMessage({
     type: "AppendEntriesResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 1,
     from: "s2",
     to: "s1",
@@ -253,6 +275,7 @@ test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex, and
   leader.nextIndex.set("s2", 2);
   const repairedSnap = leader.stepMessage({
     type: "InstallSnapshotResp",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 1,
     from: "s2",
     to: "s1",
@@ -284,6 +307,7 @@ test("RaftNode §6: joining nodes start non-voting (preventing 3->5 expansion sp
   // Joining nodes still answer RequestVote RPCs so C_old,new candidates can gather a joint quorum
   const rvReady = s4.stepMessage({
     type: "RequestVoteReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 2,
     from: "s2",
     to: "s4",
@@ -301,24 +325,24 @@ test("RaftNode §6: removed leader broadcasts committed C_new before stepping do
   // Case A: s1 leads {s1, s2, s3} -> {s2, s3, s4}; when C_new commits, s1 broadcasts leaderCommit before stepping down
   const s1 = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
   s1.startElection();
-  s1.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
+  s1.stepMessage({ type: "RequestVoteResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s2", to: "s1", granted: true });
   assert.equal(s1.role, "leader");
   // Index 1 is election no-op; commit index 1 first
-  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
+  s1.stepMessage({ type: "AppendEntriesResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
   assert.equal(s1.commitIndex, 1);
 
   assert.equal(s1.proposeConfigChange(["s2", "s3", "s4"]).ok, true);
   // C_old,new at index 2 needs majority of {s1,s2,s3} (s1+s2) AND majority of {s2,s3,s4} (s2+s4)
-  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
-  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  s1.stepMessage({ type: "AppendEntriesResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  s1.stepMessage({ type: "AppendEntriesResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s4", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
   // C_old,new committed -> C_new appended at index 3!
   assert.equal(s1.config.inJoint, false);
   assert.deepEqual(s1.config.oldMembers, ["s2", "s3", "s4"]);
   assert.equal(s1.lastLogIndex(), 3);
 
   // Replicate C_new (index 3) to majority of C_new ({s2, s4})
-  s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 3, conflictTerm: 0, conflictIndex: 1 });
-  const finalReady = s1.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s4", to: "s1", success: true, matchIdx: 3, conflictTerm: 0, conflictIndex: 1 });
+  s1.stepMessage({ type: "AppendEntriesResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s2", to: "s1", success: true, matchIdx: 3, conflictTerm: 0, conflictIndex: 1 });
+  const finalReady = s1.stepMessage({ type: "AppendEntriesResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s4", to: "s1", success: true, matchIdx: 3, conflictTerm: 0, conflictIndex: 1 });
   assert.equal(s1.role, "follower");
   assert.equal(s1.commitIndex, 3);
   const aeNotifs = finalReady.messages.filter(m => m.type === "AppendEntriesReq");
@@ -328,51 +352,69 @@ test("RaftNode §6: removed leader broadcasts committed C_new before stepping do
   // Case B: shrinking {s1, s2, s3} -> {s1} commits C_new immediately once C_old,new commits
   const solo = new RaftNode({ id: "s1", peers: ["s2", "s3"] });
   solo.startElection();
-  solo.stepMessage({ type: "RequestVoteResp", term: 1, from: "s2", to: "s1", granted: true });
-  solo.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
+  solo.stepMessage({ type: "RequestVoteResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s2", to: "s1", granted: true });
+  solo.stepMessage({ type: "AppendEntriesResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1 });
   assert.equal(solo.proposeConfigChange(["s1"]).ok, true);
-  solo.stepMessage({ type: "AppendEntriesResp", term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
+  solo.stepMessage({ type: "AppendEntriesResp", protocolVersion: RPC_PROTOCOL_VERSION, term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 });
   assert.equal(solo.config.inJoint, false);
   assert.deepEqual(solo.config.oldMembers, ["s1"]);
   assert.equal(solo.commitIndex, 3);
   assert.equal(solo.role, "leader");
 });
 
-test("RaftNode §7+§6: joining node cannot compact into empty-membership snapshot, and voters reject empty-config InstallSnapshot", () => {
+test("RaftNode §7+§6 (NC-5a): joining node cannot compact into empty-membership snapshot, and duplicate/empty configs are rejected", () => {
   const s4 = new RaftNode({ id: "s4", initialMembers: [] });
   const jointCfg = { oldMembers: ["s1", "s2", "s3"], newMembers: ["s2", "s3", "s4"], inJoint: true };
   const newCfg = { oldMembers: ["s2", "s3", "s4"], newMembers: ["s2", "s3", "s4"], inJoint: false };
   s4.stepMessage({
     type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 1,
     from: "s1",
     to: "s4",
     prevLogIdx: 0,
     prevLogTerm: 0,
     entries: [
-      { term: 1, command: "", kind: "noop" },
-      { term: 1, command: "k1=v1", kind: "command" },
-      { term: 1, command: JSON.stringify(jointCfg), kind: "config" },
-      { term: 1, command: JSON.stringify(newCfg), kind: "config" },
+      noopEntry(1),
+      commandEntry(1, "k1=v1"),
+      configEntry(1, jointCfg),
+      configEntry(1, newCfg),
     ],
     leaderCommit: 4,
   });
   assert.equal(s4.commitIndex, 4);
 
+  // Verified helper directly rejects empty-config prefix compaction and duplicate members!
+  assert.equal(hasValidMembers(["s1", "s2"]), true);
+  assert.equal(hasValidMembers(["s1", "s1"]), false);
+  assert.equal(hasValidMembers(["s1", ""]), false);
+  assert.equal(hasValidMembers([]), false);
+  assert.equal(
+    isValidVotingConfig({ oldMembers: ["s1", "s1"], newMembers: ["s1", "s1"], inJoint: false }),
+    false,
+  );
+  assert.equal(hasValidConfigAfterPrefix(s4.snapshotConfig, s4.log, 2), false);
+  assert.equal(hasValidConfigAfterPrefix(s4.snapshotConfig, s4.log, 3), true);
+
   // Compacting before index 3 would leave snapshotConfig.oldMembers === [] -> must be refused!
-  assert.equal(s4.compact(2, "snap-2").ok, false);
+  assert.equal(s4.compact(2, "snap-2", 2).ok, false);
   assert.equal(s4.snapshotIndex, 0);
 
-  // Compacting at or past index 3 captures a non-empty config -> succeeds!
-  assert.equal(s4.compact(3, "snap-3").ok, true);
+  // Compacting at index 3 with matching snapshotAppliedIndex=3 captures a non-empty config -> succeeds!
+  assert.equal(s4.compact(3, "snap-3", 3).ok, true);
   assert.equal(s4.snapshotIndex, 3);
   assert.deepEqual(s4.snapshotConfig.oldMembers, ["s1", "s2", "s3"]);
   assert.equal(s4.snapshotConfig.inJoint, true);
 
-  // Existing voter must also defensively reject any empty-membership InstallSnapshotReq
+  // Existing voter rejects empty-membership and duplicate-member InstallSnapshotReq
   const s2 = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"] });
+  assert.equal(
+    canAcceptSnapshot(0, 2, 0, 0, 5, { oldMembers: ["s1", "s1"], newMembers: ["s1", "s1"], inJoint: false }),
+    false,
+  );
   const badSnapReady = s2.stepMessage({
     type: "InstallSnapshotReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
     term: 2,
     from: "s4",
     to: "s2",
@@ -386,6 +428,63 @@ test("RaftNode §7+§6: joining node cannot compact into empty-membership snapsh
   assert.equal(badSnapReady.messages.length, 1);
   assert.equal(badSnapReady.messages[0].type, "InstallSnapshotResp");
   assert.equal(badSnapReady.messages[0].success, false);
+
+  const dupSnapReady = s2.stepMessage({
+    type: "InstallSnapshotReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 2,
+    from: "s4",
+    to: "s2",
+    lastIncludedIndex: 5,
+    lastIncludedTerm: 1,
+    data: "{}",
+    config: { oldMembers: ["s1", "s1", "s2"], newMembers: ["s1", "s1", "s2"], inJoint: false },
+  });
+  assert.equal(s2.snapshotIndex, 0);
+  assert.equal(dupSnapReady.messages.length, 1);
+  assert.equal(dupSnapReady.messages[0].type, "InstallSnapshotResp");
+  assert.equal(dupSnapReady.messages[0].success, false);
+
+  // Duplicate/empty members rejected by constructor and proposeConfigChange
+  assert.throws(() => new RaftNode({ id: "s1", initialMembers: ["s1", "s1"] }), /pairwise distinct/);
+  const solo = new RaftNode({ id: "s1", initialMembers: ["s1"] });
+  solo.startElection();
+  assert.equal(solo.proposeConfigChange(["s1", "s1"]).ok, false);
+  assert.equal(solo.proposeConfigChange(["s1", ""]).ok, false);
+});
+
+test("RaftNode §7 (NC-5b): compaction rejects snapshot-to-index mismatch and unapplied indices", () => {
+  const s1 = new RaftNode({ id: "s1", initialMembers: ["s1"], appendNoOpOnElection: false });
+  s1.startElection();
+  assert.equal(s1.role, "leader");
+
+  // Apply 2 increments -> commitIndex = 2, lastApplied = 2
+  s1.propose("inc");
+  s1.propose("inc");
+  assert.equal(s1.commitIndex, 2);
+  assert.equal(s1.lastApplied, 2);
+
+  // Verified contract directly rejects compactTo != snapshotAppliedIndex and compactTo > lastApplied
+  assert.equal(canCompactLog(0, 2, 2, 2, s1.snapshotConfig, s1.log, 1), false);
+  assert.equal(canCompactLog(0, 2, 1, 2, s1.snapshotConfig, s1.log, 2), false);
+  assert.equal(canCompactLog(0, 2, 2, 2, s1.snapshotConfig, s1.log, 2), true);
+
+  // Attempting to compact through index 1 using a snapshot captured at applied index 2 MUST be refused
+  // (otherwise replaying index 2 on top of snap@2 would duplicate increment -> 3!)
+  const mismatch = s1.compact(1, JSON.stringify({ count: 2 }), 2);
+  assert.equal(mismatch.ok, false);
+  assert.equal(s1.snapshotIndex, 0);
+
+  // Attempting to compact through index 2 using a stale snapshot captured at index 1 MUST also be refused
+  const staleSnap = s1.compact(2, JSON.stringify({ count: 1 }), 1);
+  assert.equal(staleSnap.ok, false);
+  assert.equal(s1.snapshotIndex, 0);
+
+  // Matching boundary compact(2, snap@2, 2) succeeds cleanly
+  const ok = s1.compact(2, JSON.stringify({ count: 2 }), 2);
+  assert.equal(ok.ok, true);
+  assert.equal(s1.snapshotIndex, 2);
+  assert.equal(s1.log.length, 0);
 });
 
 test("RaftNode §5+§6: application commands matching legacy internal prefixes never collide with internal entries", () => {
@@ -396,18 +495,20 @@ test("RaftNode §5+§6: application commands matching legacy internal prefixes n
   const spoofNoop = s1.propose("__raft_noop__");
   assert.equal(spoofNoop.ok, true);
   assert.equal(spoofNoop.ready.committedEntries.length, 1);
-  assert.equal(spoofNoop.ready.committedEntries[0].kind, "command");
-  assert.equal(spoofNoop.ready.committedEntries[0].command, "__raft_noop__");
+  assert.deepEqual(spoofNoop.ready.committedEntries[0].payload, { tag: "command", command: "__raft_noop__" });
 
   const spoofCfg = s1.propose('__raft_cfg__:{"oldMembers":["evil"],"newMembers":["evil"],"inJoint":false}');
   assert.equal(spoofCfg.ok, true);
   assert.equal(spoofCfg.ready.committedEntries.length, 1);
-  assert.equal(spoofCfg.ready.committedEntries[0].kind, "command");
+  assert.deepEqual(spoofCfg.ready.committedEntries[0].payload, {
+    tag: "command",
+    command: '__raft_cfg__:{"oldMembers":["evil"],"newMembers":["evil"],"inJoint":false}',
+  });
   assert.deepEqual(s1.config.oldMembers, ["s1"], "spoofed config string must not alter membership");
 });
 
-test("RaftNode WAL safety: rejects unversioned legacy WALs and untagged entries; round-trips v2 WALs", () => {
-  const legacyWal = {
+test("RaftNode WAL & codec safety (NC-1a): rejects unversioned, v2 legacy, malformed, and duplicate-member WALs; round-trips v3 WALs", () => {
+  const legacyUnversionedWal = {
     currentTerm: 2,
     votedFor: "s1",
     snapshotIndex: 0,
@@ -421,11 +522,29 @@ test("RaftNode WAL safety: rejects unversioned legacy WALs and untagged entries;
   };
 
   assert.throws(
-    () => new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], persisted: legacyWal as unknown as PersistedState }),
+    () => decodePersistedState(legacyUnversionedWal),
+    /Unsupported Raft WAL formatVersion/,
+  );
+  assert.throws(
+    () => new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], persisted: legacyUnversionedWal as unknown as PersistedState }),
     /Unsupported Raft WAL formatVersion/,
   );
 
-  const missingKindWal = {
+  // Prior v2 WAL (flat { term, command, kind }) is also explicitly rejected by v3 codec
+  const legacyV2Wal = {
+    formatVersion: 2,
+    currentTerm: 1,
+    votedFor: "s1",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: { oldMembers: ["s1"], newMembers: ["s1"], inJoint: false },
+    log: [{ term: 1, command: "k=v", kind: "command" }],
+  };
+  assert.throws(() => decodePersistedState(legacyV2Wal), /Unsupported Raft WAL formatVersion \(2\)/);
+
+  // v3 WAL with untagged/flat entry missing structured payload -> rejected
+  const missingPayloadWal = {
     formatVersion: WAL_FORMAT_VERSION,
     currentTerm: 1,
     votedFor: "s1",
@@ -435,12 +554,39 @@ test("RaftNode WAL safety: rejects unversioned legacy WALs and untagged entries;
     snapshotConfig: { oldMembers: ["s1"], newMembers: ["s1"], inJoint: false },
     log: [{ term: 1, command: "untagged" }],
   };
-  assert.throws(
-    () => new RaftNode({ id: "s1", initialMembers: ["s1"], persisted: missingKindWal as unknown as PersistedState }),
-    /missing or invalid entry kind/,
-  );
+  assert.throws(() => decodePersistedState(missingPayloadWal), /Unsupported or corrupt persisted Raft log entry/);
 
-  // Valid v2 WAL round-trip preserves explicit entry kinds (including reserved-looking application strings)
+  // v3 WAL with duplicate members in snapshotConfig or config log entry -> rejected
+  const dupSnapshotCfgWal = {
+    formatVersion: WAL_FORMAT_VERSION,
+    currentTerm: 1,
+    votedFor: "s1",
+    snapshotIndex: 1,
+    snapshotTerm: 1,
+    snapshotData: "{}",
+    snapshotConfig: { oldMembers: ["s1", "s1"], newMembers: ["s1", "s1"], inJoint: false },
+    log: [],
+  };
+  assert.throws(() => decodePersistedState(dupSnapshotCfgWal), /compacted snapshotConfig must be a valid unique voting configuration/);
+
+  const dupEntryCfgWal = {
+    formatVersion: WAL_FORMAT_VERSION,
+    currentTerm: 1,
+    votedFor: "s1",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: { oldMembers: ["s1"], newMembers: ["s1"], inJoint: false },
+    log: [
+      {
+        term: 1,
+        payload: { tag: "config", oldMembers: ["s1", "s1"], newMembers: ["s1", "s1"], inJoint: false },
+      },
+    ],
+  };
+  assert.throws(() => decodePersistedState(dupEntryCfgWal), /Unsupported or corrupt persisted Raft log entry/);
+
+  // Valid v3 WAL round-trip preserves structured EntryPayload (including reserved-looking application strings)
   const s1 = new RaftNode({ id: "s1", initialMembers: ["s1"] });
   s1.startElection();
   s1.propose("__raft_noop__");
@@ -448,15 +594,16 @@ test("RaftNode WAL safety: rejects unversioned legacy WALs and untagged entries;
   const snap = s1.persistedSnapshot();
   assert.equal(snap.formatVersion, WAL_FORMAT_VERSION);
   assert.deepEqual(
-    snap.log.map(e => e.kind),
+    snap.log.map(e => e.payload.tag),
     ["noop", "command", "command"],
   );
-  const reloaded = new RaftNode({ id: "s1", initialMembers: ["s1"], persisted: snap });
+  const decoded = decodePersistedState(JSON.parse(JSON.stringify(snap)));
+  const reloaded = new RaftNode({ id: "s1", initialMembers: ["s1"], persisted: decoded });
   assert.deepEqual(reloaded.config.oldMembers, ["s1"]);
   assert.equal(reloaded.log.length, 3);
-  assert.equal(entryKind(reloaded.log[0]), "noop");
-  assert.equal(entryKind(reloaded.log[1]), "command");
-  assert.equal(entryKind(reloaded.log[2]), "command");
+  assert.equal(reloaded.log[0].payload.tag, "noop");
+  assert.deepEqual(reloaded.log[1].payload, { tag: "command", command: "__raft_noop__" });
+  assert.equal(reloaded.log[2].payload.tag, "command");
 });
 
 test("RaftNode §6 CheckQuorum: leader without quorum steps down so asymmetric (A->B, B<->C) and symmetric 5-node majorities elect cleanly", () => {
@@ -621,8 +768,10 @@ test("KVStateMachine snapshot/restore and entries() preserve __proto__ and proto
   assert.equal(restored.lastAppliedIndex, 4);
 });
 
-test("RaftNode rejects mixed-version untagged AppendEntriesReq entries fail-closed", () => {
+test("RaftNode & wire codec (NC-1a): rejects wrong-version, untagged, and duplicate-member RPCs fail-closed", () => {
   const joiner = new RaftNode({ id: "s4", initialMembers: [] });
+
+  // 1. Legacy unversioned / untagged AppendEntriesReq (pre-v2 protocol)
   const legacyRpc = {
     type: "AppendEntriesReq",
     term: 1,
@@ -640,6 +789,7 @@ test("RaftNode rejects mixed-version untagged AppendEntriesReq entries fail-clos
     leaderCommit: 2,
   } as unknown as RaftMessage;
 
+  assert.throws(() => decodeRaftMessage(legacyRpc), /protocolVersion/);
   const ready = joiner.stepMessage(legacyRpc);
   assert.equal(ready.persist, undefined, "incompatible RPC must not persist mutated state");
   assert.equal(ready.committedEntries.length, 0);
@@ -650,6 +800,51 @@ test("RaftNode rejects mixed-version untagged AppendEntriesReq entries fail-clos
   assert.equal(ready.messages.length, 1);
   assert.equal(ready.messages[0].type, "AppendEntriesResp");
   assert.equal(ready.messages[0].success, false);
+
+  // 2. Right protocolVersion, but malformed untagged entries
+  const untaggedV2 = {
+    type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s1",
+    to: "s4",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [{ term: 1, command: "legacy-flat", kind: "command" }],
+    leaderCommit: 1,
+  } as unknown as RaftMessage;
+  assert.throws(() => decodeRaftMessage(untaggedV2), /valid semantic LogEntry/);
+  const r2 = joiner.stepMessage(untaggedV2);
+  assert.equal(r2.persist, undefined);
+  assert.equal(joiner.log.length, 0);
+  assert.equal(r2.messages.length, 1);
+  assert.equal(r2.messages[0].type, "AppendEntriesResp");
+  assert.equal(r2.messages[0].success, false);
+
+  // 3. Right protocolVersion, but config entry carries duplicate voters
+  const dupConfigRpc = {
+    type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s1",
+    to: "s4",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [
+      {
+        term: 1,
+        payload: { tag: "config", oldMembers: ["s1", "s1"], newMembers: ["s1", "s1"], inJoint: false },
+      },
+    ],
+    leaderCommit: 1,
+  } as unknown as RaftMessage;
+  assert.throws(() => decodeRaftMessage(dupConfigRpc), /valid semantic LogEntry/);
+  const r3 = joiner.stepMessage(dupConfigRpc);
+  assert.equal(r3.persist, undefined);
+  assert.equal(joiner.log.length, 0);
+  assert.equal(r3.messages.length, 1);
+  assert.equal(r3.messages[0].type, "AppendEntriesResp");
+  assert.equal(r3.messages[0].success, false);
 });
 
 test("RaftNode §9.6 Pre-Vote prevents asymmetric election starvation when incoming traffic to A is dropped", () => {

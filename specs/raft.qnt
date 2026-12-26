@@ -362,7 +362,7 @@ module raft {
   // ── 4. Client submits command to current leader ──
   action clientRequest(leader: str, cmd: str): bool = {
     val n = nodes.get(leader)
-    val nextLog = n.log.append({ term: n.currentTerm, command: cmd })
+    val nextLog = n.log.append({ term: n.currentTerm, payload: Command({ command: cmd }) })
     val updated: NodeState = {
       ...n,
       log: nextLog,
@@ -854,10 +854,10 @@ module raft {
       .expect(nodes.get("s1").role == "leader" and electedLeaderWitness)
       .then(clientRequest("s1", "A"))
       .then(sendAppendEntries("s1", "s2", 0))
-      .then(deliverAppendEntries({ term: 1, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, command: "A" }], leaderCommit: 0 }))
+      .then(deliverAppendEntries({ term: 1, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, payload: Command({ command: "A" }) }], leaderCommit: 0 }))
       .then(deliverAppendResponse({ term: 1, from: "s2", to: "s1", success: true, matchIdx: 1 }))
       .then(advanceCommit("s1"))
-      .expect(nodes.get("s1").commitIndex == 1 and committedEntry.get(1) == { term: 1, command: "A" })
+      .expect(nodes.get("s1").commitIndex == 1 and committedEntry.get(1) == { term: 1, payload: Command({ command: "A" }) })
       .then(sendAppendEntries("s1", "s2", 1))
       .then(deliverAppendEntries({ term: 1, from: "s1", to: "s2", prevLogIdx: 1, prevLogTerm: 1, entries: [], leaderCommit: 1 }))
       .expect(nodes.get("s2").commitIndex == 1 and RaftSafety)
@@ -893,7 +893,7 @@ module raft {
       .then(deliverVoteResponse({ term: 3, from: "s2", to: "s1", granted: true }))
       // s1 replicates old-term (1, "A") to s2 -> now on majority {s1, s2}!
       .then(sendAppendEntries("s1", "s2", 0))
-      .then(deliverAppendEntries({ term: 3, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, command: "A" }], leaderCommit: 0 }))
+      .then(deliverAppendEntries({ term: 3, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, payload: Command({ command: "A" }) }], leaderCommit: 0 }))
       .then(deliverAppendResponse({ term: 3, from: "s2", to: "s1", success: true, matchIdx: 1 }))
       // Figure 8 guard: s1 attempts commit -> MUST stay at 0!
       .then(advanceCommit("s1"))
@@ -908,7 +908,7 @@ module raft {
       // s3 appends (4, "A"), overwrites s2's uncommitted (1, "A"), commits index 2 safely
       .then(clientRequest("s3", "A"))
       .then(sendAppendEntries("s3", "s2", 0))
-      .then(deliverAppendEntries({ term: 4, from: "s3", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 2, command: "B" }, { term: 4, command: "A" }], leaderCommit: 0 }))
+      .then(deliverAppendEntries({ term: 4, from: "s3", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 2, payload: Command({ command: "B" }) }, { term: 4, payload: Command({ command: "A" }) }], leaderCommit: 0 }))
       .then(deliverAppendResponse({ term: 4, from: "s2", to: "s3", success: true, matchIdx: 2 }))
       .then(advanceCommit("s3"))
       .expect(nodes.get("s3").commitIndex == 2 and conflictOverwriteWitness and RaftSafety)
@@ -924,10 +924,10 @@ module raft {
       .then(sendAppendEntries("s1", "s2", 0)) // old RPC with 1 entry stays in network
       .then(clientRequest("s1", "B"))
       .then(sendAppendEntries("s1", "s2", 0)) // newer RPC with 2 entries arrives first!
-      .then(deliverAppendEntries({ term: 1, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, command: "A" }, { term: 1, command: "B" }], leaderCommit: 0 }))
+      .then(deliverAppendEntries({ term: 1, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, payload: Command({ command: "A" }) }, { term: 1, payload: Command({ command: "B" }) }], leaderCommit: 0 }))
       .expect(nodes.get("s2").log.length() == 2)
       // Now the OLDER 1-entry RPC arrives out of order -> MUST keep both entries!
-      .then(deliverAppendEntries({ term: 1, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, command: "A" }], leaderCommit: 0 }))
+      .then(deliverAppendEntries({ term: 1, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0, entries: [{ term: 1, payload: Command({ command: "A" }) }], leaderCommit: 0 }))
       .expect(nodes.get("s2").log.length() == 2 and reorderedAppendWitness and RaftSafety)
   }
 }
@@ -1065,7 +1065,7 @@ module raft_abstract {
 
   action clientRequest(leader: str, cmd: str): bool = {
     val n = nodes.get(leader)
-    val nextLog = n.log.append({ term: n.currentTerm, command: cmd })
+    val nextLog = n.log.append({ term: n.currentTerm, payload: Command({ command: cmd }) })
     all {
       leader.in(NODE_SET),
       n.role == "leader",

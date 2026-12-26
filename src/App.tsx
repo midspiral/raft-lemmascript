@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { RaftCluster, type AEReq, type AEResp, type RVReq, type RVResp } from "./cluster";
 import { LiveClusterDemo } from "./LiveClusterDemo";
+import { logEntryEquals } from "./raft";
 import { PLAYBOOKS } from "./scenarios";
 
 function buildCluster(playbookIdx: number, stepCount: number, disableFigure8Rule: boolean): RaftCluster {
@@ -353,7 +354,7 @@ export function App() {
                           const isConflict =
                             isCommitted &&
                             recorded !== undefined &&
-                            (recorded.term !== entry.term || recorded.command !== entry.command);
+                            !logEntryEquals(recorded, entry);
 
                           const cls = isConflict
                             ? "conflict"
@@ -361,11 +362,18 @@ export function App() {
                               ? "committed"
                               : "uncommitted";
 
+                          const cmdLabel =
+                            entry.payload.tag === "command"
+                              ? entry.payload.command
+                              : entry.payload.tag === "noop"
+                                ? "noop"
+                                : "cfg";
+
                           return (
                             <div key={idx} className={`log-slot ${cls}`}>
                               <div className="slot-top">
                                 <span className="slot-term">t{entry.term}</span>
-                                <span className="slot-cmd">{entry.command}</span>
+                                <span className="slot-cmd">{cmdLabel}</span>
                               </div>
                               <span className="slot-tag">
                                 {isConflict
@@ -535,8 +543,8 @@ export function App() {
 
       <footer className="footer">
         <span>
-          Pure helpers in <code>src/raft.ts</code> proved in Dafny (107 VCs, 0 axioms); bounded protocols
-          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 33 unit/integration tests.
+          Pure helpers in <code>src/raft.ts</code> proved in Dafny (130 VCs, 0 axioms); bounded protocols
+          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 34 unit/integration tests.
         </span>
         <span>
           Want real OS processes, disk <code>fsync</code> &amp; <code>SIGKILL</code>? Run{" "}

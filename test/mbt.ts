@@ -12,6 +12,7 @@ import { existsSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RaftCluster, type AEReq, type AEResp, type RVReq, type RVResp } from "../src/cluster";
+import type { EntryPayload, LogEntry } from "../src/raft";
 
 // Ensure local `node_modules/.bin/quint` is visible to `lemmascript-quint/connect`.
 const localBin = resolve("node_modules/.bin");
@@ -61,10 +62,51 @@ function decodeRVResp(raw: Record<string, unknown>): RVResp {
   };
 }
 
+function decodePayload(raw: Record<string, unknown>): EntryPayload {
+  if (raw.tag === "Command") {
+    const v = raw.value as Record<string, unknown>;
+    return { tag: "command", command: String(v.command) };
+  }
+  if (raw.tag === "Config") {
+    const v = raw.value as Record<string, unknown>;
+    return {
+      tag: "config",
+      oldMembers: (v.oldMembers as unknown[]).map(String),
+      newMembers: (v.newMembers as unknown[]).map(String),
+      inJoint: Boolean(v.inJoint),
+    };
+  }
+  if (raw.tag === "Noop") {
+    return { tag: "noop" };
+  }
+  throw new Error(`Unexpected Quint EntryPayload: ${JSON.stringify(raw)}`);
+}
+
+function projectPayload(p: EntryPayload): unknown {
+  if (p.tag === "command") {
+    return { tag: "Command", value: { command: p.command } };
+  }
+  if (p.tag === "config") {
+    return {
+      tag: "Config",
+      value: {
+        oldMembers: [...p.oldMembers],
+        newMembers: [...p.newMembers],
+        inJoint: p.inJoint,
+      },
+    };
+  }
+  return { tag: "Noop", value: [] };
+}
+
+function projectLogEntry(e: LogEntry): unknown {
+  return { term: BigInt(e.term), payload: projectPayload(e.payload) };
+}
+
 function decodeAEReq(raw: Record<string, unknown>): AEReq {
   const entries = (raw.entries as Record<string, unknown>[]).map(e => ({
     term: toNum(e.term),
-    command: String(e.command),
+    payload: decodePayload(e.payload as Record<string, unknown>),
   }));
   return {
     term: toNum(raw.term),
@@ -97,7 +139,7 @@ function projectClusterState(cluster: RaftCluster) {
     nodesMap.set(id, {
       currentTerm: BigInt(n.currentTerm),
       votedFor: n.votedFor,
-      log: n.log.map(e => ({ term: BigInt(e.term), command: e.command })),
+      log: n.log.map(projectLogEntry),
       role: n.role,
       commitIndex: BigInt(n.commitIndex),
       votesGranted: new Set(n.votesGranted),
@@ -129,7 +171,7 @@ function projectClusterState(cluster: RaftCluster) {
       to: r.to,
       prevLogIdx: BigInt(r.prevLogIdx),
       prevLogTerm: BigInt(r.prevLogTerm),
-      entries: r.entries.map(e => ({ term: BigInt(e.term), command: e.command })),
+      entries: r.entries.map(projectLogEntry),
       leaderCommit: BigInt(r.leaderCommit),
     })),
   );

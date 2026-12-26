@@ -40,11 +40,21 @@ export const MUTATION_SUITES = {
     expected: {
       killed: [
         "canCompactLog[0.0]",
-        "canCompactLog[0.1]",
+        "canCompactLog[0.2]",
+        "canCompactLog[0.3]",
         "canAcceptSnapshot[0.0]",
         "canAcceptSnapshot[0.2]",
       ],
-      allowedSurvived: ["canAcceptSnapshot[0.1]"],
+      // Redundant / defense-in-depth guards in fixed-membership raft_snapshot:
+      // - canCompactLog[0.1] (`compactTo <= commitIndex`) is implied by [0.2] (`compactTo <= lastApplied`) + precondition `lastApplied <= commitIndex`.
+      // - canAcceptSnapshot[0.1] (`lastIncludedIndex > snapshotIndex`) is implied by [0.2] (`lastIncludedIndex > commitIndex`) + precondition `commitIndex >= snapshotIndex`.
+      // - canCompactLog[0.4] (`hasValidConfigAfterPrefix`) and canAcceptSnapshot[0.3] (`isValidVotingConfig`) guard non-voting joiner / invalid-config snapshots (tested directly in NC-5a; integrated membership+snapshot model arrives in M4).
+      allowedSurvived: [
+        "canCompactLog[0.1]",
+        "canCompactLog[0.4]",
+        "canAcceptSnapshot[0.1]",
+        "canAcceptSnapshot[0.3]",
+      ],
       allowedEmitError: [],
       allowedTypecheckError: [],
     },
