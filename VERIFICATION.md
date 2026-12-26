@@ -59,28 +59,28 @@ With the [CI toolchain][ci] installed, `npm run verify:core` checks the Dafny pr
 | `npm test` | Runtime, conformance and fault-injection tests |
 | `npm run test:mutate` | Whether weakening selected Quint contracts reveals protocol violations |
 
-[compact]: proofs/raft_recovery.dfy#L525
-[live]: proofs/raft_recovery.dfy#L661
-[rep]: proofs/raft_recovery.dfy#L415
-[guard]: src/raft.dfy#L749
+[compact]: proofs/raft_recovery.dfy#L525 "lemma compaction_preserves_recovery_equivalence"
+[live]: proofs/raft_recovery.dfy#L661 "lemma live_compaction_corollary"
+[rep]: proofs/raft_recovery.dfy#L415 "ghost predicate RepresentsLogicalLog"
+[guard]: src/raft.dfy#L749 "lemma canCompactLog_ensures"
 [core]: src/raft.ts
 [proofs]: proofs/raft_recovery.dfy
-[quorum]: src/raft.dfy#L339
-[joint]: src/raft.dfy#L853
-[commit]: src/raft.dfy#L634
-[jointcommit]: src/raft.dfy#L945
-[merge]: proofs/raft_recovery.dfy#L122
-[prefix]: src/raft.dfy#L567
-[restart]: proofs/raft_recovery.dfy#L819
-[config]: proofs/raft_recovery.dfy#L327
-[install]: proofs/raft_recovery.dfy#L856
-[ambiguous]: proofs/raft_recovery.dfy#L1542
-[immediate]: proofs/raft_recovery.dfy#L1360
-[gate]: proofs/raft_recovery.dfy#L1404
-[agreement]: proofs/raft_recovery.dfy#L1251
-[client]: src/raft.dfy#L1171
-[waiter]: test/integration.test.ts#L1544
-[integrated]: specs/raft_integrated.qnt#L2243
+[quorum]: src/raft.dfy#L339 "lemma findQuorumOverlap_ensures"
+[joint]: src/raft.dfy#L853 "lemma jointQuorum_intersects_both"
+[commit]: src/raft.dfy#L634 "lemma computeCommitIndex_ensures"
+[jointcommit]: src/raft.dfy#L945 "lemma computeJointCommitIndex_ensures"
+[merge]: proofs/raft_recovery.dfy#L122 "lemma mergeLog_preserves_semantic_entries"
+[prefix]: src/raft.dfy#L567 "lemma mergeLog_preserves_committed"
+[restart]: proofs/raft_recovery.dfy#L819 "lemma restart_preserves_recovery_equivalence"
+[config]: proofs/raft_recovery.dfy#L327 "lemma effectiveConfigAfterPrefix_matches_fold"
+[install]: proofs/raft_recovery.dfy#L856 "lemma installSnapshot_preserves_recovery_equivalence"
+[ambiguous]: proofs/raft_recovery.dfy#L1542 "lemma ambiguous_persist_recovery_safety"
+[immediate]: proofs/raft_recovery.dfy#L1360 "lemma durabilityGate_path2A_immediate_release"
+[gate]: proofs/raft_recovery.dfy#L1404 "lemma durabilityGate_effect_soundness"
+[agreement]: proofs/raft_recovery.dfy#L1251 "lemma appendResponse_requires_exact_durable_agreement"
+[client]: src/raft.dfy#L1171 "lemma canCompleteClientProposal_ensures"
+[waiter]: test/integration.test.ts#L1544 "reused log index across leadership terms"
+[integrated]: specs/raft_integrated.qnt#L2243 "val ElectionSafetyInv"
 [membership]: specs/raft_membership.qnt
 [replay]: test/mbt-integrated-harness.ts
 [integration]: test/integration.test.ts
