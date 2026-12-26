@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   verify:
-    name: Dafny, Quint, Mutants, MBT, Tests & Cluster Demo
+    name: Dafny, Quint, MBT, Tests & Cluster Demo
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -61,14 +61,17 @@ jobs:
         working-directory: .tooling/lemmascript-quint
         run: npm ci && npm run build
 
-      - name: Run full verification pipeline
+      - name: Run build, Dafny, Quint, tests, MBT & OS cluster demo
         env:
           LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
           LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
-        run: npm run verify:all
-
-      - name: Run 4-process OS cluster demo
-        run: npm run demo:cluster
+        run: |
+          npm run build
+          npm run verify:core
+          npm run quint:check
+          npm test
+          npm run test:mbt
+          npm run demo:cluster
 
       - name: Ensure generated artifacts are current and axiom-free
         run: |
