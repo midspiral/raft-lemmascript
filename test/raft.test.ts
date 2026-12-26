@@ -1605,3 +1605,127 @@ test("DurabilityGate Stage 3B: multi-entry batch [NoOp, A, B] advances lastAppli
   assert.equal(s1.nextEntryToApply(), null);
   assert.equal(s1.confirmApplied(4), false);
 });
+
+test("DurabilityGate AppendEntries: rejected same-term divergent request leaves durable log unchanged (ordinary & snapshot-overlap)", () => {
+  // Case 1: Ordinary reconciliation (snapshotIndex === 0)
+  // Follower has [Command(1, "A")] at index 1; receives same-term [Command(1, "X"), Command(1, "B")]
+  // starting at index 1 (prevLogIdx = 0). Must reject WITHOUT appending "B" or mutating durable log!
+  const follower = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"] });
+  driveReady(
+    follower,
+    follower.stepMessage({
+      type: "AppendEntriesReq",
+      protocolVersion: RPC_PROTOCOL_VERSION,
+      term: 1,
+      from: "s1",
+      to: "s2",
+      prevLogIdx: 0,
+      prevLogTerm: 0,
+      entries: [commandEntry(1, "A")],
+      leaderCommit: 0,
+    }),
+  );
+  assert.equal(follower.log.length, 1);
+
+  const divOrdinary = follower.stepMessage({
+    type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s1",
+    to: "s2",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [commandEntry(1, "X"), commandEntry(1, "B")],
+    leaderCommit: 2,
+  });
+  assert.equal(divOrdinary.persist, undefined, "rejected same-term divergent AppendEntries must not mutate durable state");
+  assert.equal(follower.gatePhase, "ready");
+  assert.equal(divOrdinary.messages.length, 1);
+  assert.equal(divOrdinary.messages[0].type, "AppendEntriesResp");
+  assert.equal(divOrdinary.messages[0].success, false);
+  assert.deepEqual(follower.log, [commandEntry(1, "A")], "rejected request must leave log unchanged (no phantom B)");
+  assert.equal(follower.commitIndex, 0);
+
+  // Subsequent heartbeat with leaderCommit=2 can commit only index 1 ("A"), never the rejected "B"!
+  const hb = follower.stepMessage({
+    type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s1",
+    to: "s2",
+    prevLogIdx: 1,
+    prevLogTerm: 1,
+    entries: [],
+    leaderCommit: 2,
+  });
+  assert.equal(hb.persist, undefined);
+  assert.equal(follower.commitIndex, 1);
+  assert.deepEqual(follower.log, [commandEntry(1, "A")]);
+
+  // Higher-term request carrying same-term divergent entries [Command(1, "X"), Command(1, "B")]
+  // persists ONLY the term step-down (currentTerm = 2), responds success:false, and leaves log unchanged!
+  const divHigherTerm = follower.stepMessage({
+    type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 2,
+    from: "s3",
+    to: "s2",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [commandEntry(1, "X"), commandEntry(1, "B")],
+    leaderCommit: 2,
+  });
+  assert.ok(divHigherTerm.persist, "higher term still persists step-down");
+  assert.deepEqual(divHigherTerm.persist.log, [commandEntry(1, "A")], "persisted WAL must NOT include rejected B");
+  const { released: divHigherRel } = driveReady(follower, divHigherTerm);
+  assert.equal(follower.currentTerm, 2);
+  assert.deepEqual(follower.log, [commandEntry(1, "A")]);
+  assert.equal(divHigherRel.messages.length, 1);
+  assert.equal(divHigherRel.messages[0].type, "AppendEntriesResp");
+  assert.equal(divHigherRel.messages[0].success, false);
+
+  // Case 2: Snapshot-overlap reconciliation (prevLogIdx < snapshotIndex < prevLogIdx + entries.length)
+  // Follower compacted index 1 ("S") with suffix [Command(1, "A")] at index 2.
+  const snapFollower = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"] });
+  driveReady(
+    snapFollower,
+    snapFollower.stepMessage({
+      type: "AppendEntriesReq",
+      protocolVersion: RPC_PROTOCOL_VERSION,
+      term: 1,
+      from: "s1",
+      to: "s2",
+      prevLogIdx: 0,
+      prevLogTerm: 0,
+      entries: [commandEntry(1, "S"), commandEntry(1, "A")],
+      leaderCommit: 1,
+    }),
+  );
+  const comp = snapFollower.compact(1, "snap-1", 1);
+  assert.equal(comp.ok, true);
+  driveReady(snapFollower, comp.ready);
+  assert.equal(snapFollower.snapshotIndex, 1);
+  assert.deepEqual(snapFollower.log, [commandEntry(1, "A")]);
+
+  // Overlapping AppendEntries starting at prevLogIdx=0 with matching snapshot boundary term (1)
+  // but divergent post-snapshot payload [Command(1, "X"), Command(1, "B")]!
+  const divOverlap = snapFollower.stepMessage({
+    type: "AppendEntriesReq",
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    term: 1,
+    from: "s1",
+    to: "s2",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [commandEntry(1, "S"), commandEntry(1, "X"), commandEntry(1, "B")],
+    leaderCommit: 3,
+  });
+  assert.equal(divOverlap.persist, undefined, "rejected snapshot-overlap AppendEntries must not mutate durable state");
+  assert.equal(snapFollower.gatePhase, "ready");
+  assert.equal(divOverlap.messages.length, 1);
+  assert.equal(divOverlap.messages[0].type, "AppendEntriesResp");
+  assert.equal(divOverlap.messages[0].success, false);
+  assert.equal(snapFollower.snapshotIndex, 1);
+  assert.deepEqual(snapFollower.log, [commandEntry(1, "A")], "rejected snapshot-overlap request must leave suffix unchanged");
+  assert.equal(snapFollower.commitIndex, 1);
+});

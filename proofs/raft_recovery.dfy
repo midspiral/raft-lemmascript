@@ -994,9 +994,63 @@ function PhysOf(d: DurableState): PhysicalState {
   PhysicalState(d.snapshotIndex, d.snapshotTerm, d.snapshotData, d.snapshotConfig, d.log)
 }
 
+datatype OutboundEffect =
+  | VoteRespEffect(respTerm: int, respTo: string, granted: bool)
+  | AppendRespEffect(
+      reqPrevLogIdx: int,
+      reqPrevLogTerm: int,
+      reqEntries: seq<LogEntry>,
+      respTerm: int,
+      success: bool,
+      matchIdx: int
+    )
+  | InstallSnapRespEffect(
+      reqLastIncludedIndex: int,
+      reqConfig: ClusterConfig,
+      respTerm: int,
+      success: bool,
+      matchIdx: int
+    )
+
+predicate EffectAuthorized(
+  phase: GatePhase,
+  durable: DurableState,
+  commitIndex: int,
+  eff: OutboundEffect
+)
+  requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && durable.snapshotTerm >= 0
+  requires commitIndex >= durable.snapshotIndex
+{
+  match eff
+  case VoteRespEffect(respTerm, respTo, granted) =>
+    respTerm >= 0 && canSendVoteResponse(phase, durable, respTerm, respTo, granted)
+  case AppendRespEffect(reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx) =>
+    reqPrevLogIdx >= 0 && reqPrevLogTerm >= 0 && respTerm >= 0 && matchIdx >= 0 &&
+    canSendAppendResponse(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx)
+  case InstallSnapRespEffect(reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx) =>
+    reqLastIncludedIndex >= 0 && respTerm >= 0 && matchIdx >= 0 &&
+    canSendInstallSnapshotResponse(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx)
+}
+
+predicate AllEffectsAuthorized(
+  phase: GatePhase,
+  durable: DurableState,
+  commitIndex: int,
+  effects: seq<OutboundEffect>
+)
+  requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && durable.snapshotTerm >= 0
+  requires commitIndex >= durable.snapshotIndex
+{
+  forall i :: 0 <= i < |effects| ==> EffectAuthorized(phase, durable, commitIndex, effects[i])
+}
+
 datatype PendingGate =
   | NoPending
-  | PendingPersist(nextDurable: DurableState, nextCommitIndex: int)
+  | PendingPersist(
+      nextDurable: DurableState,
+      nextCommitIndex: int,
+      deferredEffects: seq<OutboundEffect>
+    )
 
 datatype GateState<S> = GateState(
   phase: GatePhase,
@@ -1007,6 +1061,74 @@ datatype GateState<S> = GateState(
   applyStatus: ApplyStatus,
   appState: S
 )
+
+datatype GateStepResult<S> = GateStepResult(
+  state: GateState<S>,
+  released: seq<OutboundEffect>
+)
+
+function GatePropose<S>(
+  gs: GateState<S>,
+  nextDurable: DurableState,
+  nextCommitIndex: int,
+  candidateEffects: seq<OutboundEffect>
+): GateStepResult<S>
+  requires gs.durable.currentTerm >= 0 && gs.durable.snapshotIndex >= 0 && gs.durable.snapshotTerm >= 0
+  requires nextCommitIndex >= gs.durable.snapshotIndex
+{
+  if !canStartTransition(gs.phase) then
+    GateStepResult(gs, [])
+  else if nextGatePhaseOnPropose(gs.phase, gs.durable, nextDurable) == ready then
+    var gs' := gs.(commitIndex := nextCommitIndex);
+    var rel := if AllEffectsAuthorized(ready, gs.durable, nextCommitIndex, candidateEffects) then candidateEffects else [];
+    GateStepResult(gs', rel)
+  else
+    GateStepResult(
+      gs.(
+        phase := awaiting_persist,
+        pending := PendingPersist(nextDurable, nextCommitIndex, candidateEffects)
+      ),
+      []
+    )
+}
+
+function GateConfirmPersist<S>(gs: GateState<S>): GateStepResult<S>
+  requires gs.pending.PendingPersist? ==>
+    gs.pending.nextDurable.currentTerm >= 0 &&
+    gs.pending.nextDurable.snapshotIndex >= 0 &&
+    gs.pending.nextDurable.snapshotTerm >= 0 &&
+    gs.pending.nextCommitIndex >= gs.pending.nextDurable.snapshotIndex &&
+    gs.lastApplied >= 0
+{
+  if !canConfirmPersist(gs.phase) || !gs.pending.PendingPersist? then
+    GateStepResult(gs, [])
+  else
+    var nd := gs.pending.nextDurable;
+    var nc := gs.pending.nextCommitIndex;
+    var effs := gs.pending.deferredEffects;
+    var st' := deriveApplyStatus(nd.snapshotIndex, gs.lastApplied);
+    var gs' := GateState(ready, nd, NoPending, nc, gs.lastApplied, st', gs.appState);
+    var rel := if AllEffectsAuthorized(ready, nd, nc, effs) then effs else [];
+    GateStepResult(gs', rel)
+}
+
+function GateFailPersist<S>(gs: GateState<S>): GateStepResult<S> {
+  if !canFailPersist(gs.phase) then
+    GateStepResult(gs, [])
+  else
+    GateStepResult(gs.(phase := halted, pending := NoPending), [])
+}
+
+function GateFailApply<S>(gs: GateState<S>, dirtyAppState: S): GateStepResult<S> {
+  GateStepResult(gs.(phase := halted, pending := NoPending, appState := dirtyAppState), [])
+}
+
+function GateBootFromDisk<S>(spec: StateMachineSpec<S>, disk: DurableState): GateState<S>
+  requires disk.snapshotIndex >= 0
+{
+  // Real restart resets volatile commitIndex to disk.snapshotIndex and lastApplied to 0.
+  GateState(ready, disk, NoPending, disk.snapshotIndex, 0, deriveApplyStatus(disk.snapshotIndex, 0), spec.init)
+}
 
 ghost predicate GateWellFormed<S>(
   spec: StateMachineSpec<S>,
@@ -1040,12 +1162,8 @@ lemma durabilityGate_localRead_sound<S>(
   canExposeLocalRead_ensures(gs.phase, gs.applyStatus);
 }
 
-lemma durabilityGate_blocked_phases_emit_zero_effects(
-  phase: GatePhase,
-  applyStatus: ApplyStatus,
-  durable: DurableState,
-  commitIndex: int,
-  lastApplied: int,
+lemma durabilityGate_blocked_phases_emit_zero_effects<S>(
+  gs: GateState<S>,
   snapshotAppliedIndex: int,
   compactTo: int,
   reqPrevLogIdx: int,
@@ -1063,41 +1181,70 @@ lemma durabilityGate_blocked_phases_emit_zero_effects(
   propTerm: int,
   propCmd: string,
   entry: LogEntry,
-  otherDurable: DurableState
+  otherDurable: DurableState,
+  candidateEffects: seq<OutboundEffect>,
+  nextCommitIndex: int
 )
-  requires phase != ready
-  requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && durable.snapshotTerm >= 0
-  requires commitIndex >= durable.snapshotIndex && commitIndex <= durable.snapshotIndex + |durable.log|
-  requires 0 <= lastApplied <= commitIndex && snapshotAppliedIndex >= 0
+  requires gs.phase != ready
+  requires gs.durable.currentTerm >= 0 && gs.durable.snapshotIndex >= 0 && gs.durable.snapshotTerm >= 0
+  requires gs.commitIndex >= gs.durable.snapshotIndex && gs.commitIndex <= gs.durable.snapshotIndex + |gs.durable.log|
+  requires 0 <= gs.lastApplied <= gs.commitIndex && snapshotAppliedIndex >= 0
+  requires nextCommitIndex >= gs.durable.snapshotIndex
+  requires gs.pending.PendingPersist? ==>
+    gs.pending.nextDurable.currentTerm >= 0 &&
+    gs.pending.nextDurable.snapshotIndex >= 0 &&
+    gs.pending.nextDurable.snapshotTerm >= 0 &&
+    gs.pending.nextCommitIndex >= gs.pending.nextDurable.snapshotIndex
   requires reqPrevLogIdx >= 0 && reqPrevLogTerm >= 0 && reqLastIncludedIndex >= 0
   requires respTerm >= 0 && matchIdx >= 0 && restoreIdx >= 0 && nextIdx >= 0 && propTerm >= 0
-  ensures !canStartTransition(phase)
-  ensures !canSendVoteResponse(phase, durable, respTerm, respTo, granted)
-  ensures !canSendAppendResponse(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx)
-  ensures !canSendInstallSnapshotResponse(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx)
-  ensures !canRestoreSnapshot(phase, applyStatus, durable.snapshotIndex, lastApplied, restoreIdx)
-  ensures !canApplyNextEntry(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx)
-  ensures !canCompleteClientProposal(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx, propTerm, propCmd, entry)
-  ensures !canCompactUnderGate(phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo)
-  ensures phase == halted ==>
-    !canConfirmPersist(phase) &&
-    !canFailPersist(phase) &&
-    nextGatePhaseOnPropose(phase, durable, otherDurable) == halted &&
-    !canExposeLocalRead(phase, applyStatus)
+  ensures !canStartTransition(gs.phase)
+  ensures !canSendVoteResponse(gs.phase, gs.durable, respTerm, respTo, granted)
+  ensures !canSendAppendResponse(gs.phase, gs.durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx)
+  ensures !canSendInstallSnapshotResponse(gs.phase, gs.durable, gs.commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx)
+  ensures !canRestoreSnapshot(gs.phase, gs.applyStatus, gs.durable.snapshotIndex, gs.lastApplied, restoreIdx)
+  ensures !canApplyNextEntry(gs.phase, gs.applyStatus, gs.durable.snapshotIndex, gs.commitIndex, gs.lastApplied, nextIdx)
+  ensures !canCompleteClientProposal(gs.phase, gs.applyStatus, gs.durable.snapshotIndex, gs.commitIndex, gs.lastApplied, nextIdx, propTerm, propCmd, entry)
+  ensures !canCompactUnderGate(gs.phase, gs.applyStatus, gs.durable, gs.commitIndex, gs.lastApplied, snapshotAppliedIndex, compactTo)
+  // Abstract gate release: awaiting_persist & halted reject new proposals and emit ZERO protocol effects
+  ensures GatePropose(gs, otherDurable, nextCommitIndex, candidateEffects) == GateStepResult(gs, [])
+  ensures forall e: OutboundEffect :: !EffectAuthorized(gs.phase, gs.durable, gs.commitIndex, e)
+  // Halted is strictly absorbing across every gate operation until recovery
+  ensures gs.phase == halted ==>
+    !canConfirmPersist(gs.phase) &&
+    !canFailPersist(gs.phase) &&
+    nextGatePhaseOnPropose(gs.phase, gs.durable, otherDurable) == halted &&
+    !canExposeLocalRead(gs.phase, gs.applyStatus) &&
+    GateConfirmPersist(gs) == GateStepResult(gs, []) &&
+    GateFailPersist(gs) == GateStepResult(gs, [])
 {
-  canStartTransition_ensures(phase);
-  canSendVoteResponse_ensures(phase, durable, respTerm, respTo, granted);
-  canSendAppendResponse_ensures(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx);
-  canSendInstallSnapshotResponse_ensures(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx);
-  canRestoreSnapshot_ensures(phase, applyStatus, durable.snapshotIndex, lastApplied, restoreIdx);
-  canApplyNextEntry_ensures(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx);
-  canCompleteClientProposal_ensures(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx, propTerm, propCmd, entry);
-  canCompactUnderGate_ensures(phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo);
-  if phase == halted {
-    canConfirmPersist_ensures(phase);
-    canFailPersist_ensures(phase);
-    nextGatePhaseOnPropose_ensures(phase, durable, otherDurable);
-    canExposeLocalRead_ensures(phase, applyStatus);
+  canStartTransition_ensures(gs.phase);
+  canSendVoteResponse_ensures(gs.phase, gs.durable, respTerm, respTo, granted);
+  canSendAppendResponse_ensures(gs.phase, gs.durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx);
+  canSendInstallSnapshotResponse_ensures(gs.phase, gs.durable, gs.commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx);
+  canRestoreSnapshot_ensures(gs.phase, gs.applyStatus, gs.durable.snapshotIndex, gs.lastApplied, restoreIdx);
+  canApplyNextEntry_ensures(gs.phase, gs.applyStatus, gs.durable.snapshotIndex, gs.commitIndex, gs.lastApplied, nextIdx);
+  canCompleteClientProposal_ensures(gs.phase, gs.applyStatus, gs.durable.snapshotIndex, gs.commitIndex, gs.lastApplied, nextIdx, propTerm, propCmd, entry);
+  canCompactUnderGate_ensures(gs.phase, gs.applyStatus, gs.durable, gs.commitIndex, gs.lastApplied, snapshotAppliedIndex, compactTo);
+  forall e: OutboundEffect
+    ensures !EffectAuthorized(gs.phase, gs.durable, gs.commitIndex, e)
+  {
+    match e
+    case VoteRespEffect(rt, rto, gr) =>
+      if rt >= 0 { canSendVoteResponse_ensures(gs.phase, gs.durable, rt, rto, gr); }
+    case AppendRespEffect(pi, pt, es, rt, sc, mi) =>
+      if pi >= 0 && pt >= 0 && rt >= 0 && mi >= 0 {
+        canSendAppendResponse_ensures(gs.phase, gs.durable, pi, pt, es, rt, sc, mi);
+      }
+    case InstallSnapRespEffect(li, cfg, rt, sc, mi) =>
+      if li >= 0 && rt >= 0 && mi >= 0 {
+        canSendInstallSnapshotResponse_ensures(gs.phase, gs.durable, gs.commitIndex, li, cfg, rt, sc, mi);
+      }
+  }
+  if gs.phase == halted {
+    canConfirmPersist_ensures(gs.phase);
+    canFailPersist_ensures(gs.phase);
+    nextGatePhaseOnPropose_ensures(gs.phase, gs.durable, otherDurable);
+    canExposeLocalRead_ensures(gs.phase, gs.applyStatus);
   }
 }
 
@@ -1164,12 +1311,59 @@ lemma installSnapshotResponse_covers_both_branches(
   snapLastLogIndex_ensures(durable.snapshotIndex, durable.log);
 }
 
+lemma effectAuthorized_implies_semantic_consequences(
+  phase: GatePhase,
+  durable: DurableState,
+  commitIndex: int,
+  eff: OutboundEffect
+)
+  requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && durable.snapshotTerm >= 0
+  requires commitIndex >= durable.snapshotIndex
+  requires EffectAuthorized(phase, durable, commitIndex, eff)
+  ensures phase == ready
+  ensures eff.VoteRespEffect? ==>
+    eff.respTerm == durable.currentTerm && (!eff.granted || durable.votedFor == eff.respTo)
+  ensures eff.AppendRespEffect? && eff.success ==>
+    eff.respTerm == durable.currentTerm &&
+    (eff.reqPrevLogIdx + |eff.reqEntries| <= durable.snapshotIndex ==>
+      eff.matchIdx == durable.snapshotIndex) &&
+    (eff.reqPrevLogIdx + |eff.reqEntries| > durable.snapshotIndex ==>
+      eff.matchIdx == eff.reqPrevLogIdx + |eff.reqEntries| &&
+      eff.matchIdx <= durable.snapshotIndex + |durable.log| &&
+      (forall j: int :: 0 <= j < |eff.reqEntries| && eff.reqPrevLogIdx + j >= durable.snapshotIndex ==>
+        durable.log[(eff.reqPrevLogIdx + j) - durable.snapshotIndex] == eff.reqEntries[j]))
+  ensures eff.InstallSnapRespEffect? && eff.success ==>
+    eff.respTerm == durable.currentTerm &&
+    isValidVotingConfig(eff.reqConfig) &&
+    ((durable.snapshotIndex >= eff.reqLastIncludedIndex &&
+      eff.matchIdx == durable.snapshotIndex &&
+      isValidVotingConfig(durable.snapshotConfig)) ||
+     (eff.reqLastIncludedIndex <= commitIndex &&
+      eff.matchIdx == (if durable.snapshotIndex >= commitIndex then durable.snapshotIndex else commitIndex) &&
+      eff.matchIdx <= durable.snapshotIndex + |durable.log|))
+{
+  match eff
+  case VoteRespEffect(rt, rto, gr) =>
+    canSendVoteResponse_ensures(phase, durable, rt, rto, gr);
+  case AppendRespEffect(pi, pt, es, rt, sc, mi) =>
+    canSendAppendResponse_ensures(phase, durable, pi, pt, es, rt, sc, mi);
+    if sc {
+      appendResponse_requires_exact_durable_agreement(phase, durable, pi, pt, es, rt, mi);
+    }
+  case InstallSnapRespEffect(li, cfg, rt, sc, mi) =>
+    canSendInstallSnapshotResponse_ensures(phase, durable, commitIndex, li, cfg, rt, sc, mi);
+    if sc {
+      installSnapshotResponse_covers_both_branches(phase, durable, commitIndex, li, cfg, rt, mi);
+    }
+}
+
 lemma durabilityGate_path2A_immediate_release<S>(
   spec: StateMachineSpec<S>,
   gs: GateState<S>,
   L: seq<LogEntry>,
   nextDurable: DurableState,
   nextCommitIndex: int,
+  candidateEffects: seq<OutboundEffect>,
   clusterGenesisCfg: ClusterConfig,
   localBootstrapCfg: ClusterConfig
 )
@@ -1177,18 +1371,29 @@ lemma durabilityGate_path2A_immediate_release<S>(
   requires gs.phase == ready
   requires durableEquals(gs.durable, nextDurable)
   requires gs.commitIndex <= nextCommitIndex <= |L|
-  ensures var phase' := nextGatePhaseOnPropose(gs.phase, gs.durable, nextDurable);
-          var gs' := gs.(commitIndex := nextCommitIndex);
-          phase' == ready &&
+  ensures var step := GatePropose(gs, nextDurable, nextCommitIndex, candidateEffects);
+          var gs' := step.state;
+          gs'.phase == ready &&
           nextDurable == gs.durable &&
-          GateWellFormed(spec, gs', L, clusterGenesisCfg, localBootstrapCfg) &&
+          gs'.durable == gs.durable &&
+          gs'.commitIndex == nextCommitIndex &&
+          gs'.commitIndex >= gs.commitIndex &&
           gs'.lastApplied == gs.lastApplied &&
+          GateWellFormed(spec, gs', L, clusterGenesisCfg, localBootstrapCfg) &&
+          // Every immediately released acknowledgment is authorized against confirmed durable & originating evidence
+          AllEffectsAuthorized(gs'.phase, gs'.durable, gs'.commitIndex, step.released) &&
+          (AllEffectsAuthorized(ready, gs.durable, nextCommitIndex, candidateEffects) ==>
+            step.released == candidateEffects) &&
+          (!AllEffectsAuthorized(ready, gs.durable, nextCommitIndex, candidateEffects) ==>
+            step.released == []) &&
           (gs'.applyStatus == synced && gs'.lastApplied < gs'.commitIndex ==>
             canApplyNextEntry(gs'.phase, gs'.applyStatus, gs'.durable.snapshotIndex, gs'.commitIndex, gs'.lastApplied, gs'.lastApplied + 1))
 {
+  canStartTransition_ensures(gs.phase);
   nextGatePhaseOnPropose_ensures(gs.phase, gs.durable, nextDurable);
   durableEquals_iff_eq(gs.durable, nextDurable);
-  var gs' := gs.(commitIndex := nextCommitIndex);
+  var step := GatePropose(gs, nextDurable, nextCommitIndex, candidateEffects);
+  var gs' := step.state;
   if gs'.applyStatus == synced && gs'.lastApplied < gs'.commitIndex {
     canApplyNextEntry_ensures(
       gs'.phase, gs'.applyStatus, gs'.durable.snapshotIndex, gs'.commitIndex, gs'.lastApplied, gs'.lastApplied + 1
@@ -1203,6 +1408,7 @@ lemma durabilityGate_effect_soundness<S>(
   nextDurable: DurableState,
   L': seq<LogEntry>,
   nextCommitIndex: int,
+  deferredEffects: seq<OutboundEffect>,
   clusterGenesisCfg: ClusterConfig,
   localBootstrapCfg: ClusterConfig,
   dirtyAppState: S,
@@ -1215,21 +1421,37 @@ lemma durabilityGate_effect_soundness<S>(
   requires nextDurable.currentTerm >= 0 && nextDurable.snapshotTerm >= 0
   requires nextDurable.snapshotIndex >= gs.durable.snapshotIndex
   requires RepresentsLogicalLog(spec, PhysOf(nextDurable), L', nextCommitIndex, clusterGenesisCfg, localBootstrapCfg)
-  requires gs.lastApplied <= nextCommitIndex
+  // Commit monotonicity: Path 2B never regresses commitIndex (matches Path 2A and DESIGN_VERIFICATION.md)
+  requires gs.commitIndex <= nextCommitIndex
   // Stage 1 admission guarantees no already-applied prefix is overwritten unless replaced via snapshot restore
   requires gs.applyStatus == synced && nextDurable.snapshotIndex <= gs.lastApplied ==>
              L'[..gs.lastApplied] == L[..gs.lastApplied]
   requires proposalTerm >= 0
-  ensures var waitPhase := nextGatePhaseOnPropose(gs.phase, gs.durable, nextDurable);
-          var gsWait := gs.(phase := waitPhase, pending := PendingPersist(nextDurable, nextCommitIndex));
-          var confirmedStatus := deriveApplyStatus(nextDurable.snapshotIndex, gs.lastApplied);
-          var gsConfirmed := GateState(ready, nextDurable, NoPending, nextCommitIndex, gs.lastApplied, confirmedStatus, gs.appState);
-          // 1. Stage 1 -> Stage 2B enters awaiting_persist with confirmed durable untouched
-          waitPhase == awaiting_persist &&
+  ensures var waitStep := GatePropose(gs, nextDurable, nextCommitIndex, deferredEffects);
+          var gsWait := waitStep.state;
+          var confirmStep := GateConfirmPersist(gsWait);
+          var gsConfirmed := confirmStep.state;
+          var haltStep := GateFailApply(gsConfirmed, dirtyAppState);
+          var gsHalted := haltStep.state;
+          // 1. Stage 1 -> Stage 2B enters awaiting_persist with confirmed durable untouched and ZERO released effects
+          gsWait.phase == awaiting_persist &&
+          gsWait.durable == gs.durable &&
+          waitStep.released == [] &&
           canConfirmPersist(gsWait.phase) &&
           GateWellFormed(spec, gsWait, L, clusterGenesisCfg, localBootstrapCfg) &&
-          // 2. Stage 2B confirmPersist() atomically commits nextDurable and derives applyStatus
+          GatePropose(gsWait, nextDurable, nextCommitIndex, deferredEffects) == GateStepResult(gsWait, []) &&
+          // 2. Stage 2B confirmPersist() atomically commits nextDurable, preserves commit monotonicity,
+          //    and releases ONLY effects authorized against confirmed nextDurable & originating evidence
+          gsConfirmed.phase == ready &&
+          gsConfirmed.durable == nextDurable &&
+          gsConfirmed.commitIndex == nextCommitIndex &&
+          gsConfirmed.commitIndex >= gs.commitIndex &&
           GateWellFormed(spec, gsConfirmed, L', clusterGenesisCfg, localBootstrapCfg) &&
+          AllEffectsAuthorized(gsConfirmed.phase, gsConfirmed.durable, gsConfirmed.commitIndex, confirmStep.released) &&
+          (AllEffectsAuthorized(ready, nextDurable, nextCommitIndex, deferredEffects) ==>
+            confirmStep.released == deferredEffects) &&
+          (!AllEffectsAuthorized(ready, nextDurable, nextCommitIndex, deferredEffects) ==>
+            confirmStep.released == []) &&
           // 3. When snapshotIndex > lastApplied, restore_pending blocks apply/compaction/reads until restore completes
           (nextDurable.snapshotIndex > gs.lastApplied ==>
             gsConfirmed.applyStatus == restore_pending &&
@@ -1249,23 +1471,31 @@ lemma durabilityGate_effect_soundness<S>(
             GateWellFormed(spec, gsApplied, L', clusterGenesisCfg, localBootstrapCfg) &&
             (canCompleteClientProposal(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, nextCommitIndex, gsConfirmed.lastApplied, nextIdx, proposalTerm, proposalCommand, entry) <==>
               (entry.term == proposalTerm && entry.payload == command(proposalCommand)))) &&
-          // 5. Stage 3 failApply() latches halted, hides arbitrarily dirty appState from local reads,
-          //    and preserves exact recovery over any re-established committed prefix c <= nextCommitIndex
-          (var gsHalted := gsConfirmed.(phase := halted, appState := dirtyAppState);
-           GateWellFormed(spec, gsHalted, L', clusterGenesisCfg, localBootstrapCfg) &&
-           !canExposeLocalRead(gsHalted.phase, gsHalted.applyStatus) &&
-           (forall c :: nextDurable.snapshotIndex <= c <= nextCommitIndex ==>
-             RecoverState(spec, PhysOf(gsHalted.durable), c) ==
-               ApplyAll(spec, spec.init, ExtractIndexedCommands(L'[..c], 1))))
+          // 5. Stage 3 failApply() latches absorbing halted with ZERO released effects, hides dirty appState
+          //    from local reads, and preserves exact recovery over any re-established committed prefix
+          gsHalted.phase == halted &&
+          haltStep.released == [] &&
+          GatePropose(gsHalted, nextDurable, nextCommitIndex, deferredEffects) == GateStepResult(gsHalted, []) &&
+          GateConfirmPersist(gsHalted) == GateStepResult(gsHalted, []) &&
+          GateFailPersist(gsHalted) == GateStepResult(gsHalted, []) &&
+          GateWellFormed(spec, gsHalted, L', clusterGenesisCfg, localBootstrapCfg) &&
+          !canExposeLocalRead(gsHalted.phase, gsHalted.applyStatus) &&
+          (forall c :: nextDurable.snapshotIndex <= c <= nextCommitIndex ==>
+            RecoverState(spec, PhysOf(gsHalted.durable), c) ==
+              ApplyAll(spec, spec.init, ExtractIndexedCommands(L'[..c], 1)))
 {
+  canStartTransition_ensures(gs.phase);
   nextGatePhaseOnPropose_ensures(gs.phase, gs.durable, nextDurable);
+  canStartTransition_ensures(awaiting_persist);
   canConfirmPersist_ensures(awaiting_persist);
   deriveApplyStatus_ensures(nextDurable.snapshotIndex, gs.lastApplied);
 
-  var confirmedStatus := deriveApplyStatus(nextDurable.snapshotIndex, gs.lastApplied);
-  var gsConfirmed := GateState(ready, nextDurable, NoPending, nextCommitIndex, gs.lastApplied, confirmedStatus, gs.appState);
+  var waitStep := GatePropose(gs, nextDurable, nextCommitIndex, deferredEffects);
+  var gsWait := waitStep.state;
+  var confirmStep := GateConfirmPersist(gsWait);
+  var gsConfirmed := confirmStep.state;
 
-  if confirmedStatus == synced {
+  if gsConfirmed.applyStatus == synced {
     assert gs.applyStatus == synced;
   }
 
@@ -1295,6 +1525,9 @@ lemma durabilityGate_effect_soundness<S>(
     );
   }
 
+  canStartTransition_ensures(halted);
+  canConfirmPersist_ensures(halted);
+  canFailPersist_ensures(halted);
   canExposeLocalRead_ensures(halted, gsConfirmed.applyStatus);
   forall c | nextDurable.snapshotIndex <= c <= nextCommitIndex
     ensures RecoverState(spec, PhysOf(nextDurable), c) ==
@@ -1313,6 +1546,7 @@ lemma ambiguous_persist_recovery_safety<S>(
   nextDurable: DurableState,
   L_next: seq<LogEntry>,
   nextCommitIndex: int,
+  deferredEffects: seq<OutboundEffect>,
   clusterGenesisCfg: ClusterConfig,
   localBootstrapCfg: ClusterConfig,
   diskWroteNew: bool,
@@ -1320,8 +1554,9 @@ lemma ambiguous_persist_recovery_safety<S>(
 )
   requires GateWellFormed(spec, gsWait, L_pre, clusterGenesisCfg, localBootstrapCfg)
   requires gsWait.phase == awaiting_persist
-  requires gsWait.pending == PendingPersist(nextDurable, nextCommitIndex)
+  requires gsWait.pending == PendingPersist(nextDurable, nextCommitIndex, deferredEffects)
   requires nextDurable.currentTerm >= 0 && nextDurable.snapshotTerm >= 0
+  requires gsWait.commitIndex <= nextCommitIndex
   requires RepresentsLogicalLog(spec, PhysOf(nextDurable), L_next, nextCommitIndex, clusterGenesisCfg, localBootstrapCfg)
   requires CodecRoundTripFor(spec, spec.init)
   requires var disk := if diskWroteNew then nextDurable else gsWait.durable;
@@ -1329,17 +1564,24 @@ lemma ambiguous_persist_recovery_safety<S>(
            disk.snapshotIndex <= c <= cBound
   ensures var disk := if diskWroteNew then nextDurable else gsWait.durable;
           var L_disk := if diskWroteNew then L_next else L_pre;
-          var cBound := if diskWroteNew then nextCommitIndex else gsWait.commitIndex;
-          var gsHalted := gsWait.(phase := halted, pending := NoPending);
-          var bootStatus := deriveApplyStatus(disk.snapshotIndex, 0);
-          var gsBoot := GateState(ready, disk, NoPending, cBound, 0, bootStatus, spec.init);
+          var failStep := GateFailPersist(gsWait);
+          var gsHalted := failStep.state;
+          var gsBoot := GateBootFromDisk(spec, disk);
           var initBase := if disk.snapshotIndex > 0 then spec.decode(disk.snapshotData) else spec.decode(spec.encode(spec.init));
-          var gsSynced := GateState(ready, disk, NoPending, cBound, disk.snapshotIndex, synced, initBase);
-          // 1. failPersist() halts the node fail-closed while preserving confirmed preDurable
+          var gsRestored := GateState(ready, disk, NoPending, disk.snapshotIndex, disk.snapshotIndex, synced, initBase);
+          var reestStep := GatePropose(gsRestored, disk, c, []);
+          var gsReestablished := reestStep.state;
+          // 1. failPersist() latches absorbing halted with ZERO released effects and confirmed preDurable intact
           canFailPersist(gsWait.phase) &&
+          gsHalted.phase == halted &&
+          failStep.released == [] &&
+          GatePropose(gsHalted, nextDurable, nextCommitIndex, deferredEffects) == GateStepResult(gsHalted, []) &&
+          GateConfirmPersist(gsHalted) == GateStepResult(gsHalted, []) &&
           GateWellFormed(spec, gsHalted, L_pre, clusterGenesisCfg, localBootstrapCfg) &&
           !canExposeLocalRead(gsHalted.phase, gsHalted.applyStatus) &&
-          // 2. Under EITHER ambiguous disk outcome (preDurable or nextDurable), restart is well-formed
+          // 2. Restart from EITHER ambiguous disk outcome resets volatile commitIndex to disk.snapshotIndex
+          gsBoot.commitIndex == disk.snapshotIndex &&
+          gsBoot.lastApplied == 0 &&
           GateWellFormed(spec, gsBoot, L_disk, clusterGenesisCfg, localBootstrapCfg) &&
           (disk.snapshotIndex > 0 ==>
             gsBoot.applyStatus == restore_pending &&
@@ -1348,18 +1590,35 @@ lemma ambiguous_persist_recovery_safety<S>(
           (disk.snapshotIndex == 0 ==>
             gsBoot.applyStatus == synced &&
             canExposeLocalRead(gsBoot.phase, gsBoot.applyStatus)) &&
-          // 3. After optional snapshot restore + sequential replay through re-established c, recovery is exact
-          GateWellFormed(spec, gsSynced, L_disk, clusterGenesisCfg, localBootstrapCfg) &&
+          // 3. Optional snapshot restoration at disk.snapshotIndex completes BEFORE any volatile commit knowledge
+          gsRestored.commitIndex == disk.snapshotIndex &&
+          gsRestored.lastApplied == disk.snapshotIndex &&
+          GateWellFormed(spec, gsRestored, L_disk, clusterGenesisCfg, localBootstrapCfg) &&
+          canExposeLocalRead(gsRestored.phase, gsRestored.applyStatus) &&
+          // 4. Separate consensus re-establishment of committed prefix c (Path 2A) + sequential replay is exact
+          gsReestablished.phase == ready &&
+          gsReestablished.commitIndex == c &&
+          gsReestablished.lastApplied == disk.snapshotIndex &&
+          GateWellFormed(spec, gsReestablished, L_disk, clusterGenesisCfg, localBootstrapCfg) &&
+          ApplyEntriesSequentially(
+            spec,
+            initBase,
+            disk.log[..(c - disk.snapshotIndex)],
+            disk.snapshotIndex + 1
+          ) == ApplyAll(spec, spec.init, ExtractIndexedCommands(L_disk[..c], 1)) &&
           RecoverState(spec, PhysOf(disk), c) ==
             ApplyAll(spec, spec.init, ExtractIndexedCommands(L_disk[..c], 1)) &&
-          // 4. Effective membership is identically recovered under both disk outcomes
+          // 5. Effective membership is identically recovered under both disk outcomes
           (IsConfigured(PhysOf(disk)) ==>
             EffectiveConfig(disk.snapshotConfig, disk.log) == FoldConfig(clusterGenesisCfg, L_disk)) &&
           (!IsConfigured(PhysOf(disk)) ==>
             EffectiveConfig(disk.snapshotConfig, disk.log) == EmptyConfig())
 {
   canFailPersist_ensures(gsWait.phase);
+  canStartTransition_ensures(halted);
+  canConfirmPersist_ensures(halted);
   canExposeLocalRead_ensures(halted, gsWait.applyStatus);
+
   var disk := if diskWroteNew then nextDurable else gsWait.durable;
   var L_disk := if diskWroteNew then L_next else L_pre;
   var cBound := if diskWroteNew then nextCommitIndex else gsWait.commitIndex;
@@ -1367,12 +1626,26 @@ lemma ambiguous_persist_recovery_safety<S>(
   if disk.snapshotIndex > 0 {
     canExposeLocalRead_ensures(ready, restore_pending);
     canRestoreSnapshot_ensures(ready, restore_pending, disk.snapshotIndex, 0, disk.snapshotIndex);
-  } else {
-    canExposeLocalRead_ensures(ready, synced);
   }
+  canExposeLocalRead_ensures(ready, synced);
+
+  // Step A & B: restart & optional snapshot restoration at commitIndex == disk.snapshotIndex
+  assert RepresentsLogicalLog(spec, PhysOf(disk), L_disk, disk.snapshotIndex, clusterGenesisCfg, localBootstrapCfg);
+  restart_preserves_recovery_equivalence(
+    spec, PhysOf(disk), L_disk, disk.snapshotIndex, clusterGenesisCfg, localBootstrapCfg, disk.snapshotIndex
+  );
+
+  // Step C: separate consensus re-establishment of committed prefix c via Path 2A
+  var initBase := if disk.snapshotIndex > 0 then spec.decode(disk.snapshotData) else spec.decode(spec.encode(spec.init));
+  var gsRestored := GateState(ready, disk, NoPending, disk.snapshotIndex, disk.snapshotIndex, synced, initBase);
+  durableEquals_iff_eq(disk, disk);
+  durabilityGate_path2A_immediate_release(spec, gsRestored, L_disk, disk, c, [], clusterGenesisCfg, localBootstrapCfg);
+
+  // Sequential replay over disk.log[..(c - disk.snapshotIndex)] matches RecoverState and L_disk[..c]
   restart_preserves_recovery_equivalence(
     spec, PhysOf(disk), L_disk, cBound, clusterGenesisCfg, localBootstrapCfg, c
   );
+  sequential_replay_equals_RecoverState(spec, PhysOf(disk), c);
 }
 
 // ── 9. Non-Vacuity Instantiation (Witnesses Satisfiability of Hypotheses) ──
@@ -1444,8 +1717,9 @@ lemma recovery_theorems_non_vacuous()
     spec, emptyJoiner, [], 0, 0, 0, 0, G, 1, 1, 1, "0", genesis, genesis, EmptyConfig()
   );
 
-  // 3. Exercise Theorems 7 & 8 (Path 2A heartbeat commit, Path 2B append + confirm + apply,
-  //    post-persistence AppendEntriesResp exact agreement, and both ambiguous disk outcomes)
+  // 3. Exercise Theorems 7 & 8 (Path 2A heartbeat commit + immediate authorized AppendRespEffect,
+  //    Path 2B append + deferred authorized AppendRespEffect + confirm + apply + failApply,
+  //    and both ambiguous disk outcomes with zero-volatile-commit restart followed by re-establishment)
   var d0 := DurableState(1, "s1", 0, 0, "", genesis, [LogEntry(1, noop), LogEntry(1, command("A"))]);
   var L0 := d0.log;
   var gs0 := GateState(ready, d0, NoPending, 1, 1, synced, 0);
@@ -1456,27 +1730,45 @@ lemma recovery_theorems_non_vacuous()
   }
   assert GateWellFormed(spec, gs0, L0, genesis, genesis);
 
-  // Path 2A: heartbeat advances commitIndex 1 -> 2 with unchanged durable state
-  durableEquals_iff_eq(d0, d0);
-  durabilityGate_path2A_immediate_release(spec, gs0, L0, d0, 2, genesis, genesis);
-
-  // Post-persistence AppendEntriesResp authorization over d0
+  // Path 2A: heartbeat advances commitIndex 1 -> 2 with unchanged durable state & releases authorized AppendRespEffect
   snapLastLogIndex_ensures(0, d0.log);
   snapPrevLogMatches_ensures(0, 0, d0.log, 0, 0);
   appendEntriesSuffixMatchesDurable_ensures(d0, 0, d0.log);
   canSendAppendResponse_ensures(ready, d0, 0, 0, d0.log, 1, true, 2);
-  appendResponse_requires_exact_durable_agreement(ready, d0, 0, 0, d0.log, 1, 2);
+  var eff2A := AppendRespEffect(0, 0, d0.log, 1, true, 2);
+  assert EffectAuthorized(ready, d0, 2, eff2A);
+  effectAuthorized_implies_semantic_consequences(ready, d0, 2, eff2A);
+  durableEquals_iff_eq(d0, d0);
+  durabilityGate_path2A_immediate_release(spec, gs0, L0, d0, 2, [eff2A], genesis, genesis);
 
-  // Path 2B: append Command("B") at index 3, confirmPersist, apply, failApply, and ambiguous disk recovery
+  // Path 2B: append Command("B") at index 3 with deferred AppendRespEffect, confirmPersist, apply, failApply
   var d1 := d0.(log := L0 + [LogEntry(1, command("B"))]);
   var L1 := d1.log;
   effectiveConfig_matches_fold(genesis, L1);
   assert L1[..1] == L0[..1];
   durableEquals_iff_eq(d0, d1);
   assert !durableEquals(d0, d1);
-  durabilityGate_effect_soundness(spec, gs0, L0, d1, L1, 2, genesis, genesis, 999, 1, "A");
+  snapLastLogIndex_ensures(0, d1.log);
+  snapPrevLogMatches_ensures(0, 0, d1.log, 0, 0);
+  appendEntriesSuffixMatchesDurable_ensures(d1, 0, d1.log);
+  canSendAppendResponse_ensures(ready, d1, 0, 0, d1.log, 1, true, 3);
+  var eff2B := AppendRespEffect(0, 0, d1.log, 1, true, 3);
+  assert EffectAuthorized(ready, d1, 2, eff2B);
+  durabilityGate_effect_soundness(spec, gs0, L0, d1, L1, 2, [eff2B], genesis, genesis, 999, 1, "A");
 
-  var gsWait := gs0.(phase := awaiting_persist, pending := PendingPersist(d1, 2));
-  ambiguous_persist_recovery_safety(spec, gsWait, L0, d1, L1, 2, genesis, genesis, false, 1);
-  ambiguous_persist_recovery_safety(spec, gsWait, L0, d1, L1, 2, genesis, genesis, true, 2);
+  // Theorem 8: both ambiguous disk outcomes recover cleanly starting at commitIndex == disk.snapshotIndex == 0
+  var gsWait := gs0.(phase := awaiting_persist, pending := PendingPersist(d1, 2, [eff2B]));
+  ambiguous_persist_recovery_safety(spec, gsWait, L0, d1, L1, 2, [eff2B], genesis, genesis, false, 1);
+  ambiguous_persist_recovery_safety(spec, gsWait, L0, d1, L1, 2, [eff2B], genesis, genesis, true, 2);
+
+  // Theorem 8 with snapshotIndex > 0: compaction pending when ambiguous failure occurs
+  // (disk == preDurable has snapshotIndex == 0; disk == nextDurable has snapshotIndex == 1 -> restore_pending!)
+  var dSnap1 := DurableState(1, "s1", 1, 1, "0", genesis, [LogEntry(1, command("A"))]);
+  effectiveConfig_matches_fold(genesis, dSnap1.log);
+  FoldConfig_split(genesis, L0, 1);
+  durableEquals_iff_eq(d0, dSnap1);
+  assert !durableEquals(d0, dSnap1);
+  var gsWaitSnap := gs0.(phase := awaiting_persist, pending := PendingPersist(dSnap1, 2, []));
+  ambiguous_persist_recovery_safety(spec, gsWaitSnap, L0, dSnap1, L0, 2, [], genesis, genesis, false, 1);
+  ambiguous_persist_recovery_safety(spec, gsWaitSnap, L0, dSnap1, L0, 2, [], genesis, genesis, true, 2);
 }

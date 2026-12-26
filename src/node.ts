@@ -1703,11 +1703,11 @@ export class RaftNode {
       }
       const trimmedEntries = normalizedEntries.slice(skip);
       const conflict = findFirstConflict(this.durable.log, 0, trimmedEntries);
-      if (conflict < trimmedEntries.length) {
-        this.setDurable({ log: mergeLog(this.durable.log, 0, trimmedEntries) });
-        this.recomputeConfigFromLog();
-      }
-      if (!appendEntriesSuffixMatchesDurable(this.durable, msg.prevLogIdx, normalizedEntries)) {
+      const candidateLog =
+        conflict < trimmedEntries.length ? mergeLog(this.durable.log, 0, trimmedEntries) : this.durable.log;
+      const candidateDurable: DurableState =
+        candidateLog === this.durable.log ? this.durable : { ...this.durable, log: candidateLog };
+      if (!appendEntriesSuffixMatchesDurable(candidateDurable, msg.prevLogIdx, normalizedEntries)) {
         return {
           messages: [
             {
@@ -1724,6 +1724,10 @@ export class RaftNode {
           ],
           evidence,
         };
+      }
+      if (candidateLog !== this.durable.log) {
+        this.setDurable({ log: candidateLog });
+        this.recomputeConfigFromLog();
       }
       const newLogicalLen = this.lastLogIndex();
       const oldCommit = Math.min(this.commitIndex, newLogicalLen);
@@ -1791,11 +1795,13 @@ export class RaftNode {
 
     const localPrev = msg.prevLogIdx - this.durable.snapshotIndex;
     const prevConflict = findFirstConflict(this.durable.log, localPrev, normalizedEntries);
-    if (prevConflict < normalizedEntries.length) {
-      this.setDurable({ log: mergeLog(this.durable.log, localPrev, normalizedEntries) });
-      this.recomputeConfigFromLog();
-    }
-    if (!appendEntriesSuffixMatchesDurable(this.durable, msg.prevLogIdx, normalizedEntries)) {
+    const candidateLog =
+      prevConflict < normalizedEntries.length
+        ? mergeLog(this.durable.log, localPrev, normalizedEntries)
+        : this.durable.log;
+    const candidateDurable: DurableState =
+      candidateLog === this.durable.log ? this.durable : { ...this.durable, log: candidateLog };
+    if (!appendEntriesSuffixMatchesDurable(candidateDurable, msg.prevLogIdx, normalizedEntries)) {
       return {
         messages: [
           {
@@ -1812,6 +1818,10 @@ export class RaftNode {
         ],
         evidence,
       };
+    }
+    if (candidateLog !== this.durable.log) {
+      this.setDurable({ log: candidateLog });
+      this.recomputeConfigFromLog();
     }
 
     const newLogicalLen = this.lastLogIndex();
