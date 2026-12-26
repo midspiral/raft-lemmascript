@@ -5,7 +5,7 @@
 // Proves Theorems 1-6 from `DESIGN_VERIFICATION.md` across arbitrary cluster
 // sizes N >= 1, arbitrary logical log lengths L >= 0, and arbitrary abstract
 // deterministic state machines `StateMachineSpec<S>`:
-//   1. `logEntryEquals_iff_eq`, `logsAgreeUpTo_iff_slice_eq`, and
+//   1. `logEntryEquals_iff_eq`, `logEntryPrefixEquals_iff_slice_eq`, and
 //      `mergeLog_preserves_semantic_entries` (exact `term` + `EntryPayload`).
 //   2. `extractIndexedCommands_concat` & `extractIndexedCommands_split`
 //      (index-preserving command projection homomorphism) + `ApplyAll_concat`.

@@ -394,7 +394,6 @@ test("KVStateMachine randomized conformance vs independent KVRefModel (60 traces
         const { model, results } = KVRefModel.replayLog(log, upTo);
         return { obs: model.observe(), results };
       },
-      splitStride: 5,
     });
   }
 });
@@ -439,7 +438,7 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       if (res.ready.persist) await storage.save(res.ready.persist);
     }
 
-    // Compact at index 4 (capturing snapshot when lastApplied === 6? NO: test snapshot at index 6, then append 7..8!)
+    // Compact through index 6 with matching capture index 6, then append entries 7..8
     const snapAt6 = kv1.snapshot();
     assert.equal(kv1.lastAppliedIndex, 6);
     const compactRes = s1.compact(6, snapAt6, 6);
@@ -460,28 +459,40 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       if (res.ready.persist) await storage.save(res.ready.persist);
     }
 
-    // Reload strictly from FileStorage on disk -> restore snapshot@6 + replay suffix [7, 8]
+    // Reload strictly from FileStorage on disk, restore snapshot@6, and re-establish commitment
+    // through RaftNode.startElection() (verifying RaftNode emits exact absolute indices 7 and 8!).
     const persisted = await storage.load();
     assert.ok(persisted !== null);
     const reloaded = new RaftNode({ id: "s1", initialMembers: ["s1"], persisted });
     const kvReloaded = new KVStateMachine();
     assert.equal(reloaded.snapshotIndex, 6);
+    assert.equal(reloaded.commitIndex, 6);
     kvReloaded.restore(reloaded.snapshotData);
-    for (let i = 0; i < reloaded.log.length; i++) {
-      const e = reloaded.log[i];
-      if (e.payload.tag === "command") {
-        kvReloaded.apply(e.payload.command, reloaded.snapshotIndex + i + 1);
-      }
-    }
+    assert.deepEqual(observeKV(kvReloaded, ADVERSARIAL_KEYS), KVRefModel.replayLog(logicalLog, 6).model.observe());
+
+    const reElectReady = reloaded.startElection();
+    assert.equal(reloaded.role, "leader");
+    assert.deepEqual(
+      reElectReady.committedEntries.map(e => [e.index, e.payload.tag]),
+      [
+        [7, "command"],
+        [8, "command"],
+        [9, "noop"],
+      ],
+      "RaftNode must re-commit prior-term suffix entries with exact absolute Raft indices",
+    );
+    applyCommitted(reElectReady, kvReloaded);
 
     const expected = KVRefModel.replayLog(logicalLog).model.observe();
+    assert.equal(kvReloaded.lastAppliedIndex, 8);
     assert.deepEqual(observeKV(kv1, ADVERSARIAL_KEYS), expected);
     assert.deepEqual(observeKV(kvReloaded, ADVERSARIAL_KEYS), expected);
 
-    // Theorem 6 scenario: unconfigured joiner s4 installs snapshot@6 (with valid genesis snapshotConfig)
-    // and receives suffix [7, 8] -> must match KVRefModel AND adopt valid voting config!
+    // Theorem 6 scenario: unconfigured joiner s4 installs snapshot@6, persists to FileStorage,
+    // restarts from disk (loading persisted snapshotData rather than transient installedSnapshot.data),
+    // and then replays suffix [7, 8] -> must match KVRefModel AND adopt valid voting config!
+    const s4Storage = new FileStorage(path.join(workDir, "s4.raft.json"));
     const s4 = new RaftNode({ id: "s4", initialMembers: [] });
-    const kv4 = new KVStateMachine();
     const snapReady = s4.stepMessage({
       protocolVersion: RPC_PROTOCOL_VERSION,
       type: "InstallSnapshotReq",
@@ -494,11 +505,19 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       config: s1.snapshotConfig,
     });
     assert.ok(snapReady.installedSnapshot);
-    kv4.restore(snapReady.installedSnapshot.data);
-    assert.deepEqual(observeKV(kv4, ADVERSARIAL_KEYS), KVRefModel.replayLog(logicalLog, 6).model.observe());
-    assert.deepEqual(s4.config.oldMembers, ["s1"]);
+    assert.ok(snapReady.persist, "InstallSnapshot must return durable state for persistence");
+    await s4Storage.save(snapReady.persist);
 
-    const aeReady = s4.stepMessage({
+    const s4Persisted = await s4Storage.load();
+    assert.ok(s4Persisted !== null);
+    const s4Reloaded = new RaftNode({ id: "s4", initialMembers: [], persisted: s4Persisted });
+    assert.equal(s4Reloaded.snapshotIndex, 6);
+    assert.deepEqual(s4Reloaded.config.oldMembers, ["s1"]);
+    const kv4 = new KVStateMachine();
+    kv4.restore(s4Reloaded.snapshotData);
+    assert.deepEqual(observeKV(kv4, ADVERSARIAL_KEYS), KVRefModel.replayLog(logicalLog, 6).model.observe());
+
+    const aeReady = s4Reloaded.stepMessage({
       protocolVersion: RPC_PROTOCOL_VERSION,
       type: "AppendEntriesReq",
       term: 1,
@@ -510,9 +529,12 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       leaderCommit: 8,
     });
     applyCommitted(aeReady, kv4);
+    assert.equal(kv4.lastAppliedIndex, 8);
     assert.deepEqual(observeKV(kv4, ADVERSARIAL_KEYS), expected);
 
-    // Theorem 6 edge case A: unconfigured joiner receives a [NoOp]-only snapshot at index 1 with clusterGenesisCfg
+    // Theorem 6 edge case A: unconfigured joiner receives a [NoOp]-only snapshot at index 1 with clusterGenesisCfg,
+    // persists and reloads from FileStorage cleanly
+    const s5Storage = new FileStorage(path.join(workDir, "s5.raft.json"));
     const s5 = new RaftNode({ id: "s5", initialMembers: [] });
     const emptyKvSnap = new KVStateMachine().snapshot();
     const genesis = { oldMembers: ["s1", "s2", "s3"], newMembers: ["s1", "s2", "s3"], inJoint: false };
@@ -528,14 +550,21 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       config: genesis,
     });
     assert.ok(noopSnapReady.installedSnapshot);
-    assert.deepEqual(s5.snapshotConfig, genesis);
-    assert.deepEqual(s5.config, genesis);
+    assert.ok(noopSnapReady.persist);
+    await s5Storage.save(noopSnapReady.persist);
+
+    const s5Reloaded = new RaftNode({ id: "s5", initialMembers: [], persisted: await s5Storage.load() });
+    assert.deepEqual(s5Reloaded.snapshotConfig, genesis);
+    assert.deepEqual(s5Reloaded.config, genesis);
     const kv5 = new KVStateMachine();
-    kv5.restore(noopSnapReady.installedSnapshot.data);
+    kv5.restore(s5Reloaded.snapshotData);
     assert.deepEqual(observeKV(kv5, ADVERSARIAL_KEYS), KVRefModel.replayLog([noopEntry(1)]).model.observe());
 
-    // Theorem 6 edge case B: InstallSnapshot §7 Step 6 retains a divergent uncommitted tail,
-    // which a subsequent leader's AppendEntries overwrites cleanly via mergeLog without touching the committed prefix!
+    // Theorem 6 edge case B: InstallSnapshot §7 Step 6 retains an uncommitted tail carrying BOTH
+    // a divergent command (#7) AND an uncommitted joint configuration (#8); check active membership
+    // and lastConfigIndex immediately after install, after durable restart, and after conflicting replication!
+    const s2Storage = new FileStorage(path.join(workDir, "s2.raft.json"));
+    const jointCfg = { oldMembers: ["s1", "s2", "s3"], newMembers: ["s2", "s3", "s4"], inJoint: true };
     const s2 = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"] });
     s2.stepMessage({
       protocolVersion: RPC_PROTOCOL_VERSION,
@@ -548,10 +577,10 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       entries: [
         ...logicalLog.slice(0, 6),
         commandEntry(1, kvCmd({ op: "set", key: "divergent_uncommitted", value: "must_be_overwritten" })),
+        configEntry(1, jointCfg),
       ],
       leaderCommit: 0,
     });
-    const kv2 = new KVStateMachine();
     const s2SnapReady = s2.stepMessage({
       protocolVersion: RPC_PROTOCOL_VERSION,
       type: "InstallSnapshotReq",
@@ -564,14 +593,32 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       config: genesis,
     });
     assert.ok(s2SnapReady.installedSnapshot);
-    assert.equal(s2.log.length, 1, "§7 Step 6 retains matching-term suffix entry #7 (still uncommitted)");
+    assert.ok(s2SnapReady.persist);
+    assert.equal(s2.log.length, 2, "§7 Step 6 retains matching-term suffix entries #7 and #8 (uncommitted)");
     assert.equal(s2.commitIndex, 6);
-    kv2.restore(s2SnapReady.installedSnapshot.data);
+    assert.deepEqual(s2.snapshotConfig, genesis);
+    assert.deepEqual(s2.config, jointCfg, "active membership must reflect retained joint config #8 immediately after InstallSnapshot");
+    assert.equal(s2.lastConfigIndex, 8, "lastConfigIndex must point to retained joint config at index 8");
+
+    // Persist and restart s2 from disk -> retained joint config & lastConfigIndex must survive restart!
+    await s2Storage.save(s2SnapReady.persist);
+    const s2Reloaded = new RaftNode({
+      id: "s2",
+      initialMembers: ["s1", "s2", "s3"],
+      persisted: await s2Storage.load(),
+    });
+    assert.equal(s2Reloaded.snapshotIndex, 6);
+    assert.equal(s2Reloaded.log.length, 2);
+    assert.deepEqual(s2Reloaded.snapshotConfig, genesis);
+    assert.deepEqual(s2Reloaded.config, jointCfg, "retained joint config must survive durable restart");
+    assert.equal(s2Reloaded.lastConfigIndex, 8, "retained lastConfigIndex must survive durable restart");
+    const kv2 = new KVStateMachine();
+    kv2.restore(s2Reloaded.snapshotData);
     assert.deepEqual(observeKV(kv2, ADVERSARIAL_KEYS), KVRefModel.replayLog(logicalLog, 6).model.observe());
 
-    // Leader in term 2 overwrites divergent uncommitted entry #7 with logicalLog[6..7] in term 2
+    // Leader in term 2 overwrites divergent uncommitted tail (#7 command + #8 joint config) with logicalLog[6..7]
     const term2Tail = logicalLog.slice(6).map(e => ({ ...e, term: 2 }));
-    const s2OverwriteReady = s2.stepMessage({
+    const s2OverwriteReady = s2Reloaded.stepMessage({
       protocolVersion: RPC_PROTOCOL_VERSION,
       type: "AppendEntriesReq",
       term: 2,
@@ -582,8 +629,11 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       entries: term2Tail,
       leaderCommit: 8,
     });
+    assert.deepEqual(s2Reloaded.config, genesis, "overwriting retained joint config #8 must revert membership to snapshotConfig");
+    assert.equal(s2Reloaded.lastConfigIndex, 6, "lastConfigIndex must revert to snapshotIndex once retained config #8 is overwritten");
     applyCommitted(s2OverwriteReady, kv2);
     assert.equal(kv2.get("divergent_uncommitted"), undefined);
+    assert.equal(kv2.lastAppliedIndex, 8);
     assert.deepEqual(observeKV(kv2, ADVERSARIAL_KEYS), expected);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
