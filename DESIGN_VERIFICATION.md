@@ -1,6 +1,6 @@
 # Verification Architecture Redesign (`DESIGN_VERIFICATION.md`)
 
-> **Status:** Revised design proposal — incorporating review feedback on `edeaa5d` before implementation.
+> **Status:** Revised design proposal — incorporating review feedback on `edeaa5d` and `41f4057` before implementation.
 > **Baseline:** `raft-lemmascript` at `ddefc18` (all 33 tests, 107 Dafny VCs, 3,800 Quint traces, 7,657 MBT steps, 3 enforced mutation gates, and 4-process `demo:cluster` passing).
 
 ---
@@ -30,7 +30,9 @@ To state sound theorems without conflating distinct phases of a node's execution
    - `durable` is the last `DurableState` confirmed persisted on stable storage by a successful `storage.save()`.
    - `disk` is what physically resides on stable storage—which may diverge from `durable` during an in-flight or failed `save()` (e.g., if `rename` succeeded before `dirFh.sync()` threw `EIO`, or on a crash between `save()` resolving and `confirmPersist()`).
 3. **Committed State (`commitIndex`, `L[0..commitIndex]`):** The prefix known to be committed (`durable.snapshotIndex <= commitIndex <= |L|`), agreeing with the cluster's global committed log history.
-4. **Successfully Applied State (`lastApplied`, `appState`):** The prefix whose effects have actually been restored/applied to `StateMachine` (`durable.snapshotIndex <= lastApplied <= commitIndex`), advancing strictly one index at a time (or to `durable.snapshotIndex` upon confirmed `StateMachine.restore()`).
+4. **Successfully Applied State (`lastApplied`, `applyStatus`, `appState`):** The prefix whose effects have actually been restored/applied to `StateMachine` (`0 <= lastApplied <= commitIndex`), with an explicit `applyStatus: "synced" | "restore_pending"` distinction:
+   - **`"synced"` (`durable.snapshotIndex <= lastApplied <= commitIndex`):** `appState` matches the committed prefix through `lastApplied` and advances strictly one index at a time.
+   - **`"restore_pending"` (`lastApplied < durable.snapshotIndex`):** immediately after `InstallSnapshot` persists (or on restart from a WAL with `snapshotIndex > 0`) before `StateMachine.restore()` succeeds; log entry application and compaction are blocked until `confirmSnapshotRestored()` advances `lastApplied := durable.snapshotIndex` and returns to `"synced"`.
 
 Rather than pulling async I/O, `node:fs`, `node:http`, or liveness heuristics (Pre-Vote, CheckQuorum, timers) into Dafny, we add **three minimal, composable abstractions** built on this four-way separation and connect them to an integrated Quint/MBT layer with explicit negative controls:
 
@@ -148,7 +150,7 @@ export function canCompactLog(
   compactTo: number,
 ): boolean
 // requires snapshotIndex >= 0 && commitIndex >= snapshotIndex && commitIndex <= snapshotIndex + log.length
-// requires lastApplied >= snapshotIndex && lastApplied <= commitIndex && snapshotAppliedIndex >= 0
+// requires 0 <= lastApplied && lastApplied <= commitIndex && snapshotAppliedIndex >= 0
 // ensures \result === (
 //   compactTo > snapshotIndex
 //   && compactTo <= commitIndex
@@ -193,28 +195,30 @@ In `proofs/raft_recovery.dfy` (and mirrored as a `foldl` in `specs/raft_integrat
   1. **Codec Round-Trip Law:** $\forall s \in \text{ReachableAppState}.\ \text{Decode}(\text{Encode}(s)) \equiv s$.
   2. **Clean Initialization / Reset Law:** Fresh construction starts at `InitState`; in-place restart with `snapshotIndex == 0` invokes `reset()` or `Decode(Encode(InitState))`, both yielding `InitState`.
 
-#### Exact Representation Invariant (Full Logical Log + Cluster Genesis vs. Joiner Status)
+#### Exact Representation Invariant (Full Logical Log + Cluster Genesis vs. Local Bootstrap)
 
-Distinguish the cluster's immutable genesis voting configuration **`clusterGenesisCfg`** (`isValidVotingConfig(clusterGenesisCfg)`) from a node's local startup status:
-- **Original voter:** starts with `snapshotIndex = 0`, `snapshotConfig = clusterGenesisCfg`.
-- **Joining node (`join: true`):** starts with `snapshotIndex = 0`, `snapshotConfig = EMPTY_CONFIG` (`oldMembers: [], newMembers: [], inJoint: false`).
+Distinguish the cluster's immutable genesis voting configuration **`clusterGenesisCfg`** (`isValidVotingConfig(clusterGenesisCfg)`) from each node's immutable **`localBootstrapCfg`**:
+- **Original voter:** `localBootstrapCfg = clusterGenesisCfg`.
+- **Joining node (`join: true`):** `localBootstrapCfg = EMPTY_CONFIG` (`oldMembers: [], newMembers: [], inJoint: false`).
 
-A node's physical state `phys = (snapshotIndex, snapshotTerm, snapshotData, snapshotConfig, logSuffix)` accurately represents its **full logical log `L`** (including uncommitted entries!) under `clusterGenesisCfg` — written `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg)` — iff:
+A node's physical state `phys = (snapshotIndex, snapshotTerm, snapshotData, snapshotConfig, logSuffix)` accurately represents its **full logical log `L`** (including uncommitted entries!) under `(clusterGenesisCfg, localBootstrapCfg)` — written `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg, localBootstrapCfg)` — iff:
 
 1. **Index & suffix bounds:** `0 <= phys.snapshotIndex <= commitIndex <= |L|` and `phys.logSuffix == L[phys.snapshotIndex .. |L|]`.
 2. **Snapshot boundary term:** `phys.snapshotIndex == 0 ==> phys.snapshotTerm == 0` and `phys.snapshotIndex > 0 ==> phys.snapshotTerm == L[phys.snapshotIndex - 1].term`.
 3. **Snapshot application content:**
    - `phys.snapshotIndex == 0 ==> phys.snapshotData == ""` *(fresh empty storage never invokes `Decode("")`)*.
    - `phys.snapshotIndex > 0 ==> Decode(phys.snapshotData) == ApplyAll(InitState, ExtractIndexedCommands(L[0 .. phys.snapshotIndex], 1))`.
-4. **Membership representation (distinguishing genesis from unconfigured joiner):**
+4. **Membership representation (pinning uncompacted bootstrap & distinguishing genesis from unconfigured joiner):**
+   - **Uncompacted bootstrap pinning:** `phys.snapshotIndex == 0 ==> phys.snapshotConfig == localBootstrapCfg`. *(Prevents a later `Config` entry in `logSuffix` from masking a corrupt initial `snapshotConfig` when compacting an earlier prefix!)*
    - Let `configured(phys) := isValidVotingConfig(phys.snapshotConfig) || lastConfigOffsetInPrefix(phys.logSuffix, |phys.logSuffix|) >= 0`.
    - If `phys.snapshotIndex > 0`: `isValidVotingConfig(phys.snapshotConfig)` **and** `phys.snapshotConfig == FoldConfig(clusterGenesisCfg, L[0 .. phys.snapshotIndex])`. *(Handles `S4` receiving a snapshot at index 1 containing only `[NoOp]` with `snapshotConfig == clusterGenesisCfg`!)*
    - If `!configured(phys)`: `phys.snapshotIndex == 0` **and** `EffectiveConfig(phys.snapshotConfig, phys.logSuffix) == EMPTY_CONFIG` *(unconfigured joiner: non-voting, cannot start elections, cannot compact!)*.
    - If `configured(phys)`: `EffectiveConfig(phys.snapshotConfig, phys.logSuffix) == FoldConfig(clusterGenesisCfg, L)` *(tracks the full logical log `L`, including any uncommitted `Config` entry in `phys.logSuffix`!)*.
 
-And a node's volatile applied state `(lastApplied, appState)` satisfies `AppliedMatchesLog(phys, L, commitIndex, lastApplied, appState)` iff:
-- `phys.snapshotIndex <= lastApplied <= commitIndex <= |L|`, and
-- `appState == ApplyAll(InitState, ExtractIndexedCommands(L[0 .. lastApplied], 1))`.
+And a node's volatile applied state `(lastApplied, applyStatus, appState)` satisfies `AppliedMatchesLog(phys, L, commitIndex, lastApplied, applyStatus, appState)` iff:
+- `0 <= lastApplied <= commitIndex <= |L|` and `applyStatus == (if lastApplied < phys.snapshotIndex then "restore_pending" else "synced")`;
+- When `applyStatus == "synced"` (`phys.snapshotIndex <= lastApplied`): `appState == ApplyAll(InitState, ExtractIndexedCommands(L[0 .. lastApplied], 1))`;
+- When `applyStatus == "restore_pending"` (`lastApplied < phys.snapshotIndex`): `appState` is awaiting restoration from `phys.snapshotData`, so entry application and compaction are disabled until `confirmSnapshotRestored(phys.snapshotIndex)` succeeds.
 
 Recovered observable state at any committed target `c` (`phys.snapshotIndex <= c <= commitIndex`) is:
 
@@ -248,15 +252,23 @@ export type GatePhase = "ready" | "awaiting_persist" | "halted";
 
 Evaluates whether a requested transition is legal **before** mutating `durable` or `lastApplied`:
 - Election / vote grant (`canGrantVote`), replication (`canAcceptAppend` / `snapPrevLogMatches`), commit advancement (`canCommitIndex` / `canCommitJointIndex` / `advanceFollowerCommit`), config change (`canStartConfigChange`), compaction (`canCompactLog` including `compactTo === snapshotAppliedIndex`), and snapshot install (`canAcceptSnapshot`).
-- If `nextDurable` differs from `preDurable`: records `pending = { preDurable, nextDurable, nextCommitIndex, deferredMessages, originatingEvidence }` and transitions `phase: "ready" -> "awaiting_persist"`. **Zero effects are released.** Any new transition while `awaiting_persist` is rejected.
-- If `nextDurable` equals `preDurable`: remains `"ready"` and proceeds straight to Stage 2.
+- Branches cleanly on whether durable state changes:
+  - **No durable mutation (`durableEquals(preDurable, nextDurable)`):** stays in `phase === "ready"` and takes **Stage 2A (Immediate Release)** below.
+  - **Durable mutation (`!durableEquals(preDurable, nextDurable)`):** records `pending = { preDurable, nextDurable, nextCommitIndex, deferredMessages, originatingEvidence }` and transitions `phase: "ready" -> "awaiting_persist"` for **Stage 2B (Persisted Release)**. **Zero effects are released.** Any new transition while `awaiting_persist` is rejected.
 
-#### Stage 2 — Post-Persistence Release (inside `confirmPersist()` on confirmed `postDurable`)
+#### Stage 2 — Effect Release (Two Parallel Paths Sharing the Same Confirmed-`durable` Guards)
 
-1. **On `storage.save(nextDurable)` success → `confirmPersist()`:**
-   - Requires `phase === "awaiting_persist"`.
-   - Atomically commits `durable := pending.nextDurable`, `commitIndex := max(commitIndex, pending.nextCommitIndex)`, `pending := null`, `phase := "ready"`.
-   - Releases `pending.deferredMessages`—every outbound acknowledgment satisfies its **post-persistence** authorization predicate against confirmed `durable` **and** its originating request:
+- **Path 2A — Immediate Release (`durableEquals(preDurable, nextDurable)`, `phase === "ready"`):**
+  - Covers transitions that need no disk write—such as a same-term heartbeat advancing `commitIndex` from `1` to `2`, updating leader `matchIndex`/`nextIndex`, or acknowledging an already-persisted prefix.
+  - Never enters `awaiting_persist` and never calls `confirmPersist()`.
+  - Updates volatile state (`commitIndex := max(commitIndex, nextCommitIndex)`), immediately releases outbound RPCs (validated against the unchanged confirmed `durable` state using the table below), and exposes newly committed entries (`lastApplied < commitIndex`) for Stage 3.
+
+- **Path 2B — Persisted Release (`!durableEquals(preDurable, nextDurable)`, `phase === "awaiting_persist"`):**
+  1. **On `storage.save(nextDurable)` success → `confirmPersist()`:**
+     - Requires `phase === "awaiting_persist"`.
+     - Atomically commits `durable := pending.nextDurable`, `commitIndex := max(commitIndex, pending.nextCommitIndex)`, `pending := null`, `phase := "ready"`.
+     - If `durable.snapshotIndex > lastApplied` (e.g., `InstallSnapshot`), `applyStatus` becomes `"restore_pending"` until Stage 3 restores the snapshot.
+     - Releases `pending.deferredMessages`—every outbound acknowledgment satisfies its **post-persistence** authorization predicate against confirmed `durable` **and** its originating request:
 
 | Outbound RPC | Post-Persistence Authorization Predicate (`phase === "ready"`, evaluated against confirmed `durable`) |
 |---|---|
@@ -264,27 +276,29 @@ Evaluates whether a requested transition is legal **before** mutating `durable` 
 | **`AppendEntriesResp(term, success, matchIdx)`** *(for originating `req: AppendEntriesReq`)* | `term === durable.currentTerm`; and if `success`: (a) when `req.prevLogIdx + req.entries.length <= durable.snapshotIndex`, `matchIdx === durable.snapshotIndex`; (b) otherwise, `matchIdx === req.prevLogIdx + req.entries.length <= snapLastLogIndex(durable.snapshotIndex, durable.log)`, boundary agrees with `durable` (`snapPrevLogMatches` if `req.prevLogIdx >= durable.snapshotIndex`, else `req.entries[durable.snapshotIndex - req.prevLogIdx - 1].term === durable.snapshotTerm`), **and every entry of `req.entries` at logical index `i > durable.snapshotIndex` equals `durable.log[i - durable.snapshotIndex - 1]` verbatim (`term` + `EntryPayload`)**. |
 | **`InstallSnapshotResp(term, success, matchIdx)`** *(for originating `req: InstallSnapshotReq`)* | `term === durable.currentTerm`; and if `success`: `isValidVotingConfig(req.config)` and **either** *(installed)* `durable.snapshotIndex >= req.lastIncludedIndex && matchIdx === durable.snapshotIndex && isValidVotingConfig(durable.snapshotConfig)`, **or** *(already durably covered by committed log/snapshot)* `req.lastIncludedIndex <= commitIndex && matchIdx === max(durable.snapshotIndex, commitIndex) && matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log)`. |
 
-   - **Note:** `confirmPersist()` does **not** advance `lastApplied`! It only exposes pending restore/apply work for Stage 3.
+     - **Note:** Neither Path 2A nor `confirmPersist()` advances `lastApplied`; both only expose pending restore/apply work for Stage 3.
 
-2. **On `storage.save()` error → `failPersist()` (and Ambiguous Disk Outcomes):**
-   - Transitions `pending := null`, `phase := "halted"`. Releases **zero** effects; all future transitions while `"halted"` return zero effects and leave `durable` untouched.
-   - **Ambiguous disk modeling:** Because a failure such as `dirFh.sync()` `EIO` can happen *after* atomic `rename(tmp, wal)`—and a process can crash between `save()` finishing and `confirmPersist()` running—the physical `disk` state after `failPersist()` or a crash during `awaiting_persist` is **nondeterministically either `preDurable` or `nextDurable`**.
-   - Safety holds under **both** recovery outcomes because `nextDurable` was already admitted by Stage 1 Raft guards and zero effects were released before `confirmPersist()`.
+  2. **On `storage.save()` error → `failPersist()` (and Ambiguous Disk Outcomes):**
+     - Transitions `pending := null`, `phase := "halted"`. Releases **zero** effects; all future transitions while `"halted"` return zero effects and leave `durable` untouched.
+     - **Ambiguous disk modeling:** Because a failure such as `dirFh.sync()` `EIO` can happen *after* atomic `rename(tmp, wal)`—and a process can crash between `save()` finishing and `confirmPersist()` running—the physical `disk` state after `failPersist()` or a crash during `awaiting_persist` is **nondeterministically either `preDurable` or `nextDurable`**.
+     - Safety holds under **both** recovery outcomes because `nextDurable` was already admitted by Stage 1 Raft guards and zero effects were released before `confirmPersist()`.
 
-#### Stage 3 — Sequential Completion (Restore, Apply One-by-One, Client Proposal Ack)
+#### Stage 3 — Sequential Completion (Restore, Apply One-by-One, Fail-Closed Apply Errors, Client Proposal Ack)
 
-Separating Stage 3 from Stage 2 makes batch application (`[NoOp@1, A@2, B@3]`) and partial-apply failure completely sound:
+Separating Stage 3 from Stage 2 makes batch application (`[NoOp@1, A@2, B@3]`), snapshot restoration, and application failure completely sound:
 
-1. **Snapshot restoration (`durable.snapshotIndex > lastApplied`):**
-   - While `phase === "ready" && durable.snapshotIndex > lastApplied`, no log entry may be applied yet (`nextEntryToApply()` returns none).
-   - Shell calls `stateMachine.restore(durable.snapshotData)` → only on success calls `confirmSnapshotRestored(durable.snapshotIndex)`, which checks `idx === durable.snapshotIndex && idx > lastApplied` and sets `lastApplied := durable.snapshotIndex` (failing any pending proposals with `index <= durable.snapshotIndex`).
-2. **Sequential entry application (`lastApplied >= durable.snapshotIndex && lastApplied < commitIndex`):**
-   - `nextEntryToApply()` yields `{ index: lastApplied + 1, entry: durable.log[lastApplied - durable.snapshotIndex] }` iff `phase === "ready"`.
+1. **Snapshot restoration (`applyStatus === "restore_pending"`, i.e., `durable.snapshotIndex > lastApplied`):**
+   - While `phase === "ready" && applyStatus === "restore_pending"`, `nextEntryToApply()` returns none and `canCompactLog` returns `false`.
+   - Shell calls `stateMachine.restore(durable.snapshotData)` → on success calls `confirmSnapshotRestored(durable.snapshotIndex)`, which checks `idx === durable.snapshotIndex && idx > lastApplied`, sets `lastApplied := durable.snapshotIndex`, transitions `applyStatus := "synced"`, and fails any superseded pending proposals with `index <= durable.snapshotIndex`.
+2. **Sequential entry application (`applyStatus === "synced"` and `lastApplied < commitIndex`):**
+   - `nextEntryToApply()` yields `{ index: lastApplied + 1, entry: durable.log[lastApplied - durable.snapshotIndex] }` iff `phase === "ready" && applyStatus === "synced"`.
    - For `entry.payload.tag === "command"`: shell invokes `result = stateMachine.apply(entry.payload.command, index)`, then calls `confirmApplied(index)` which checks `index === lastApplied + 1 && index <= commitIndex` and advances `lastApplied := index`.
    - For `entry.payload.tag === "config" | "noop"`: shell does **not** invoke `stateMachine.apply()`, and calls `confirmApplied(index)` directly.
-   - If `stateMachine.apply()` throws mid-batch, `confirmApplied` is never called, so `lastApplied` remains at the last successfully applied index.
-3. **Client proposal completion:**
-   - A pending proposal `(index, term, command)` may resolve `{ ok: true, result }` **only** when `confirmApplied(index)` completes for an entry at `index` with `entry.term === term && entry.payload === Command(command)`. If an entry at `index` has `entry.term !== term`, or `confirmSnapshotRestored` jumps past `index`, the proposal resolves `{ ok: false }`.
+3. **Fail-closed partial application failure (`failApply()`):**
+   - Because an arbitrary `StateMachine.apply()` or `restore()` can mutate internal state partway through before throwing, merely withholding `confirmApplied()` would leave `appState` silently dirty.
+   - Therefore, any exception thrown by `stateMachine.apply()` or `stateMachine.restore()` invokes **`failApply()`**, which latches **`phase := "halted"`** (blocking all further RPCs, applies, compactions, and proposals) just like `failPersist()`. Resuming operation requires full recovery—reconstructing a clean `StateMachine` from `durable` (`restore(durable.snapshotData)` if `snapshotIndex > 0`, or `reset()`/`initialSnapshot` if `snapshotIndex === 0`) and replaying `durable.log`.
+4. **Client proposal completion:**
+   - A pending proposal `(index, term, command)` may resolve `{ ok: true, result }` **only at the moment** `confirmApplied(index)` completes (requiring `phase === "ready" && applyStatus === "synced" && index <= lastApplied`) for an entry at `index` with `entry.term === term && entry.payload === Command(command)`. If an entry at `index` has `entry.term !== term`, or `confirmSnapshotRestored` jumps past `index`, the proposal resolves `{ ok: false }`.
 
 ---
 
@@ -314,17 +328,23 @@ All existing 107 VCs remain (upgraded to structured `LogEntry`). We add **8 focu
 3. **`effectiveConfig_matches_fold` & `effectiveConfig_concat`:**
    `lastConfigOffsetInPrefix` / `EffectiveConfig` agrees with the left-fold `FoldConfig`, yielding `FoldConfig(base, concatLogs(a, b)) == FoldConfig(FoldConfig(base, a), b)` and `hasValidConfigAfterPrefix(snapCfg, log, count) == isValidVotingConfig(FoldConfig(snapCfg, log[..count]))`.
 4. **`compaction_preserves_recovery_equivalence`:**
-   Assuming `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg)`, `AppliedMatchesLog(..., lastApplied, appState)`, `canCompactLog(..., snapshotAppliedIndex, ..., compactTo)` (so `compactTo == snapshotAppliedIndex`), **exact boundary snapshot correspondence** `Decode(snapshotData) == ApplyAll(InitState, ExtractIndexedCommands(L[0..compactTo], 1))` (discharged automatically when `snapshotData == Encode(appState)` and `compactTo == lastApplied` under the Codec Round-Trip Law), compacting `phys` to `compactTo` yields `phys'` such that:
-   - `RepresentsLogicalLog(phys', L, commitIndex, clusterGenesisCfg)`,
+   Assuming `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg, localBootstrapCfg)` (which pins `phys.snapshotConfig == localBootstrapCfg` when `snapshotIndex == 0`), `AppliedMatchesLog(..., lastApplied, "synced", appState)`, `canCompactLog(..., snapshotAppliedIndex, ..., compactTo)` (so `compactTo == snapshotAppliedIndex`), and **exact boundary snapshot correspondence** `Decode(snapshotData) == ApplyAll(InitState, ExtractIndexedCommands(L[0..compactTo], 1))` (discharged automatically when `snapshotData == Encode(appState)` and `compactTo == lastApplied` under the Codec Round-Trip Law), compacting `phys` to `compactTo` yields `phys'` such that:
+   - `RepresentsLogicalLog(phys', L, commitIndex, clusterGenesisCfg, localBootstrapCfg)`,
    - `RecoverState(phys', c) == RecoverState(phys, c)` for all `compactTo <= c <= commitIndex`,
    - `EffectiveConfig(phys'.snapshotConfig, phys'.logSuffix) == EffectiveConfig(phys.snapshotConfig, phys.logSuffix)`, and
    - `isValidVotingConfig(phys'.snapshotConfig)`.
 5. **`restart_preserves_recovery_equivalence`:**
-   Assuming `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg)` and the Reset + Codec Round-Trip Laws, restarting from `phys` (setting `lastApplied := phys.snapshotIndex` after restoring `Decode(phys.snapshotData)` when `snapshotIndex > 0` or resetting to `InitState` when `snapshotIndex == 0`) and sequentially applying `phys.logSuffix[0 .. c - phys.snapshotIndex]` yields `ApplyAll(InitState, ExtractIndexedCommands(L[0..c], 1))` for all `phys.snapshotIndex <= c <= commitIndex`, and recovers `EffectiveConfig` identically.
+   Assuming `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg, localBootstrapCfg)` and the Reset + Codec Round-Trip Laws, restarting from `phys` (entering `restore_pending` when `phys.snapshotIndex > 0` and calling `confirmSnapshotRestored(phys.snapshotIndex)` after restoring `Decode(phys.snapshotData)`, or resetting to `InitState` in `synced` mode at `lastApplied = 0` when `phys.snapshotIndex == 0`) and sequentially applying `phys.logSuffix[0 .. c - phys.snapshotIndex]` yields `ApplyAll(InitState, ExtractIndexedCommands(L[0..c], 1))` for all `phys.snapshotIndex <= c <= commitIndex`, and recovers `EffectiveConfig` identically.
 6. **`installSnapshot_preserves_recovery_equivalence`:**
-   Assuming an incoming snapshot `(lastIncludedIndex, lastIncludedTerm, snapData, snapConfig)` satisfies `canAcceptSnapshot` and represents a committed prefix `G[0..lastIncludedIndex]` (with `snapConfig == FoldConfig(clusterGenesisCfg, G[0..lastIncludedIndex])` and `Decode(snapData) == ApplyAll(InitState, ExtractIndexedCommands(G[0..lastIncludedIndex], 1))`), installing it and retaining `installSnapshotSuffix(...)` yields `phys'` satisfying `RepresentsLogicalLog(phys', L', max(commitIndex, lastIncludedIndex), clusterGenesisCfg)` (where `L'` retains the matching tail if the §7 Step 6 boundary term matches and agrees with `G`, or equals `G[0..lastIncludedIndex]` otherwise), and recovers identical state & membership—including for an unconfigured joiner whose prior `snapshotConfig` was `EMPTY_CONFIG`.
+   Separates the **installed committed prefix `G[0..lastIncludedIndex]`** from any **retained uncommitted local tail `T = installSnapshotSuffix(...)`**:
+   - Assume an incoming snapshot `(lastIncludedIndex, lastIncludedTerm, snapData, snapConfig)` satisfies `canAcceptSnapshot` (hence `lastIncludedIndex > commitIndex`) and represents committed prefix `G[0..lastIncludedIndex]` (`snapConfig == FoldConfig(clusterGenesisCfg, G[0..lastIncludedIndex])` and `Decode(snapData) == ApplyAll(InitState, ExtractIndexedCommands(G[0..lastIncludedIndex], 1))`).
+   - Define the post-install logical log as `L' = G[0..lastIncludedIndex] ++ T`, where `T = L[lastIncludedIndex..]` if `lastIncludedIndex <= |L| && L[lastIncludedIndex - 1].term == lastIncludedTerm` (§7 Step 6) and `T = []` otherwise, with `commitIndex' = lastIncludedIndex` (so **every entry in `T` is strictly uncommitted** and need not agree with future leader commits!).
+   - Installing the snapshot produces `phys'` (with `applyStatus = "restore_pending"` until `confirmSnapshotRestored(lastIncludedIndex)` runs) such that:
+     - `RepresentsLogicalLog(phys', L', lastIncludedIndex, clusterGenesisCfg, localBootstrapCfg)` holds unconditionally (including for an unconfigured joiner with `localBootstrapCfg == EMPTY_CONFIG`);
+     - **Committed-prefix recovery equivalence:** `RecoverState(phys', lastIncludedIndex) == ApplyAll(InitState, ExtractIndexedCommands(G[0..lastIncludedIndex], 1))`;
+     - **Retained-tail semantics:** `EffectiveConfig(phys'.snapshotConfig, T) == FoldConfig(clusterGenesisCfg, L')`; if subsequent commits include a prefix of `T`, `RecoverState(phys', c)` matches `L'[0..c]`, whereas if a later leader sends conflicting entries for indices `> lastIncludedIndex`, `mergeLog` safely replaces the divergent uncommitted tail `T`.
 7. **`durabilityGate_effect_soundness`:**
-   Under Stage 1–3 gate transitions: `awaiting_persist` and `halted` emit zero effects; `halted` is absorbing until recovery; every released RPC satisfies its post-persistence authorization predicate against confirmed `durable` (and originating request); `lastApplied` advances strictly by `+1` on `confirmApplied` or to `durable.snapshotIndex` on `confirmSnapshotRestored`, never exceeding `commitIndex`.
+   Under Stage 1–3 transitions (both Path 2A immediate release and Path 2B persisted release): `awaiting_persist` and `halted` emit zero effects; `halted` (entered via `failPersist()` or `failApply()`) is absorbing until recovery; every released RPC satisfies its post-persistence authorization predicate against confirmed `durable` (and originating request); while `applyStatus == "restore_pending"`, entry application and compaction are blocked until `confirmSnapshotRestored(durable.snapshotIndex)` establishes `"synced"`; in `"synced"`, `lastApplied` advances strictly by `+1` on `confirmApplied`, never exceeding `commitIndex`.
 8. **`ambiguous_persist_recovery_safety`:**
    If `preDurable` and `nextDurable` both satisfy `RepresentsLogicalLog` (admitted by Stage 1) and a failure or crash occurs during `awaiting_persist` with zero released effects, recovering from *either* `disk == preDurable` or `disk == nextDurable` preserves `RepresentsLogicalLog` and `RecoveryEquivalence`.
 
@@ -332,19 +352,22 @@ All existing 107 VCs remain (upgraded to structured `LogEntry`). We add **8 focu
 
 Keep `specs/raft.qnt`, `specs/raft_snapshot.qnt`, and `specs/raft_membership.qnt` (upgraded to `EntryPayload` + `hasValidConfigAfterPrefix`) for fast targeted contract mutation (`scripts/mutate.mjs`), and add **one compact integrated spec** `specs/raft_integrated.qnt`:
 
-- **Tight bounds:** 4 nodes (`C_old = {s1, s2, s3}` with `clusterGenesisCfg`, non-voting joiner `s4` starting with `EMPTY_CONFIG`, reconfiguring `C_old → (C_old, {s2, s3, s4}) → {s2, s3, s4}`), `MAX_TERM = 3`, `MAX_LOG = 5`, two non-idempotent commands (`"A"`, `"B"`), plus `Config` and `NoOp` entries.
-- **Per-node state:** `disk: DurableState`, `durable: DurableState`, `pending: PendingOp`, `gatePhase: GatePhase`, `role`, `commitIndex`, `lastApplied`, `nextIndex`, `matchIndex`, `appliedHistory: List[IndexedCommand]` (index-preserving!).
-- **Actions:** `timeout`, `persistOk`, `persistFail(diskWroteNew: bool)` (modeling both pre-rename failure and post-rename `dirFh.sync()` `EIO`!), `crashBeforeConfirm(diskWroteNew: bool)`, `crashAndRecover` (reloads strictly from `disk`!), `deliverRVReq`/`Resp`, `proposeCmd`, `proposeConfig`, `sendReplication` (strictly driven by `nextIndex[peer]`, choosing `InstallSnapshotReq` vs. `AppendEntriesReq`), `deliverAEReq`/`Resp`, `deliverSnapReq`/`Resp`, `applyNext` (Stage 3 step-by-step!), `restoreSnapshot` (Stage 3!), `compact` (Stage 1 at `compactTo == lastApplied`!).
+- **Tight bounds:** 4 nodes (`C_old = {s1, s2, s3}` with `localBootstrapCfg = clusterGenesisCfg`, non-voting joiner `s4` with `localBootstrapCfg = EMPTY_CONFIG`, reconfiguring `C_old → (C_old, {s2, s3, s4}) → {s2, s3, s4}`), `MAX_TERM = 3`, `MAX_LOG = 5`, two non-idempotent commands (`"A"`, `"B"`), plus `Config` and `NoOp` entries.
+- **Per-node state:** `disk: DurableState`, `durable: DurableState`, `pending: PendingOp`, `gatePhase: GatePhase`, `applyStatus: str` (`"synced" | "restore_pending"`), `role`, `commitIndex`, `lastApplied`, `nextIndex`, `matchIndex`, `appliedHistory: List[IndexedCommand]` (index-preserving!).
+- **Actions:** `timeout`, `persistOk`, `persistFail(diskWroteNew: bool)` (modeling both pre-rename failure and post-rename `dirFh.sync()` `EIO`!), `crashBeforeConfirm(diskWroteNew: bool)`, `crashAndRecover` (reloads strictly from `disk`, entering `"restore_pending"` if `disk.snapshotIndex > 0` else `"synced"` at `lastApplied = 0`!), `deliverRVReq`/`Resp`, `proposeCmd`, `proposeConfig`, `sendReplication` (strictly driven by `nextIndex[peer]`, choosing `InstallSnapshotReq` vs. `AppendEntriesReq`), `deliverAEReq`/`Resp` (including Path 2A immediate commit-advancing heartbeats with no persistence!), `deliverSnapReq`/`Resp`, `applyNext` (Stage 3 step-by-step in `"synced"`), `restoreSnapshot` (Stage 3 `"restore_pending" -> "synced"`), `failApply` (Stage 3 fail-closed halt), `compact` (Stage 1 at `compactTo == lastApplied` in `"synced"`).
 - **Global Invariants:**
   1. **`CoreRaftSafetyInv`:** `ElectionSafetyInv`, `LogMatchingInv` (full `EntryPayload`), `LeaderCompletenessInv`, `StateMachineSafetyInv`.
   2. **`EffectAuthorizationInv`:** Every RPC in all 6 network bags satisfies its Stage 2 authorization predicate against the sender's confirmed `durable` state at emission (including exact suffix agreement for `AppendEntriesResp` and both installed & already-committed branches for `InstallSnapshotResp`); `halted` / `awaiting_persist` nodes emit zero effects.
   3. **`RecoveryEquivalenceInv`:**
-     - `n.durable.snapshotIndex <= n.lastApplied <= n.commitIndex <= logicalLen(n.durable)`
-     - For every non-halted node with `lastApplied >= snapshotIndex`: `n.appliedHistory == extractIndexedCommands(globalCommitted[1..n.lastApplied], 1)`.
-     - Membership invariant distinguishing `clusterGenesisCfg` vs. unconfigured joiner `s4` holds for both `n.durable` and `n.disk` across full logical logs (including uncommitted `Config` entries).
-  4. **`ClientAckDurabilityInv`:** Every acknowledged client proposal `(idx, term, cmd)` has `idx <= n.lastApplied` and matches `globalCommitted[idx] == { term, payload: Command(cmd) }`.
-- **Enforced Non-Vacuity Observations (10):**
-  `persistFailKeepOldObs`, `ambiguousPersistRecoverNewObs`, `crashBeforeConfirmObs`, `compactAfterApplyObs`, `installSnapshotOnJoinerBeforeConfigObs`, `joinerRefusesEmptyCompactObs`, `reconfigCompleteObs`, `noopRecoversPriorCommitObs`, `batchApplyWithNoOpObs`, `clientAckObs`.
+     - `0 <= n.lastApplied <= n.commitIndex <= logicalLen(n.durable)` and `n.durable.snapshotIndex <= n.commitIndex`.
+     - `n.applyStatus == (if n.lastApplied < n.durable.snapshotIndex then "restore_pending" else "synced")`.
+     - Whenever `n.gatePhase != "halted"` and `n.applyStatus == "synced"`: `n.appliedHistory == extractIndexedCommands(globalCommitted[1..n.lastApplied], 1)`.
+     - Membership invariant (`snapshotIndex == 0 ==> snapshotConfig == localBootstrapCfg`, plus `clusterGenesisCfg` vs. unconfigured joiner `s4`) holds for both `n.durable` and `n.disk` across full logical logs (including uncommitted `Config` entries).
+  4. **`ClientAckDurabilityInv` (split cleanly between ack-time guard and persistent invariant):**
+     - *Acknowledgment-time guard (enforced in the ack action):* node `n` may add `(idx, term, cmd)` to `ackedClientWrites` only when `n.gatePhase == "ready" && n.applyStatus == "synced" && idx <= n.lastApplied` and `entryAt(n.durable, idx) == { term, payload: Command(cmd) }`.
+     - *Persistent global invariant (holds across restarts and crashes):* every historical `(idx, term, cmd)` in `ackedClientWrites` satisfies `idx in globalCommitted.keys() && globalCommitted[idx] == { term, payload: Command(cmd) }`, and every non-halted node `m` in `"synced"` mode with `m.lastApplied >= idx` contains `{ index: idx, command: cmd }` in `m.appliedHistory`.
+- **Enforced Non-Vacuity Observations (11):**
+  `persistFailKeepOldObs`, `ambiguousPersistRecoverNewObs`, `crashBeforeConfirmObs`, `immediateHeartbeatCommitObs`, `compactAfterApplyObs`, `installSnapshotOnJoinerBeforeConfigObs`, `joinerRefusesEmptyCompactObs`, `reconfigCompleteObs`, `noopRecoversPriorCommitObs`, `batchApplyWithNoOpObs`, `clientAckObs`.
 
 ### 5.3 Runtime Conformance Checks & Mandatory Negative Controls
 
@@ -397,7 +420,7 @@ Keep `specs/raft.qnt`, `specs/raft_snapshot.qnt`, and `specs/raft_membership.qnt
 
 ## 7. Remaining Trusted Assumptions & Explicit Limitations
 
-1. **Concrete state-machine & codec laws (`Decode(Encode(s)) == s`, determinism, index fidelity, clean reset):** Dafny proves recovery equivalence *parameterized over* an abstract `AppState` satisfying these laws. For `KVStateMachine` (and user state machines), they are discharged **empirically** via `KVRefModel` and `assertStateMachineContract`, not proved over V8's `JSON.stringify`/`JSON.parse`.
+1. **Concrete state-machine & codec laws (`Decode(Encode(s)) == s`, determinism, index fidelity, clean reset, non-throwing valid apply):** Dafny proves recovery equivalence *parameterized over* an abstract `AppState` satisfying these laws. For `KVStateMachine` (and user state machines), they are discharged **empirically** via `KVRefModel` and `assertStateMachineContract`, not proved over V8's `JSON.stringify`/`JSON.parse`. If a faulty `StateMachine.apply()` or `restore()` throws at runtime, `failApply()` halts the node fail-closed so potentially half-mutated state is never exposed until full reconstruction from `durable`.
 2. **Bounded Quint simulation (safety only):** `specs/raft_integrated.qnt` explores finite bounds (4 nodes, `MAX_TERM = 3`, `MAX_LOG = 5`) via randomized simulation. It checks safety, effect authorization, and recovery equivalence—not exhaustive state spaces (unless TLC is later added) and **not liveness** under partial synchrony.
 3. **Storage & filesystem semantics (`FileStorage`):** We trust Node.js `fs` and the OS/filesystem to honor `fsync` + atomic `rename` + directory `fsync` when `save()` resolves, and to either preserve `preDurable` or atomically expose `nextDurable` on error/crash (no torn half-written JSON).
 4. **Async runtime & network plumbing (`RaftServer`, `HttpTransport`):** Queue serialization, HTTP framing, and timer scheduling stay outside Dafny/Quint and remain empirically tested. (`DurabilityGate` ensures scheduling bugs cannot release unauthorized effects while `awaiting_persist` or `halted`, though it cannot prevent an async queue deadlock.)
@@ -432,19 +455,19 @@ Each milestone lands as a standalone commit/PR leaving Dafny, Quint, mutation ga
 ### Milestone 3 — Three-Stage `DurabilityGate` & Effect Authorization (`src/raft.ts`, `src/node.ts`, `src/server.ts`)
 - **Scope:**
   - Add `GatePhase`, Stage 1–3 pure transition/authorization guards (including originating-request suffix checks for `AppendEntriesResp`, both installed & already-committed branches for `InstallSnapshotResp`, and sequential `confirmSnapshotRestored`/`confirmApplied`), and prove Theorems 7–8 (including ambiguous post-rename disk recovery) in `proofs/raft_recovery.dfy`.
-  - Refactor `RaftNode` to separate confirmed `durable` from `pending` and `gatePhase`, exposing `confirmPersist()`, `failPersist()`, `nextEntryToApply()`, `confirmApplied()`, and `confirmSnapshotRestored()`.
+  - Refactor `RaftNode` to separate confirmed `durable` from `pending`, `gatePhase`, and `applyStatus`, exposing `confirmPersist()`, `failPersist()`, `nextEntryToApply()`, `confirmApplied()`, `confirmSnapshotRestored()`, and `failApply()`.
   - Simplify `RaftServer.processReady()` to a thin Stage 1→2→3 I/O driver preserving public `RaftServer` APIs.
 - **Acceptance Criteria:**
-  - Direct `RaftNode` tests prove: `awaiting_persist` and `halted` emit zero effects; divergent equal-length `AppendEntriesResp` is unauthorized; delayed `InstallSnapshotResp` over committed logs is authorized; multi-entry `[NoOp, A, B]` batches advance `lastApplied` strictly one index at a time; mid-batch apply error halts further completion without advancing `lastApplied`.
+  - Direct `RaftNode` tests prove: `awaiting_persist` and `halted` emit zero effects; Path 2A immediate commit-advancing heartbeats release acks & apply work without entering `awaiting_persist`; `InstallSnapshot` enters `applyStatus === "restore_pending"` (blocking apply/compaction until `confirmSnapshotRestored`); divergent equal-length `AppendEntriesResp` is unauthorized; delayed `InstallSnapshotResp` over committed logs is authorized; multi-entry `[NoOp, A, B]` batches advance `lastApplied` strictly one index at a time; and an exception in `apply()`/`restore()` invokes `failApply()` and halts the node until full state-machine reconstruction from `durable`.
   - All integration tests (including persistence failure injection, dir `fsync` `EIO`, `HttpTransport`, and `demo:cluster`) pass.
   - Negative controls **NC-3** and **NC-4** pass.
 
 ### Milestone 4 — Integrated Quint Spec, Zero-Reconstruction MBT & Negative-Control Suite (`specs/raft_integrated.qnt`, `test/mbt-integrated.ts`, `test/negative-controls.test.ts`)
 - **Scope:**
-  - Author `specs/raft_integrated.qnt` (4 nodes: `C_old` + joiner `s4`, distinct `disk` & `durable`, `persistOk`/`persistFail(diskWroteNew)`/`crashBeforeConfirm(diskWroteNew)`, `nextIndex`-driven replication, compaction at `lastApplied`, `InstallSnapshot`, `NoOp` election recovery, step-by-step `applyNext` into `appliedHistory: List[IndexedCommand]`) with all 4 invariants and 10 enforced non-vacuity observations.
+  - Author `specs/raft_integrated.qnt` (4 nodes: `C_old` + joiner `s4`, distinct `disk` & `durable`, `applyStatus`, `persistOk`/`persistFail(diskWroteNew)`/`crashBeforeConfirm(diskWroteNew)`, Path 2A immediate heartbeats, `nextIndex`-driven replication, compaction at `lastApplied`, `InstallSnapshot`, `NoOp` election recovery, step-by-step `applyNext` into `appliedHistory: List[IndexedCommand]`, `failApply`) with all 4 invariants and 11 enforced non-vacuity observations.
   - Author `test/mbt-integrated.ts` replaying `specs/raft_integrated.qnt` against 4 real `RaftNode`s + fault-injectable storage + `HistoryStateMachine` (both with and without `reset()`) with **zero** reconstructed RPCs.
   - Consolidate **NC-1a, NC-1b, NC-2, NC-3, NC-4, NC-5a, NC-5b, NC-6** in `test/negative-controls.test.ts` and wire `raft_integrated.qnt` + `mbt-integrated.ts` into `.github/workflows/verify.yml`.
 - **Acceptance Criteria:**
-  - `quint run specs/raft_integrated.qnt` passes with 0 invariant violations and 10/10 observations firing (including `ambiguousPersistRecoverNewObs` and `installSnapshotOnJoinerBeforeConfigObs`).
+  - `quint run specs/raft_integrated.qnt` passes with 0 invariant violations and 11/11 observations firing (including `ambiguousPersistRecoverNewObs`, `immediateHeartbeatCommitObs`, and `installSnapshotOnJoinerBeforeConfigObs`).
   - `test/mbt-integrated.ts` replays ≥ 100 traces with 0 diffs, 100% required action coverage, and zero synthetic RPC fallbacks.
   - All 8 negative controls fail cleanly against their injected faults in CI, keeping total `verify.yml` runtime under ~4 minutes.
