@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RaftCluster } from "../src/cluster";
-import { isNoOpCommand, RaftNode } from "../src/node";
+import { entryKind, RaftNode } from "../src/node";
 import {
   computeCommitIndex,
   countVotes,
@@ -189,10 +189,10 @@ test("RaftNode: stale rejected AppendEntriesResp does not regress nextIndex, and
   // Raft §8: election appends & persists a current-term no-op at index 1 and ships it immediately
   assert.ok(won.persist, "leader election no-op must be persisted before send");
   assert.equal(leader.lastLogIndex(), 1);
-  assert.equal(isNoOpCommand(leader.log[0].command), true);
+  assert.equal(entryKind(leader.log[0]), "noop");
   assert.ok(
     won.messages.every(
-      m => m.type === "AppendEntriesReq" && m.prevLogIdx === 0 && m.entries.length === 1 && isNoOpCommand(m.entries[0].command),
+      m => m.type === "AppendEntriesReq" && m.prevLogIdx === 0 && m.entries.length === 1 && entryKind(m.entries[0]) === "noop",
     ),
   );
 
@@ -334,4 +334,72 @@ test("RaftNode §6: removed leader broadcasts committed C_new before stepping do
   assert.deepEqual(solo.config.oldMembers, ["s1"]);
   assert.equal(solo.commitIndex, 3);
   assert.equal(solo.role, "leader");
+});
+
+test("RaftNode §7+§6: joining node cannot compact into empty-membership snapshot, and voters reject empty-config InstallSnapshot", () => {
+  const s4 = new RaftNode({ id: "s4", initialMembers: [] });
+  const jointCfg = { oldMembers: ["s1", "s2", "s3"], newMembers: ["s2", "s3", "s4"], inJoint: true };
+  const newCfg = { oldMembers: ["s2", "s3", "s4"], newMembers: ["s2", "s3", "s4"], inJoint: false };
+  s4.stepMessage({
+    type: "AppendEntriesReq",
+    term: 1,
+    from: "s1",
+    to: "s4",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: [
+      { term: 1, command: "", kind: "noop" },
+      { term: 1, command: "k1=v1", kind: "command" },
+      { term: 1, command: JSON.stringify(jointCfg), kind: "config" },
+      { term: 1, command: JSON.stringify(newCfg), kind: "config" },
+    ],
+    leaderCommit: 4,
+  });
+  assert.equal(s4.commitIndex, 4);
+
+  // Compacting before index 3 would leave snapshotConfig.oldMembers === [] -> must be refused!
+  assert.equal(s4.compact(2, "snap-2").ok, false);
+  assert.equal(s4.snapshotIndex, 0);
+
+  // Compacting at or past index 3 captures a non-empty config -> succeeds!
+  assert.equal(s4.compact(3, "snap-3").ok, true);
+  assert.equal(s4.snapshotIndex, 3);
+  assert.deepEqual(s4.snapshotConfig.oldMembers, ["s1", "s2", "s3"]);
+  assert.equal(s4.snapshotConfig.inJoint, true);
+
+  // Existing voter must also defensively reject any empty-membership InstallSnapshotReq
+  const s2 = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"] });
+  const badSnapReady = s2.stepMessage({
+    type: "InstallSnapshotReq",
+    term: 2,
+    from: "s4",
+    to: "s2",
+    lastIncludedIndex: 5,
+    lastIncludedTerm: 1,
+    data: "{}",
+    config: { oldMembers: [], newMembers: [], inJoint: false },
+  });
+  assert.equal(s2.snapshotIndex, 0);
+  assert.deepEqual(s2.config.oldMembers, ["s1", "s2", "s3"]);
+  assert.equal(badSnapReady.messages.length, 1);
+  assert.equal(badSnapReady.messages[0].type, "InstallSnapshotResp");
+  assert.equal(badSnapReady.messages[0].success, false);
+});
+
+test("RaftNode §5+§6: application commands matching legacy internal prefixes never collide with internal entries", () => {
+  const s1 = new RaftNode({ id: "s1", initialMembers: ["s1"] });
+  s1.startElection();
+  assert.equal(s1.role, "leader");
+
+  const spoofNoop = s1.propose("__raft_noop__");
+  assert.equal(spoofNoop.ok, true);
+  assert.equal(spoofNoop.ready.committedEntries.length, 1);
+  assert.equal(spoofNoop.ready.committedEntries[0].kind, "command");
+  assert.equal(spoofNoop.ready.committedEntries[0].command, "__raft_noop__");
+
+  const spoofCfg = s1.propose('__raft_cfg__:{"oldMembers":["evil"],"newMembers":["evil"],"inJoint":false}');
+  assert.equal(spoofCfg.ok, true);
+  assert.equal(spoofCfg.ready.committedEntries.length, 1);
+  assert.equal(spoofCfg.ready.committedEntries[0].kind, "command");
+  assert.deepEqual(s1.config.oldMembers, ["s1"], "spoofed config string must not alter membership");
 });

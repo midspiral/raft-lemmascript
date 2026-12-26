@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { KVStateMachine } from "./kv";
-import { decodeConfigCommand, isNoOpCommand, type RaftMessage } from "./node";
+import { decodeEntryConfig, entryKind, type RaftMessage } from "./node";
 import { RaftServer } from "./server";
-import { MemoryStorage } from "./storage-memory";
+import { MemoryStorage, type RaftLogEntry } from "./storage-memory";
 import { InMemoryNetwork, InMemoryTransport } from "./transport-memory";
 
 interface ManagedNode {
@@ -11,7 +11,8 @@ interface ManagedNode {
   kv: KVStateMachine;
   server: RaftServer;
   crashed: boolean;
-  joined: boolean;
+  /** Immutable bootstrap voting set for this node (`["s1","s2","s3"]` for initial nodes, `[]` for joiners). */
+  initialMembers: string[];
 }
 
 interface EventItem {
@@ -49,11 +50,12 @@ function formatConfig(cfg: { oldMembers: string[]; newMembers: string[]; inJoint
   return `[${cfg.oldMembers.join(",")}]`;
 }
 
-function shortCmd(command: string): { label: string; isConfig: boolean } {
-  if (isNoOpCommand(command)) {
+function shortCmd(entry: RaftLogEntry): { label: string; isConfig: boolean } {
+  const kind = entryKind(entry);
+  if (kind === "noop") {
     return { label: "NOOP", isConfig: true };
   }
-  const cfg = decodeConfigCommand(command);
+  const cfg = decodeEntryConfig(entry);
   if (cfg) {
     return {
       label: cfg.inJoint ? `CFG_JOINT(${cfg.newMembers.join(",")})` : `CFG_NEW(${cfg.oldMembers.join(",")})`,
@@ -61,14 +63,14 @@ function shortCmd(command: string): { label: string; isConfig: boolean } {
     };
   }
   try {
-    const parsed = JSON.parse(command) as { op: string; key?: string; value?: string };
+    const parsed = JSON.parse(entry.command) as { op: string; key?: string; value?: string };
     if (parsed.op === "set") return { label: `${parsed.key}=${parsed.value}`, isConfig: false };
     if (parsed.op === "del") return { label: `del ${parsed.key}`, isConfig: false };
     if (parsed.op === "cas") return { label: `cas ${parsed.key}→${parsed.value}`, isConfig: false };
   } catch {
     // fall through
   }
-  return { label: command, isConfig: false };
+  return { label: entry.command, isConfig: false };
 }
 
 export function LiveClusterDemo() {
@@ -101,7 +103,7 @@ export function LiveClusterDemo() {
       const log = n
         ? n.log.map((e, i) => {
             const idx = n.snapshotIndex + i + 1;
-            const { label, isConfig } = shortCmd(e.command);
+            const { label, isConfig } = shortCmd(e);
             return { index: idx, term: e.term, label, isConfig, committed: idx <= n.commitIndex };
           })
         : [];
@@ -129,20 +131,18 @@ export function LiveClusterDemo() {
 
   async function spawnNode(
     id: string,
-    peers: string[],
+    initialMembers: string[],
     existingStorage?: MemoryStorage,
     snapThresh = snapshotThreshold,
     net = netRef.current!,
     expectedGen = bootGenRef.current,
-    join = false,
   ) {
     const storage = existingStorage ?? new MemoryStorage();
     const kv = new KVStateMachine();
     const transport = new InMemoryTransport(id, net);
     const server = new RaftServer({
       id,
-      peers,
-      join,
+      initialMembers,
       storage,
       transport,
       stateMachine: kv,
@@ -152,7 +152,14 @@ export function LiveClusterDemo() {
       heartbeatInterval: 2,
       snapshotThreshold: snapThresh,
     });
-    const managed: ManagedNode = { id, storage, kv, server, crashed: false, joined: join };
+    const managed: ManagedNode = {
+      id,
+      storage,
+      kv,
+      server,
+      crashed: false,
+      initialMembers: [...initialMembers],
+    };
     await server.start();
     if (expectedGen !== bootGenRef.current) {
       await server.stop();
@@ -193,10 +200,11 @@ export function LiveClusterDemo() {
     };
     netRef.current = net;
 
+    const bootstrapMembers = ["s1", "s2", "s3"];
     await Promise.all([
-      spawnNode("s1", ["s2", "s3"], undefined, snapThresh, net, gen),
-      spawnNode("s2", ["s1", "s3"], undefined, snapThresh, net, gen),
-      spawnNode("s3", ["s1", "s2"], undefined, snapThresh, net, gen),
+      spawnNode("s1", bootstrapMembers, undefined, snapThresh, net, gen),
+      spawnNode("s2", bootstrapMembers, undefined, snapThresh, net, gen),
+      spawnNode("s3", bootstrapMembers, undefined, snapThresh, net, gen),
     ]);
     if (gen !== bootGenRef.current) return;
     pushEvent("info", `Booted 3-node Raft cluster {s1, s2, s3} (auto-snapshot threshold = ${snapThresh})`);
@@ -264,8 +272,7 @@ export function LiveClusterDemo() {
       await m.server.stop();
       pushEvent("warn", `CRASHED ${id} (volatile state wiped; durable MemoryStorage preserved with ${m.storage.saveCount} saves)`);
     } else {
-      const peers = [...nodesRef.current.keys()].filter(p => p !== id);
-      await spawnNode(id, peers, m.storage, snapshotThreshold, netRef.current!, bootGenRef.current, m.joined);
+      await spawnNode(id, m.initialMembers, m.storage, snapshotThreshold, netRef.current!, bootGenRef.current);
       pushEvent("ok", `RESTARTED ${id} strictly from persisted storage — catching up via AppendEntries / InstallSnapshot`);
     }
     refreshSnapshot();
@@ -296,12 +303,11 @@ export function LiveClusterDemo() {
       pushEvent("warn", "No leader elected to propose §6 configuration change.");
       return;
     }
-    // Spawn any brand-new nodes as non-voting joiners (`join: true`) so they cannot
+    // Spawn any brand-new nodes as non-voting joiners (`initialMembers: []`) so they cannot
     // form a disjoint majority before receiving `C_old,new` / `C_new` from the leader!
-    const allKnown = [...new Set([...nodesRef.current.keys(), ...targetMembers])];
     for (const id of targetMembers) {
       if (!nodesRef.current.has(id)) {
-        await spawnNode(id, allKnown.filter(p => p !== id), undefined, snapshotThreshold, netRef.current!, bootGenRef.current, true);
+        await spawnNode(id, [], undefined, snapshotThreshold, netRef.current!, bootGenRef.current);
         pushEvent("info", `Started brand-new non-voting joining node ${id} (empty log) ready to join via §6 Joint Consensus`);
       }
     }

@@ -40,7 +40,7 @@ All three specs import `src/raft.contracts.qnt` directly:
 - **Dual `quint-connect` MBT:**
   - [`test/mbt.ts`](test/mbt.ts): 60 traces / **2,160 steps** locking `RaftCluster` + RPC sets to `specs/raft.qnt`.
   - [`test/mbt-node.ts`](test/mbt-node.ts): 120 traces / **5,497 steps** locking 3 independent `RaftNode` + `MemoryStorage` instances (exercising real `AppendEntriesResp` successes/rejections, `advanceCommit()`, outgoing messages, `nextIndex` bounds, and storage reload on `restart`) to `specs/raft.qnt`.
-- **Unit & Integration Suite ([`test/raft.test.ts`](test/raft.test.ts), [`test/integration.test.ts`](test/integration.test.ts)):** 17 tests covering real `FileStorage` + `HttpTransport`, leader crash/disk reload, full-cluster restart recovery via §8 no-op, persistence failure injection, network partition/heal, automatic §7 snapshot compaction + `InstallSnapshot`, live §6 reconfiguration, and 3→5 expansion under partition.
+- **Unit & Integration Suite ([`test/raft.test.ts`](test/raft.test.ts), [`test/integration.test.ts`](test/integration.test.ts)):** 23 tests covering real `FileStorage` + `HttpTransport`, leader crash/disk reload, full-cluster restart recovery via §8 no-op, persistence & directory-`fsync` failure injection, network partition/heal, automatic §7 snapshot compaction + empty-membership snapshot rejection, live §6 reconfiguration + removed-follower lease protection, 3→5 expansion under partition, and custom `StateMachine` / entry-kind isolation.
 
 ---
 

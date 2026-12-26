@@ -2,12 +2,13 @@
  * Lossless `quint-connect` MBT conformance for the real production sans-I/O
  * `RaftNode` (`src/node.ts`).
  *
- * Replays 60 full 9-action asynchronous RPC traces (2,160 steps) from
+ * Replays 120 full 9-action asynchronous RPC traces (5,497 steps) from
  * `specs/raft.qnt` directly against 3 independent `RaftNode` instances
  * (persisting/reloading durable state on `restart` through `MemoryStorage`!),
  * exercising real `stepMessage()` handling for ALL RPCs (including both
  * successful and rejected `AppendEntriesResp` with follower conflict hints),
- * real `advanceCommit()`, outgoing `NodeReady.messages`, and `nextIndex` bounds.
+ * real `advanceCommit()`, `nextIndex` bounds, and EXACT set equality of all
+ * emitted `rvReqs`, `rvResps`, and `aeResps` (zero synthetic response fallbacks).
  */
 
 import assert from "node:assert/strict";
@@ -39,6 +40,10 @@ const { runQuintMBT } = await loadConnect();
 
 const NODE_IDS = ["s1", "s2", "s3"];
 
+type RVReqMsg = Extract<RaftMessage, { type: "RequestVoteReq" }>;
+type RVRespMsg = Extract<RaftMessage, { type: "RequestVoteResp" }>;
+type AERespMsg = Extract<RaftMessage, { type: "AppendEntriesResp" }>;
+
 function getVar(s: Record<string, unknown>, name: string): unknown {
   return s[name] ?? s[`raft::${name}`];
 }
@@ -47,19 +52,32 @@ function toNum(v: unknown): number {
   return typeof v === "bigint" ? Number(v) : Number(v);
 }
 
-function respKey(term: number, from: string, to: string, success: boolean, matchIdx: number): string {
+function rvReqKey(term: number, from: string, to: string, lastLogIdx: number, lastLogTerm: number): string {
+  return `${term}:${from}:${to}:${lastLogIdx}:${lastLogTerm}`;
+}
+
+function rvRespKey(term: number, from: string, to: string, granted: boolean): string {
+  return `${term}:${from}:${to}:${granted}`;
+}
+
+function aeRespKey(term: number, from: string, to: string, success: boolean, matchIdx: number): string {
   return `${term}:${from}:${to}:${success}:${matchIdx}`;
 }
 
-function projectNodes(nodes: Map<string, RaftNode>) {
-  const out = new Map<string, unknown>();
+function projectState(
+  nodes: Map<string, RaftNode>,
+  rvReqs: Map<string, RVReqMsg>,
+  rvResps: Map<string, RVRespMsg>,
+  aeResps: Map<string, AERespMsg>,
+) {
+  const nodesOut = new Map<string, unknown>();
   for (const id of NODE_IDS) {
     const n = nodes.get(id)!;
     const matchMap = new Map<string, bigint>();
     for (const peer of NODE_IDS) {
       matchMap.set(peer, BigInt(n.role === "leader" ? (n.matchIndex.get(peer) ?? 0) : 0));
     }
-    out.set(id, {
+    nodesOut.set(id, {
       currentTerm: BigInt(n.currentTerm),
       votedFor: n.votedFor,
       log: n.log.map(e => ({ term: BigInt(e.term), command: e.command })),
@@ -69,7 +87,36 @@ function projectNodes(nodes: Map<string, RaftNode>) {
       matchIndex: matchMap,
     });
   }
-  return out;
+
+  return {
+    nodes: nodesOut,
+    rvReqs: new Set(
+      [...rvReqs.values()].map(r => ({
+        term: BigInt(r.term),
+        from: r.from,
+        to: r.to,
+        lastLogIdx: BigInt(r.lastLogIdx),
+        lastLogTerm: BigInt(r.lastLogTerm),
+      })),
+    ),
+    rvResps: new Set(
+      [...rvResps.values()].map(r => ({
+        term: BigInt(r.term),
+        from: r.from,
+        to: r.to,
+        granted: r.granted,
+      })),
+    ),
+    aeResps: new Set(
+      [...aeResps.values()].map(r => ({
+        term: BigInt(r.term),
+        from: r.from,
+        to: r.to,
+        success: r.success,
+        matchIdx: BigInt(r.matchIdx),
+      })),
+    ),
+  };
 }
 
 function assertLeaderNextIndexInvariants(nodes: Map<string, RaftNode>): void {
@@ -130,15 +177,15 @@ const report = await runQuintMBT({
   createDriver() {
     const nodes = new Map<string, RaftNode>();
     const stores = new Map<string, MemoryStorage>();
-    // Preserve real follower conflict hints (conflictTerm/conflictIndex) from `stepMessage(AppendEntriesReq)`
-    // so `deliverAppendResponse` replays the exact response produced by `RaftNode`.
-    const recordedAppendResps = new Map<string, Extract<RaftMessage, { type: "AppendEntriesResp" }>>();
+    // Strictly populated from actual `RaftNode` emitted `ready.messages` — zero synthetic reconstruction!
+    const emittedRVReqs = new Map<string, RVReqMsg>();
+    const emittedRVResps = new Map<string, RVRespMsg>();
+    const emittedAEResps = new Map<string, AERespMsg>();
 
     function makeNode(id: string, persisted?: import("../src/storage").PersistedState | null): RaftNode {
-      const peers = NODE_IDS.filter(p => p !== id);
       return new RaftNode({
         id,
-        peers,
+        initialMembers: NODE_IDS,
         persisted,
         // `specs/raft.qnt` models §5 without election no-ops and splits `advanceCommit` into its own action.
         appendNoOpOnElection: false,
@@ -149,7 +196,9 @@ const report = await runQuintMBT({
     function initAll() {
       nodes.clear();
       stores.clear();
-      recordedAppendResps.clear();
+      emittedRVReqs.clear();
+      emittedRVResps.clear();
+      emittedAEResps.clear();
       for (const id of NODE_IDS) {
         nodes.set(id, makeNode(id));
         stores.set(id, new MemoryStorage());
@@ -184,6 +233,7 @@ const report = await runQuintMBT({
               assert.equal(m.from, id);
               assert.equal(m.lastLogIdx, n.lastLogIndex());
               assert.equal(m.lastLogTerm, n.lastLogTerm());
+              emittedRVReqs.set(rvReqKey(m.term, m.from, m.to, m.lastLogIdx, m.lastLogTerm), m);
               stats.rvReqsSent += 1;
             }
             await persistIfNeeded(id, ready);
@@ -192,14 +242,17 @@ const report = await runQuintMBT({
 
           case "deliverRequestVote": {
             const raw = picks.req as Record<string, unknown>;
-            const msg: RaftMessage = {
-              type: "RequestVoteReq",
-              term: toNum(raw.term),
-              from: String(raw.from),
-              to: String(raw.to),
-              lastLogIdx: toNum(raw.lastLogIdx),
-              lastLogTerm: toNum(raw.lastLogTerm),
-            };
+            const key = rvReqKey(
+              toNum(raw.term),
+              String(raw.from),
+              String(raw.to),
+              toNum(raw.lastLogIdx),
+              toNum(raw.lastLogTerm),
+            );
+            const msg = emittedRVReqs.get(key);
+            assert.ok(msg, `deliverRequestVote: RaftNode never emitted RequestVoteReq ${key}`);
+            emittedRVReqs.delete(key);
+
             const target = nodes.get(msg.to)!;
             const prevTerm = target.currentTerm;
             const prevVoted = target.votedFor;
@@ -213,6 +266,7 @@ const report = await runQuintMBT({
             assert.equal(resp.from, msg.to);
             assert.equal(resp.to, msg.from);
             assert.equal(resp.term, target.currentTerm);
+            emittedRVResps.set(rvRespKey(resp.term, resp.from, resp.to, resp.granted), resp);
             stats.rvRespsSent += 1;
             await persistIfNeeded(msg.to, ready);
             break;
@@ -220,13 +274,17 @@ const report = await runQuintMBT({
 
           case "deliverVoteResponse": {
             const raw = picks.resp as Record<string, unknown>;
-            const msg: RaftMessage = {
-              type: "RequestVoteResp",
-              term: toNum(raw.term),
-              from: String(raw.from),
-              to: String(raw.to),
-              granted: Boolean(raw.granted),
-            };
+            const key = rvRespKey(
+              toNum(raw.term),
+              String(raw.from),
+              String(raw.to),
+              Boolean(raw.granted),
+            );
+            // Strictly require matching response emitted by RaftNode (no reconstruction from Quint!).
+            const msg = emittedRVResps.get(key);
+            assert.ok(msg, `deliverVoteResponse: RaftNode never emitted RequestVoteResp ${key}`);
+            emittedRVResps.delete(key);
+
             const target = nodes.get(msg.to)!;
             const prevRole = target.role;
             const ready = target.stepMessage(msg);
@@ -307,7 +365,7 @@ const report = await runQuintMBT({
             assert.equal(resp.to, msg.from);
             assert.equal(resp.term, target.currentTerm);
             assert.ok(resp.conflictIndex >= 1 && resp.conflictTerm >= 0);
-            recordedAppendResps.set(respKey(resp.term, resp.from, resp.to, resp.success, resp.matchIdx), resp);
+            emittedAEResps.set(aeRespKey(resp.term, resp.from, resp.to, resp.success, resp.matchIdx), resp);
             stats.aeRespsSent += 1;
             await persistIfNeeded(msg.to, ready);
             break;
@@ -320,17 +378,11 @@ const report = await runQuintMBT({
             const to = String(raw.to);
             const success = Boolean(raw.success);
             const matchIdx = toNum(raw.matchIdx);
-            const recorded = recordedAppendResps.get(respKey(term, from, to, success, matchIdx));
-            const msg: Extract<RaftMessage, { type: "AppendEntriesResp" }> = recorded ?? {
-              type: "AppendEntriesResp",
-              term,
-              from,
-              to,
-              success,
-              matchIdx,
-              conflictTerm: 0,
-              conflictIndex: 1,
-            };
+            const key = aeRespKey(term, from, to, success, matchIdx);
+            // Strictly require matching response emitted by RaftNode — NO synthetic fallback!
+            const msg = emittedAEResps.get(key);
+            assert.ok(msg, `deliverAppendResponse: RaftNode never emitted AppendEntriesResp ${key}`);
+            emittedAEResps.delete(key);
 
             const target = nodes.get(to)!;
             const prevTerm = target.currentTerm;
@@ -338,8 +390,6 @@ const report = await runQuintMBT({
             const prevMatch = target.matchIndex.get(from) ?? 0;
             const prevNext = target.nextIndex.get(from) ?? target.lastLogIndex() + 1;
 
-            // Exercise the REAL `RaftNode.stepMessage(AppendEntriesResp)` path for both
-            // successes AND ordinary rejections — no manual matchIndex/nextIndex updates!
             const ready = target.stepMessage(msg);
             await persistIfNeeded(to, ready);
 
@@ -390,7 +440,6 @@ const report = await runQuintMBT({
             const n = nodes.get(id)!;
             const prevCommit = n.commitIndex;
             const prevApplied = n.lastApplied;
-            // Call `RaftNode`'s real `advanceCommit()` method directly (no synthetic self-ACK!).
             const ready = n.advanceCommit();
             if (n.commitIndex > prevCommit) {
               assert.equal(ready.messages.length, NODE_IDS.length - 1);
@@ -406,7 +455,6 @@ const report = await runQuintMBT({
           }
 
           case "restart": {
-            // REAL crash/reload test: construct a brand-new RaftNode ONLY from MemoryStorage!
             const id = String(picks.id);
             const persisted = await stores.get(id)!.load();
             nodes.set(id, makeNode(id, persisted));
@@ -419,17 +467,22 @@ const report = await runQuintMBT({
         assertLeaderNextIndexInvariants(nodes);
       },
       getState() {
-        return projectNodes(nodes);
+        return projectState(nodes, emittedRVReqs, emittedRVResps, emittedAEResps);
       },
     };
   },
   extractSpecState(decoded: Record<string, unknown>) {
-    return getVar(decoded, "nodes");
+    return {
+      nodes: getVar(decoded, "nodes"),
+      rvReqs: getVar(decoded, "rvReqs"),
+      rvResps: getVar(decoded, "rvResps"),
+      aeResps: getVar(decoded, "aeResps"),
+    };
   },
 });
 
 console.log(
-  `ok   RaftNode MBT: replayed ${report.tracesReplayed} traces (${report.totalSteps} verified steps) against 3 real RaftNode + MemoryStorage instances`,
+  `ok   RaftNode MBT: replayed ${report.tracesReplayed} traces (${report.totalSteps} verified steps) against 3 real RaftNode + MemoryStorage instances (exact nodes + rvReqs + rvResps + aeResps)`,
 );
 console.log("     real RaftNode RPC & nextIndex checks:", JSON.stringify(stats));
 

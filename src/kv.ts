@@ -11,6 +11,8 @@ export interface StateMachine<Result = unknown> {
   apply(command: string, index: number): Result;
   snapshot(): string;
   restore(data: string): void;
+  /** Optional reset called when an existing `RaftServer` restarts in-place with no snapshot. */
+  reset?(): void;
 }
 
 export type KVCommand =
@@ -58,10 +60,14 @@ export class KVStateMachine implements StateMachine<unknown> {
     return JSON.stringify({ lastAppliedIndex: this.lastAppliedIndex, entries: this.entries() });
   }
 
+  reset(): void {
+    this.store.clear();
+    this.lastAppliedIndex = 0;
+  }
+
   restore(data: string): void {
     if (!data) {
-      this.store.clear();
-      this.lastAppliedIndex = 0;
+      this.reset();
       return;
     }
     const parsed = JSON.parse(data) as { lastAppliedIndex?: number; entries?: Record<string, string> };

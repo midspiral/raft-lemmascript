@@ -13,8 +13,6 @@
 
 import type { StateMachine } from "./kv";
 import {
-  decodeConfigCommand,
-  isNoOpCommand,
   RaftNode,
   type NodeReady,
   type RaftMessage,
@@ -83,6 +81,7 @@ export class RaftServer<R = unknown> {
   private timer: ReturnType<typeof setInterval> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private running = false;
+  private hasStartedOnce = false;
   private fatalError: Error | null = null;
   private pendingProposals = new Map<number, PendingProposal<R>>();
 
@@ -164,7 +163,12 @@ export class RaftServer<R = unknown> {
       appendNoOpOnElection: this.appendNoOpOnElection,
       rng: this.rng,
     });
-    this.stateMachine.restore(persisted && persisted.snapshotIndex > 0 ? persisted.snapshotData : "");
+    if (persisted && persisted.snapshotIndex > 0) {
+      this.stateMachine.restore(persisted.snapshotData);
+    } else if (this.hasStartedOnce) {
+      this.stateMachine.reset?.();
+    }
+    this.hasStartedOnce = true;
     this.running = true;
 
     await this.transport.start(msg => {
@@ -233,9 +237,8 @@ export class RaftServer<R = unknown> {
 
     // 3. Apply newly committed log entries in exact index order
     for (const entry of ready.committedEntries) {
-      const cfg = decodeConfigCommand(entry.command);
       let result: R | undefined;
-      if (!cfg && !isNoOpCommand(entry.command)) {
+      if (entry.kind === "command") {
         result = this.stateMachine.apply(entry.command, entry.index);
       }
       const pending = this.pendingProposals.get(entry.index);

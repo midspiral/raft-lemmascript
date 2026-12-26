@@ -33,10 +33,15 @@ import {
   snapLastLogTerm,
   snapPrevLogMatches,
   snapTermAt,
-  type LogEntry,
   type Role,
 } from "./raft";
-import { clonePersistedState, type ClusterConfig, type PersistedState } from "./storage-memory";
+import {
+  clonePersistedState,
+  type ClusterConfig,
+  type EntryKind,
+  type PersistedState,
+  type RaftLogEntry,
+} from "./storage-memory";
 
 export const CONFIG_CMD_PREFIX = "__raft_cfg__:";
 export const NOOP_CMD = "__raft_noop__";
@@ -45,10 +50,15 @@ export function isNoOpCommand(command: string): boolean {
   return command === NOOP_CMD;
 }
 
+export function entryKind(entry: Pick<RaftLogEntry, "kind">): EntryKind {
+  return entry.kind ?? "command";
+}
+
 export interface IndexedEntry {
   index: number;
   term: number;
   command: string;
+  kind: EntryKind;
 }
 
 export type RaftMessage =
@@ -74,7 +84,7 @@ export type RaftMessage =
       to: string;
       prevLogIdx: number;
       prevLogTerm: number;
-      entries: LogEntry[];
+      entries: RaftLogEntry[];
       leaderCommit: number;
     }
   | {
@@ -149,9 +159,9 @@ export function encodeConfigCommand(cfg: ClusterConfig): string {
 }
 
 export function decodeConfigCommand(command: string): ClusterConfig | null {
-  if (!command.startsWith(CONFIG_CMD_PREFIX)) return null;
+  const raw = command.startsWith(CONFIG_CMD_PREFIX) ? command.slice(CONFIG_CMD_PREFIX.length) : command;
   try {
-    const parsed = JSON.parse(command.slice(CONFIG_CMD_PREFIX.length)) as ClusterConfig;
+    const parsed = JSON.parse(raw) as ClusterConfig;
     if (Array.isArray(parsed.oldMembers) && Array.isArray(parsed.newMembers)) {
       return {
         oldMembers: [...parsed.oldMembers],
@@ -163,6 +173,17 @@ export function decodeConfigCommand(command: string): ClusterConfig | null {
     return null;
   }
   return null;
+}
+
+export function decodeEntryConfig(entry: RaftLogEntry): ClusterConfig | null {
+  if (entry.kind !== "config") return null;
+  return decodeConfigCommand(entry.command);
+}
+
+function cloneEntry(e: RaftLogEntry): RaftLogEntry {
+  return e.kind !== undefined
+    ? { term: e.term, command: e.command, kind: e.kind }
+    : { term: e.term, command: e.command };
 }
 
 function uniqueSorted(ids: string[]): string[] {
@@ -185,7 +206,7 @@ export class RaftNode {
   snapshotTerm = 0;
   snapshotData = "";
   snapshotConfig: ClusterConfig;
-  log: LogEntry[] = [];
+  log: RaftLogEntry[] = [];
 
   // Volatile state
   role: Role = "follower";
@@ -199,8 +220,14 @@ export class RaftNode {
   votesGranted = new Set<string>();
   nextIndex = new Map<string, number>();
   matchIndex = new Map<string, number>();
+  /** Peers dropped by C_new that still need C_new replicated so they stop campaigning. */
+  private catchUpRemovedPeers = new Map<string, number>();
+  /** Logical tick of the latest valid contact per peer (for Raft §6 leader-lease RequestVote guard). */
+  private peerContactTick = new Map<string, number>();
 
   // Logical tick counters
+  private tickCount = 0;
+  private lastLeaderContactTick = -1;
   private electionElapsed = 0;
   private electionTimeout = 10;
   private heartbeatElapsed = 0;
@@ -263,7 +290,7 @@ export class RaftNode {
     };
     let lastCfgIdx = this.snapshotIndex;
     for (let i = 0; i < this.log.length; i++) {
-      const decoded = decodeConfigCommand(this.log[i].command);
+      const decoded = decodeEntryConfig(this.log[i]);
       if (decoded) {
         cfg = decoded;
         lastCfgIdx = this.snapshotIndex + i + 1;
@@ -304,7 +331,12 @@ export class RaftNode {
       const offset = this.lastApplied - this.snapshotIndex - 1;
       if (offset >= 0 && offset < this.log.length) {
         const entry = this.log[offset];
-        out.push({ index: this.lastApplied, term: entry.term, command: entry.command });
+        out.push({
+          index: this.lastApplied,
+          term: entry.term,
+          command: entry.command,
+          kind: entryKind(entry),
+        });
       }
     }
     return out;
@@ -315,20 +347,26 @@ export class RaftNode {
     this.votedFor = "";
     this.role = "follower";
     this.leaderId = null;
+    this.lastLeaderContactTick = -1;
     this.votesGranted.clear();
     this.nextIndex.clear();
     this.matchIndex.clear();
+    this.catchUpRemovedPeers.clear();
+    this.peerContactTick.clear();
   }
 
   private initLeaderState(): boolean {
     this.role = "leader";
     this.leaderId = this.id;
     this.heartbeatElapsed = 0;
+    this.lastLeaderContactTick = -1;
+    this.catchUpRemovedPeers.clear();
+    this.peerContactTick.clear();
     let dirty = false;
     const prevLastIdx = this.lastLogIndex();
     if (this.appendNoOpOnElection) {
       // Raft §8: commit a current-term no-op on election so prior-term entries become visible after restart.
-      this.log = [...this.log, { term: this.currentTerm, command: NOOP_CMD }];
+      this.log = [...this.log, { term: this.currentTerm, command: "", kind: "noop" }];
       dirty = true;
     }
     const lastIdx = this.lastLogIndex();
@@ -338,6 +376,11 @@ export class RaftNode {
       this.nextIndex.set(member, member === this.id ? lastIdx + 1 : prevLastIdx + 1);
       this.matchIndex.set(member, member === this.id ? lastIdx : 0);
     }
+    // Seed quorum contact from the voters that just elected this leader (refreshed by AppendEntriesResp).
+    for (const voter of this.votesGranted) {
+      this.peerContactTick.set(voter, this.tickCount);
+    }
+    this.peerContactTick.set(this.id, this.tickCount);
     return dirty;
   }
 
@@ -372,7 +415,7 @@ export class RaftNode {
     const prevLogIdx = nextIdx - 1;
     const prevLogTerm = this.termAt(prevLogIdx);
     const sliceStart = prevLogIdx - this.snapshotIndex;
-    const entries = this.log.slice(sliceStart).map(e => ({ term: e.term, command: e.command }));
+    const entries = this.log.slice(sliceStart).map(cloneEntry);
     return {
       type: "AppendEntriesReq",
       term: this.currentTerm,
@@ -387,11 +430,56 @@ export class RaftNode {
 
   private broadcastAppendEntries(): RaftMessage[] {
     const msgs: RaftMessage[] = [];
-    for (const peer of this.allConfigMembers()) {
+    const targets = uniqueSorted([...this.allConfigMembers(), ...this.catchUpRemovedPeers.keys()]);
+    for (const peer of targets) {
       if (peer === this.id) continue;
       msgs.push(this.buildReplicationMsg(peer));
     }
     return msgs;
+  }
+
+  /**
+   * Raft §6 (Disruptive servers): true while this node has heard from a current
+   * leader (or, as leader, from a quorum of its current configuration) within
+   * `electionTimeoutMin` logical ticks. Inactive when `tick()` has never been called.
+   */
+  private hasActiveLeaderLease(): boolean {
+    if (this.tickCount === 0) return false;
+    if (this.role === "leader") {
+      if (this.config.oldMembers.length === 0) return false;
+      if (this.config.inJoint && this.config.newMembers.length === 0) return false;
+      let oldFresh = 0;
+      for (const m of this.config.oldMembers) {
+        if (m === this.id) {
+          oldFresh += 1;
+        } else {
+          const t = this.peerContactTick.get(m);
+          if (t !== undefined && this.tickCount - t < this.electionTimeoutMin) oldFresh += 1;
+        }
+      }
+      let newFresh = 0;
+      for (const m of this.config.newMembers) {
+        if (m === this.id) {
+          newFresh += 1;
+        } else {
+          const t = this.peerContactTick.get(m);
+          if (t !== undefined && this.tickCount - t < this.electionTimeoutMin) newFresh += 1;
+        }
+      }
+      return isJointQuorum(
+        oldFresh,
+        this.config.oldMembers.length,
+        newFresh,
+        this.config.newMembers.length,
+        this.config.inJoint,
+      );
+    }
+    return (
+      this.role === "follower" &&
+      this.leaderId !== null &&
+      this.lastLeaderContactTick >= 0 &&
+      this.tickCount - this.lastLeaderContactTick < this.electionTimeoutMin
+    );
   }
 
   private hasVoteQuorum(): boolean {
@@ -443,15 +531,24 @@ export class RaftNode {
       this.commitIndex = nextCommit;
       // Raft §6: Once C_old,new commits, leader automatically appends C_new!
       if (this.config.inJoint && this.commitIndex >= this.lastConfigIndex) {
+        const prevMembers = uniqueSorted([...this.config.oldMembers, ...this.config.newMembers]);
         const finalCfg: ClusterConfig = {
           oldMembers: [...this.config.newMembers],
           newMembers: [...this.config.newMembers],
           inJoint: false,
         };
-        this.log = [...this.log, { term: this.currentTerm, command: encodeConfigCommand(finalCfg) }];
+        this.log = [...this.log, { term: this.currentTerm, command: JSON.stringify(finalCfg), kind: "config" }];
         this.recomputeConfigFromLog();
-        this.matchIndex.set(this.id, this.lastLogIndex());
+        const cNewIndex = this.lastLogIndex();
+        this.matchIndex.set(this.id, cNewIndex);
         for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
+        // Keep replicating C_new to removed peers until they acknowledge cNewIndex so they retire cleanly.
+        for (const prev of prevMembers) {
+          if (prev !== this.id && !this.isVotingMember(prev)) {
+            this.catchUpRemovedPeers.set(prev, cNewIndex);
+            this.ensurePeerTracked(prev);
+          }
+        }
         persistedDirty = true;
         // If C_new shrinks to a single-node cluster containing only this leader, commit C_new immediately.
         if (this.config.oldMembers.length === 1 && this.isVotingMember(this.id)) {
@@ -466,6 +563,8 @@ export class RaftNode {
         this.leaderId = null;
         this.nextIndex.clear();
         this.matchIndex.clear();
+        this.catchUpRemovedPeers.clear();
+        this.peerContactTick.clear();
         return persistedDirty;
       }
       messages.push(...this.broadcastAppendEntries());
@@ -475,6 +574,7 @@ export class RaftNode {
 
   // ── Public API: Logical Tick ──
   tick(): NodeReady {
+    this.tickCount += 1;
     if (this.role === "leader") {
       this.heartbeatElapsed += 1;
       if (this.heartbeatElapsed >= this.heartbeatInterval) {
@@ -553,7 +653,7 @@ export class RaftNode {
     if (this.role !== "leader") {
       return { ok: false, leaderId: this.leaderId, ready: { messages: [], committedEntries: [] } };
     }
-    this.log = [...this.log, { term: this.currentTerm, command }];
+    this.log = [...this.log, { term: this.currentTerm, command, kind: "command" }];
     const idx = this.lastLogIndex();
     this.matchIndex.set(this.id, idx);
     const messages = this.broadcastAppendEntries();
@@ -591,7 +691,7 @@ export class RaftNode {
       newMembers: clean,
       inJoint: true,
     };
-    this.log = [...this.log, { term: this.currentTerm, command: encodeConfigCommand(jointCfg) }];
+    this.log = [...this.log, { term: this.currentTerm, command: JSON.stringify(jointCfg), kind: "config" }];
     this.recomputeConfigFromLog();
     this.matchIndex.set(this.id, this.lastLogIndex());
     for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
@@ -623,10 +723,15 @@ export class RaftNode {
     };
     const count = compactTo - this.snapshotIndex;
     for (let i = 0; i < count; i++) {
-      const dec = decodeConfigCommand(this.log[i].command);
+      const dec = decodeEntryConfig(this.log[i]);
       if (dec) cfg = dec;
     }
-    this.log = compactLogSuffix(this.snapshotIndex, this.log, compactTo);
+    // Never produce a snapshot with empty membership (e.g. a joining node compacting
+    // entries preceding its first configuration entry).
+    if (cfg.oldMembers.length === 0 || (cfg.inJoint && cfg.newMembers.length === 0)) {
+      return { ok: false, ready: { messages: [], committedEntries: [] } };
+    }
+    this.log = compactLogSuffix(this.snapshotIndex, this.log, compactTo) as RaftLogEntry[];
     this.snapshotIndex = compactTo;
     this.snapshotTerm = newSnapTerm;
     this.snapshotData = snapshotData;
@@ -657,6 +762,23 @@ export class RaftNode {
   }
 
   private handleRequestVoteReq(msg: Extract<RaftMessage, { type: "RequestVoteReq" }>): NodeReady {
+    if (this.hasActiveLeaderLease()) {
+      // Raft §6 (Disruptive servers): disregard RequestVote within minimum election
+      // timeout of hearing from a current leader — do not update term or grant vote.
+      return {
+        messages: [
+          {
+            type: "RequestVoteResp",
+            term: this.currentTerm,
+            from: this.id,
+            to: msg.from,
+            granted: false,
+          },
+        ],
+        committedEntries: [],
+      };
+    }
+
     let dirty = false;
     // Snapshot-aware vote check matching `canGrantVote` + `isLogUpToDate`
     const upToDate = isLogUpToDate(
@@ -754,6 +876,7 @@ export class RaftNode {
     // Valid leader in current term
     this.role = "follower";
     this.leaderId = msg.from;
+    this.lastLeaderContactTick = this.tickCount;
     this.resetElectionTimer();
 
     // Handle stale AppendEntries whose prevLogIdx lies before our snapshotIndex
@@ -801,7 +924,7 @@ export class RaftNode {
         };
       }
       const trimmedEntries = msg.entries.slice(skip);
-      const nextLog = mergeLog(this.log, 0, trimmedEntries);
+      const nextLog = mergeLog(this.log, 0, trimmedEntries) as RaftLogEntry[];
       if (nextLog !== this.log) {
         this.log = nextLog;
         this.recomputeConfigFromLog();
@@ -869,7 +992,7 @@ export class RaftNode {
     const localPrev = msg.prevLogIdx - this.snapshotIndex;
     const prevConflict = findFirstConflict(this.log, localPrev, msg.entries);
     if (prevConflict < msg.entries.length) {
-      this.log = mergeLog(this.log, localPrev, msg.entries);
+      this.log = mergeLog(this.log, localPrev, msg.entries) as RaftLogEntry[];
       this.recomputeConfigFromLog();
       dirty = true;
     }
@@ -909,6 +1032,7 @@ export class RaftNode {
     }
 
     this.ensurePeerTracked(msg.from);
+    this.peerContactTick.set(msg.from, this.tickCount);
     const messages: RaftMessage[] = [];
     let dirty = false;
 
@@ -920,10 +1044,18 @@ export class RaftNode {
       if (curNext < nextMatch + 1) {
         this.nextIndex.set(msg.from, nextMatch + 1);
       }
+      const removedTarget = this.catchUpRemovedPeers.get(msg.from);
+      if (removedTarget !== undefined && nextMatch >= removedTarget) {
+        this.catchUpRemovedPeers.delete(msg.from);
+      }
       if (this.autoAdvanceCommit) {
         dirty = this.advanceLeaderCommit(messages);
       }
-      if ((this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() && this.role === "leader") {
+      if (
+        (this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() &&
+        this.role === "leader" &&
+        (this.isVotingMember(msg.from) || this.catchUpRemovedPeers.has(msg.from))
+      ) {
         messages.push(this.buildReplicationMsg(msg.from));
       }
     } else {
@@ -971,9 +1103,16 @@ export class RaftNode {
 
     this.role = "follower";
     this.leaderId = msg.from;
+    this.lastLeaderContactTick = this.tickCount;
     this.resetElectionTimer();
 
-    if (!canAcceptSnapshot(this.currentTerm, msg.term, this.snapshotIndex, this.commitIndex, msg.lastIncludedIndex)) {
+    const hasValidConfig =
+      msg.config.oldMembers.length > 0 &&
+      (!msg.config.inJoint || msg.config.newMembers.length > 0);
+    if (
+      !hasValidConfig ||
+      !canAcceptSnapshot(this.currentTerm, msg.term, this.snapshotIndex, this.commitIndex, msg.lastIncludedIndex)
+    ) {
       return {
         persist: dirty ? this.persistedSnapshot() : undefined,
         messages: [
@@ -982,8 +1121,8 @@ export class RaftNode {
             term: this.currentTerm,
             from: this.id,
             to: msg.from,
-            success: true,
-            matchIdx: Math.max(this.snapshotIndex, this.commitIndex),
+            success: hasValidConfig,
+            matchIdx: hasValidConfig ? Math.max(this.snapshotIndex, this.commitIndex) : 0,
           },
         ],
         committedEntries: [],
@@ -995,7 +1134,7 @@ export class RaftNode {
       this.log,
       msg.lastIncludedIndex,
       msg.lastIncludedTerm,
-    );
+    ) as RaftLogEntry[];
     this.snapshotIndex = msg.lastIncludedIndex;
     this.snapshotTerm = msg.lastIncludedTerm;
     this.snapshotData = msg.data;
@@ -1044,6 +1183,7 @@ export class RaftNode {
       return { messages: [], committedEntries: [] };
     }
     this.ensurePeerTracked(msg.from);
+    this.peerContactTick.set(msg.from, this.tickCount);
     const prevMatch = this.matchIndex.get(msg.from) ?? 0;
     const nextMatch = Math.max(prevMatch, msg.matchIdx);
     this.matchIndex.set(msg.from, nextMatch);
@@ -1051,9 +1191,17 @@ export class RaftNode {
     if (curNext < nextMatch + 1) {
       this.nextIndex.set(msg.from, nextMatch + 1);
     }
+    const removedTarget = this.catchUpRemovedPeers.get(msg.from);
+    if (removedTarget !== undefined && nextMatch >= removedTarget) {
+      this.catchUpRemovedPeers.delete(msg.from);
+    }
     const messages: RaftMessage[] = [];
     const dirty = this.autoAdvanceCommit ? this.advanceLeaderCommit(messages) : false;
-    if ((this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() && this.role === "leader") {
+    if (
+      (this.nextIndex.get(msg.from) ?? 1) <= this.lastLogIndex() &&
+      this.role === "leader" &&
+      (this.isVotingMember(msg.from) || this.catchUpRemovedPeers.has(msg.from))
+    ) {
       messages.push(this.buildReplicationMsg(msg.from));
     }
     return {

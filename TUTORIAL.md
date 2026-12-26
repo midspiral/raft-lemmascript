@@ -192,7 +192,7 @@ Without editing `src/raft.ts`, `lemmascript-quint` removes each `//@ ensures` cl
 [killed] isJointQuorum[0.1]       drop (!inJoint || isQuorum(newVotes)) (25-state counterexample — §6 Split-Brain!)
 ```
 
-Notice what this proves: **if you—or an AI coding agent—accidentally omitted any one of those 18 guards from both the implementation and its contract in `src/raft.ts`, Dafny would still verify the weaker pair with `0 errors`, and `lemmascript-quint` would catch the protocol bug automatically with a concrete multi-node counterexample.**
+Notice what this proves: **some guards are already constrained by explicit Dafny lemmas (for example, removing the `C_new` quorum conjunct from both `isJointQuorum` and its postcondition fails `jointQuorum_intersects_both` in `src/raft.dfy`), while multi-node protocol guards not tied to a separate local Dafny theorem—such as Figure 8's `log[idx - 1].term === currentTerm` in `canCommitIndex`, `canGrantVote`, `canCompactLog`, or `canAcceptSnapshot`—would still verify with `0 errors` in Dafny if omitted from both implementation and contract, and `lemmascript-quint mutate` catches those protocol omissions automatically with concrete multi-node counterexamples.**
 
 ### Step 5: Replay 7,657 Quint steps against the real `RaftNode` code
 
@@ -210,7 +210,7 @@ This runs two `quint-connect` MBT harnesses:
 npm test
 ```
 
-Runs 17 tests covering:
+Runs 23 tests covering:
 - Constructive quorum intersection up to $N = 51$ nodes and 7-node / 250-entry commit calculations.
 - `RaftNode` edge cases: Figure 2 Step 5 commit capping, stale `AppendEntriesResp` `nextIndex` bounds + snapshot repair, non-voting joining startup, removed-leader commit broadcast, and 1-node shrink.
 - Full 3-node → 4-node `FileStorage` (disk `fsync`) lifecycle: leader crash + disk reload, network partition + stale-leader heal, automatic §7 snapshotting + `InstallSnapshot`, and live §6 joint-consensus reconfiguration.

@@ -4,6 +4,12 @@
 
 import type { LogEntry } from "./raft";
 
+export type EntryKind = "command" | "config" | "noop";
+
+export interface RaftLogEntry extends LogEntry {
+  kind?: EntryKind;
+}
+
 export interface ClusterConfig {
   oldMembers: string[];
   newMembers: string[];
@@ -17,7 +23,7 @@ export interface PersistedState {
   snapshotTerm: number;
   snapshotData: string;
   snapshotConfig: ClusterConfig;
-  log: LogEntry[];
+  log: RaftLogEntry[];
 }
 
 export interface RaftStorage {
@@ -37,7 +43,11 @@ export function clonePersistedState(s: PersistedState): PersistedState {
       newMembers: [...s.snapshotConfig.newMembers],
       inJoint: s.snapshotConfig.inJoint,
     },
-    log: s.log.map(e => ({ term: e.term, command: e.command })),
+    log: s.log.map(e =>
+      e.kind !== undefined
+        ? { term: e.term, command: e.command, kind: e.kind }
+        : { term: e.term, command: e.command },
+    ),
   };
 }
 

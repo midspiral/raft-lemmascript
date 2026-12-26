@@ -90,11 +90,11 @@ async function run() {
   console.log(`\n=== raft-lemmascript: Live Multi-Process OS Cluster Demo ===`);
   console.log(`WAL directory: ${workDir}\n`);
 
-  // 1. Boot 3 real OS processes
+  // 1. Boot 3 real OS processes with explicit bootstrap voter set
   console.log("1. Spawning 3 independent Node processes: s1, s2, s3...");
-  startNode(1, [2, 3]);
-  startNode(2, [1, 3]);
-  startNode(3, [1, 2]);
+  startNode(1, [2, 3], ["--initial-members=s1,s2,s3"]);
+  startNode(2, [1, 3], ["--initial-members=s1,s2,s3"]);
+  startNode(3, [1, 2], ["--initial-members=s1,s2,s3"]);
 
   const l1 = await waitUntil(() => findLeader([1, 2, 3]), "initial leader election");
   console.log(`   -> Leader elected: s${l1.idx} (term ${l1.status.term}, PID ${procs.get(l1.idx).pid})`);
@@ -137,7 +137,7 @@ async function run() {
 
   // 5. Restart killed node strictly from its FileStorage WAL file
   console.log(`\n4. Restarting s${killedIdx} as a fresh OS process loading ONLY from ${killedIdx === 1 ? "s1" : `s${killedIdx}`}.raft.json...`);
-  startNode(killedIdx, survivors);
+  startNode(killedIdx, survivors, ["--initial-members=s1,s2,s3"]);
   await waitUntil(async () => {
     const r = await fetchJson(`${clientUrl(killedIdx)}/kv/after_kill`);
     return r?.status === 200 && r.data?.value === "survived-sigkill";

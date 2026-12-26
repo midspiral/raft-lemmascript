@@ -13,9 +13,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { KVStateMachine } from "../src/kv";
+import { KVStateMachine, type StateMachine } from "../src/kv";
 import type { RaftMessage } from "../src/node";
 import { RaftServer } from "../src/server";
 import { FileStorage, MemoryStorage, type PersistedState, type RaftStorage } from "../src/storage";
@@ -600,6 +601,267 @@ test("3-to-5 membership expansion with joining nodes (`join: true`) prevents spl
     );
   } finally {
     await Promise.all([...servers.values()].map(s => s.stop()));
+  }
+});
+
+test("restarting an original node with empty storage preserves bootstrap membership and prevents 3->5 split brain", async () => {
+  const net = new InMemoryNetwork();
+  const bootstrapMembers = ["s1", "s2", "s3"];
+  const stores = new Map<string, MemoryStorage>([
+    ["s1", new MemoryStorage()],
+    ["s2", new MemoryStorage()],
+    ["s3", new MemoryStorage()],
+    ["s4", new MemoryStorage()],
+    ["s5", new MemoryStorage()],
+  ]);
+  const kvs = new Map<string, KVStateMachine>();
+  const servers = new Map<string, RaftServer>();
+
+  function makeNode(id: string, initialMembers: string[]): RaftServer {
+    const kv = new KVStateMachine();
+    kvs.set(id, kv);
+    const srv = new RaftServer({
+      id,
+      initialMembers,
+      storage: stores.get(id)!,
+      transport: new InMemoryTransport(id, net),
+      stateMachine: kv,
+      tickIntervalMs: 12,
+      electionTimeoutMin: 3,
+      electionTimeoutMax: 6,
+      heartbeatInterval: 2,
+    });
+    servers.set(id, srv);
+    return srv;
+  }
+
+  try {
+    const s1 = makeNode("s1", bootstrapMembers);
+    const s2 = makeNode("s2", bootstrapMembers);
+    const s3Initial = makeNode("s3", bootstrapMembers);
+
+    // Crash s3 BEFORE its first save (storage remains empty!)
+    await s3Initial.start();
+    await s3Initial.stop();
+    assert.equal(await stores.get("s3")!.load(), null);
+
+    // Boot s1 + s2 and commit x = "v1"
+    await Promise.all([s1.start(), s2.start()]);
+    await waitUntil(() => findLeader([s1, s2]) !== undefined, "s1+s2 elect leader");
+    const l1 = findLeader([s1, s2])!;
+    assert.equal((await l1.propose(JSON.stringify({ op: "set", key: "x", value: "v1" }))).ok, true);
+
+    // Isolate {s1, s2} from {s3, s4, s5}, spawn joining s4 & s5, and restart s3 with empty storage + preserved bootstrapMembers
+    for (const a of ["s1", "s2"]) {
+      for (const b of ["s3", "s4", "s5"]) {
+        net.block(a, b);
+        net.block(b, a);
+      }
+    }
+    const s4 = makeNode("s4", []);
+    const s5 = makeNode("s5", []);
+    const s3Restarted = makeNode("s3", bootstrapMembers);
+    await Promise.all([s4.start(), s5.start(), s3Restarted.start()]);
+
+    // {s3, s4, s5} MUST NOT elect a leader or commit y at the same term/index!
+    for (let i = 0; i < 20; i++) {
+      assert.equal(findLeader([s3Restarted, s4, s5]), undefined, "restarted s3 + joiners must not split-brain");
+      await new Promise(r => setTimeout(r, 15));
+    }
+
+    // Heal partition -> s3 catches up to x = "v1" cleanly
+    net.heal();
+    await waitUntil(() => kvs.get("s3")!.get("x") === "v1", "s3 catches up to x=v1 after heal");
+  } finally {
+    await Promise.all([...servers.values()].map(s => s.stop()));
+  }
+});
+
+test("removed follower kept alive (both reachable and partitioned-then-healed) does not disrupt new cluster terms", async () => {
+  const net = new InMemoryNetwork();
+  const servers = new Map<string, RaftServer>();
+  const kvs = new Map<string, KVStateMachine>();
+
+  function addNode(id: string, initialMembers: string[]): RaftServer {
+    const kv = new KVStateMachine();
+    kvs.set(id, kv);
+    const srv = new RaftServer({
+      id,
+      initialMembers,
+      storage: new MemoryStorage(),
+      transport: new InMemoryTransport(id, net),
+      stateMachine: kv,
+      tickIntervalMs: 12,
+      electionTimeoutMin: 4,
+      electionTimeoutMax: 7,
+      heartbeatInterval: 2,
+    });
+    servers.set(id, srv);
+    return srv;
+  }
+
+  try {
+    const init = ["s1", "s2", "s3"];
+    const s1 = addNode("s1", init);
+    const s2 = addNode("s2", init);
+    const s3 = addNode("s3", init);
+    const s4 = addNode("s4", []);
+    await Promise.all([s1, s2, s3, s4].map(s => s.start()));
+
+    await waitUntil(() => findLeader([s1, s2, s3]) !== undefined, "initial leader");
+    const l1 = findLeader([s1, s2, s3])!;
+    assert.equal((await l1.propose(JSON.stringify({ op: "set", key: "k0", value: "ok" }))).ok, true);
+
+    // Reconfigure {s1, s2, s3} -> {s2, s3, s4} while keeping removed s1 running!
+    assert.equal((await l1.proposeConfigChange(["s2", "s3", "s4"])).ok, true);
+    await waitUntil(
+      () =>
+        ["s2", "s3", "s4"].every(
+          id => !servers.get(id)!.node.config.inJoint && servers.get(id)!.node.config.oldMembers.join(",") === "s2,s3,s4",
+        ),
+      "C_new committed on {s2, s3, s4}",
+    );
+    await waitUntil(() => findLeader([s2, s3, s4]) !== undefined, "leader in C_new = {s2, s3, s4}");
+
+    // Even if s1 is kept alive AND even if a rogue removed node sends high-term RequestVoteReq
+    // (as if s1 had been partitioned during C_new), the healthy {s2, s3, s4} cluster stays on a stable term!
+    const stableLeader = findLeader([s2, s3, s4])!;
+    const stableTerm = stableLeader.node.currentTerm;
+    // Inject disruptive high-term RequestVoteReq from removed s1 directly into all 3 C_new nodes
+    for (const target of ["s2", "s3", "s4"]) {
+      net.deliver({
+        type: "RequestVoteReq",
+        term: stableTerm + 10,
+        from: "s1",
+        to: target,
+        lastLogIdx: 99,
+        lastLogTerm: stableTerm + 10,
+      });
+    }
+    await new Promise(r => setTimeout(r, 350));
+
+    // Term must NOT have jumped and leader must NOT have been disrupted!
+    for (const s of [s2, s3, s4]) {
+      assert.equal(s.node.currentTerm, stableTerm, `removed s1 must not bump ${s.id}'s term`);
+    }
+    const postWrite = await stableLeader.propose(JSON.stringify({ op: "set", key: "steady", value: "yes" }));
+    assert.equal(postWrite.ok, true);
+    await waitUntil(
+      () => [s2, s3, s4].every(s => kvs.get(s.id)!.get("steady") === "yes"),
+      "all C_new members apply write without disruption",
+    );
+  } finally {
+    await Promise.all([...servers.values()].map(s => s.stop()));
+  }
+});
+
+test("FileStorage directory fsync EIO triggers fail-closed persistence while unsupported EINVAL is tolerated", async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "raft-ls-dirsync-"));
+  const net = new InMemoryNetwork();
+  let dirSyncErrCode: string | null = null;
+
+  const injectedOpen: typeof open = (async (filePath: Parameters<typeof open>[0], flags?: Parameters<typeof open>[1], mode?: Parameters<typeof open>[2]) => {
+    const fh = await open(filePath, flags, mode);
+    if (String(filePath) === path.resolve(workDir) && dirSyncErrCode) {
+      const code = dirSyncErrCode;
+      return new Proxy(fh, {
+        get(target, prop, receiver) {
+          if (prop === "sync") {
+            return async () => {
+              throw Object.assign(new Error(`injected dir sync ${code}`), { code });
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+    }
+    return fh;
+  }) as typeof open;
+
+  const s1 = new RaftServer({
+    id: "s1",
+    initialMembers: ["s1"],
+    storage: new FileStorage(path.join(workDir, "s1.raft.json"), { open: injectedOpen }),
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: new KVStateMachine(),
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    // Unsupported EINVAL on directory fsync is tolerated
+    dirSyncErrCode = "EINVAL";
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "single-node leader with EINVAL dir sync");
+    const okProp = await s1.propose(JSON.stringify({ op: "set", key: "k1", value: "v1" }));
+    assert.equal(okProp.ok, true);
+
+    // Genuine EIO on directory fsync MUST fail closed!
+    dirSyncErrCode = "EIO";
+    const failProp = await s1.propose(JSON.stringify({ op: "set", key: "k2", value: "v2" }), 300);
+    assert.equal(failProp.ok, false, "EIO during directory fsync must reject client propose");
+    assert.equal(s1.isRunning, false, "server must fail closed on directory fsync EIO");
+    assert.ok(s1.lastError?.message.includes("EIO"), `expected EIO in lastError, got ${s1.lastError?.message}`);
+  } finally {
+    await s1.stop();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("custom strict-JSON StateMachine starts cleanly on empty storage and receives reserved-looking application strings verbatim", async () => {
+  const net = new InMemoryNetwork();
+  const applied: string[] = [];
+  let restoreCalls = 0;
+
+  // Strict JSON-based custom StateMachine that throws SyntaxError if passed restore("")!
+  const strictMachine: StateMachine<string> = {
+    apply(command: string) {
+      applied.push(command);
+      return command;
+    },
+    snapshot() {
+      return JSON.stringify({ applied });
+    },
+    restore(data: string) {
+      restoreCalls += 1;
+      const parsed = JSON.parse(data) as { applied: string[] };
+      applied.splice(0, applied.length, ...parsed.applied);
+    },
+  };
+
+  const s1 = new RaftServer<string>({
+    id: "s1",
+    initialMembers: ["s1"],
+    storage: new MemoryStorage(),
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: strictMachine,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    await s1.start();
+    assert.equal(restoreCalls, 0, "fresh startup on empty storage must not call restore('')");
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "custom state machine leader elected");
+
+    const r1 = await s1.propose("__raft_noop__");
+    assert.equal(r1.ok, true);
+    assert.equal(r1.result, "__raft_noop__");
+
+    const cfgLike = '__raft_cfg__:{"oldMembers":["evil"],"newMembers":["evil"],"inJoint":false}';
+    const r2 = await s1.propose(cfgLike);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.result, cfgLike);
+
+    assert.deepEqual(applied, ["__raft_noop__", cfgLike]);
+    assert.deepEqual(s1.node.config.oldMembers, ["s1"]);
+  } finally {
+    await s1.stop();
   }
 });
 
