@@ -12,7 +12,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -133,6 +133,7 @@ test("3-node FileStorage + InMemoryTransport: election, KV replication, leader c
     // ── Phase 3: Network partition — isolate current leader, verify minority cannot commit, heal ──
     const allThree = ["s1", "s2", "s3"].map(id => servers.get(id)!);
     const isolatedLeader = findLeader(allThree)!;
+    const oldTerm = isolatedLeader.node.currentTerm;
     const majority = allThree.filter(s => s.id !== isolatedLeader.id);
     net.isolate(isolatedLeader.id);
 
@@ -143,11 +144,11 @@ test("3-node FileStorage + InMemoryTransport: election, KV replication, leader c
     );
     assert.equal(staleProp.ok, false);
 
-    // Majority elects new leader & commits
+    // Majority elects new leader & commits (note: isolatedLeader may step down via CheckQuorum and bump its own isolated term)
     await waitUntil(
       () => {
         const l = findLeader(majority);
-        return l !== undefined && l.node.currentTerm > isolatedLeader.node.currentTerm;
+        return l !== undefined && l.node.currentTerm > oldTerm;
       },
       "majority elects new leader during partition",
     );
@@ -862,6 +863,156 @@ test("custom strict-JSON StateMachine starts cleanly on empty storage and receiv
     assert.deepEqual(s1.node.config.oldMembers, ["s1"]);
   } finally {
     await s1.stop();
+  }
+});
+
+test("legacy unversioned WAL on disk is rejected by FileStorage.load() and RaftServer.start()", async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "raft-ls-legacy-wal-"));
+  const walPath = path.join(workDir, "s1.json");
+  const legacyPayload = {
+    currentTerm: 2,
+    votedFor: "s1",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: { oldMembers: ["s1", "s2", "s3"], newMembers: ["s1", "s2", "s3"], inJoint: false },
+    log: [
+      { term: 1, command: "__raft_noop__" },
+      { term: 1, command: '__raft_cfg__:{"oldMembers":["s1","s2","s3"],"newMembers":["s2","s3","s4"],"inJoint":true}' },
+      { term: 2, command: JSON.stringify({ op: "set", key: "k", value: "v" }) },
+    ],
+  };
+  writeFileSync(walPath, JSON.stringify(legacyPayload) + "\n", "utf8");
+
+  const storage = new FileStorage(walPath);
+  const net = new InMemoryNetwork();
+  const s1 = new RaftServer({
+    id: "s1",
+    initialMembers: ["s1", "s2", "s3"],
+    storage,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: new KVStateMachine(),
+  });
+
+  try {
+    await assert.rejects(() => storage.load(), /Unsupported Raft WAL formatVersion/);
+    await assert.rejects(() => s1.start(), /Unsupported Raft WAL formatVersion/);
+    assert.equal(s1.isRunning, false);
+  } finally {
+    await s1.stop();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("in-place RaftServer stop/start without snapshots does not duplicate custom state-machine effects (no reset() method)", async () => {
+  const net = new InMemoryNetwork();
+  const storage = new MemoryStorage();
+  let count = 0;
+
+  // Custom non-idempotent counter state machine with strict JSON restore and NO optional reset() method.
+  const counterMachine: StateMachine<number> = {
+    apply(command: string) {
+      if (command === "inc") count += 1;
+      return count;
+    },
+    snapshot() {
+      return JSON.stringify({ count });
+    },
+    restore(data: string) {
+      const parsed = JSON.parse(data) as { count: number };
+      count = parsed.count;
+    },
+  };
+
+  const s1 = new RaftServer<number>({
+    id: "s1",
+    initialMembers: ["s1"],
+    storage,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: counterMachine,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+    snapshotThreshold: 0,
+  });
+
+  try {
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "counter leader elected");
+    const r1 = await s1.propose("inc");
+    assert.equal(r1.ok, true);
+    assert.equal(count, 1);
+
+    // In-place restart cycle 1 (no snapshot): replay must reset via initial snapshot and keep count === 1
+    await s1.stop();
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader" && s1.node.lastApplied >= r1.index!, "restarted leader replays log");
+    assert.equal(count, 1, "in-place restart must not duplicate prior committed increments");
+
+    // In-place restart cycle 2 + second write: count must advance cleanly from 1 -> 2
+    await s1.stop();
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader" && s1.node.lastApplied >= r1.index!, "second restart replays log");
+    assert.equal(count, 1);
+
+    const r2 = await s1.propose("inc");
+    assert.equal(r2.ok, true);
+    assert.equal(count, 2);
+  } finally {
+    await s1.stop();
+  }
+});
+
+test("asymmetric partition (A->B one-way, B<->C symmetric) recovers via leader CheckQuorum and elects new leader in {B,C}", async () => {
+  const net = new InMemoryNetwork();
+  const kvs = new Map<string, KVStateMachine>();
+  const servers: RaftServer[] = [];
+
+  for (const id of ["s1", "s2", "s3"]) {
+    const kv = new KVStateMachine();
+    kvs.set(id, kv);
+    servers.push(
+      new RaftServer({
+        id,
+        initialMembers: ["s1", "s2", "s3"],
+        storage: new MemoryStorage(),
+        transport: new InMemoryTransport(id, net),
+        stateMachine: kv,
+        tickIntervalMs: 12,
+        electionTimeoutMin: 4,
+        electionTimeoutMax: 7,
+        heartbeatInterval: 2,
+      }),
+    );
+  }
+
+  try {
+    await Promise.all(servers.map(s => s.start()));
+    await waitUntil(() => findLeader(servers) !== undefined, "initial 3-node leader");
+    const oldLeader = findLeader(servers)!;
+    const others = servers.filter(s => s.id !== oldLeader.id);
+    const [b, c] = others;
+
+    // Asymmetric partition: oldLeader -> b still flows (heartbeats keep arriving at b!),
+    // while b -> oldLeader and oldLeader <-> c are blocked. b <-> c remains healthy.
+    net.block(b.id, oldLeader.id);
+    net.block(oldLeader.id, c.id);
+    net.block(c.id, oldLeader.id);
+
+    await waitUntil(
+      () => oldLeader.node.role !== "leader" && findLeader([b, c]) !== undefined,
+      "oldLeader steps down via CheckQuorum and {b,c} elects a new leader",
+    );
+    const newLeader = findLeader([b, c])!;
+    const res = await newLeader.propose(JSON.stringify({ op: "set", key: "recovered", value: "yes" }));
+    assert.equal(res.ok, true);
+    await waitUntil(
+      () => kvs.get(b.id)!.get("recovered") === "yes" && kvs.get(c.id)!.get("recovered") === "yes",
+      "{b,c} commits and applies write after asymmetric partition recovery",
+    );
+  } finally {
+    await Promise.all(servers.map(s => s.stop()));
   }
 });
 

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import {
-  clonePersistedState,
+  validatePersistedState,
   type PersistedState,
   type RaftStorage,
 } from "./storage-memory";
@@ -47,8 +47,8 @@ export class FileStorage implements RaftStorage {
   async load(): Promise<PersistedState | null> {
     if (!existsSync(this.filePath)) return null;
     const raw = readFileSync(this.filePath, "utf8");
-    const parsed = JSON.parse(raw) as PersistedState;
-    return clonePersistedState(parsed);
+    const parsed: unknown = JSON.parse(raw);
+    return validatePersistedState(parsed);
   }
 
   async save(state: PersistedState): Promise<void> {

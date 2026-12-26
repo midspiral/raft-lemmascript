@@ -36,7 +36,9 @@ import {
   type Role,
 } from "./raft";
 import {
+  WAL_FORMAT_VERSION,
   clonePersistedState,
+  validatePersistedState,
   type ClusterConfig,
   type EntryKind,
   type PersistedState,
@@ -181,9 +183,7 @@ export function decodeEntryConfig(entry: RaftLogEntry): ClusterConfig | null {
 }
 
 function cloneEntry(e: RaftLogEntry): RaftLogEntry {
-  return e.kind !== undefined
-    ? { term: e.term, command: e.command, kind: e.kind }
-    : { term: e.term, command: e.command };
+  return { term: e.term, command: e.command, kind: entryKind(e) };
 }
 
 function uniqueSorted(ids: string[]): string[] {
@@ -228,6 +228,7 @@ export class RaftNode {
   // Logical tick counters
   private tickCount = 0;
   private lastLeaderContactTick = -1;
+  private quorumGraceUntilTick = 0;
   private electionElapsed = 0;
   private electionTimeout = 10;
   private heartbeatElapsed = 0;
@@ -250,7 +251,7 @@ export class RaftNode {
     this.config = { ...this.snapshotConfig, oldMembers: [...initialMembers], newMembers: [...initialMembers] };
 
     if (options.persisted) {
-      const p = clonePersistedState(options.persisted);
+      const p = validatePersistedState(options.persisted);
       this.currentTerm = p.currentTerm;
       this.votedFor = p.votedFor;
       this.snapshotIndex = p.snapshotIndex;
@@ -314,13 +315,14 @@ export class RaftNode {
 
   persistedSnapshot(): PersistedState {
     return clonePersistedState({
+      formatVersion: WAL_FORMAT_VERSION,
       currentTerm: this.currentTerm,
       votedFor: this.votedFor,
       snapshotIndex: this.snapshotIndex,
       snapshotTerm: this.snapshotTerm,
       snapshotData: this.snapshotData,
       snapshotConfig: this.snapshotConfig,
-      log: this.log,
+      log: this.log.map(cloneEntry),
     });
   }
 
@@ -348,11 +350,59 @@ export class RaftNode {
     this.role = "follower";
     this.leaderId = null;
     this.lastLeaderContactTick = -1;
+    this.quorumGraceUntilTick = 0;
     this.votesGranted.clear();
     this.nextIndex.clear();
     this.matchIndex.clear();
     this.catchUpRemovedPeers.clear();
     this.peerContactTick.clear();
+  }
+
+  private stepDownToFollower(): void {
+    this.role = "follower";
+    this.leaderId = null;
+    this.lastLeaderContactTick = -1;
+    this.quorumGraceUntilTick = 0;
+    this.votesGranted.clear();
+    this.nextIndex.clear();
+    this.matchIndex.clear();
+    this.catchUpRemovedPeers.clear();
+    this.peerContactTick.clear();
+    this.resetElectionTimer();
+  }
+
+  private quorumCheckWindow(): number {
+    return Math.max(this.electionTimeoutMax, this.heartbeatInterval * 2);
+  }
+
+  private hasQuorumContact(windowTicks: number): boolean {
+    if (this.config.oldMembers.length === 0) return false;
+    if (this.config.inJoint && this.config.newMembers.length === 0) return false;
+    let oldFresh = 0;
+    for (const m of this.config.oldMembers) {
+      if (m === this.id) {
+        oldFresh += 1;
+      } else {
+        const t = this.peerContactTick.get(m);
+        if (t !== undefined && this.tickCount - t < windowTicks) oldFresh += 1;
+      }
+    }
+    let newFresh = 0;
+    for (const m of this.config.newMembers) {
+      if (m === this.id) {
+        newFresh += 1;
+      } else {
+        const t = this.peerContactTick.get(m);
+        if (t !== undefined && this.tickCount - t < windowTicks) newFresh += 1;
+      }
+    }
+    return isJointQuorum(
+      oldFresh,
+      this.config.oldMembers.length,
+      newFresh,
+      this.config.newMembers.length,
+      this.config.inJoint,
+    );
   }
 
   private initLeaderState(): boolean {
@@ -381,6 +431,7 @@ export class RaftNode {
       this.peerContactTick.set(voter, this.tickCount);
     }
     this.peerContactTick.set(this.id, this.tickCount);
+    this.quorumGraceUntilTick = this.tickCount + this.quorumCheckWindow();
     return dirty;
   }
 
@@ -439,40 +490,14 @@ export class RaftNode {
   }
 
   /**
-   * Raft §6 (Disruptive servers): true while this node has heard from a current
-   * leader (or, as leader, from a quorum of its current configuration) within
-   * `electionTimeoutMin` logical ticks. Inactive when `tick()` has never been called.
+   * Raft §6 (Disruptive servers + CheckQuorum): true while this node has heard
+   * from a current leader (or, as leader, from a quorum of its current
+   * configuration) within its check window. Inactive when `tick()` has never been called.
    */
   private hasActiveLeaderLease(): boolean {
     if (this.tickCount === 0) return false;
     if (this.role === "leader") {
-      if (this.config.oldMembers.length === 0) return false;
-      if (this.config.inJoint && this.config.newMembers.length === 0) return false;
-      let oldFresh = 0;
-      for (const m of this.config.oldMembers) {
-        if (m === this.id) {
-          oldFresh += 1;
-        } else {
-          const t = this.peerContactTick.get(m);
-          if (t !== undefined && this.tickCount - t < this.electionTimeoutMin) oldFresh += 1;
-        }
-      }
-      let newFresh = 0;
-      for (const m of this.config.newMembers) {
-        if (m === this.id) {
-          newFresh += 1;
-        } else {
-          const t = this.peerContactTick.get(m);
-          if (t !== undefined && this.tickCount - t < this.electionTimeoutMin) newFresh += 1;
-        }
-      }
-      return isJointQuorum(
-        oldFresh,
-        this.config.oldMembers.length,
-        newFresh,
-        this.config.newMembers.length,
-        this.config.inJoint,
-      );
+      return this.hasQuorumContact(this.quorumCheckWindow());
     }
     return (
       this.role === "follower" &&
@@ -559,12 +584,7 @@ export class RaftNode {
         // Notify C_new members of the committed C_new index before stepping down.
         messages.push(...this.broadcastAppendEntries());
         // Raft §6: Leader not in C_new steps down once C_new is committed.
-        this.role = "follower";
-        this.leaderId = null;
-        this.nextIndex.clear();
-        this.matchIndex.clear();
-        this.catchUpRemovedPeers.clear();
-        this.peerContactTick.clear();
+        this.stepDownToFollower();
         return persistedDirty;
       }
       messages.push(...this.broadcastAppendEntries());
@@ -576,6 +596,13 @@ export class RaftNode {
   tick(): NodeReady {
     this.tickCount += 1;
     if (this.role === "leader") {
+      const checkWindow = this.quorumCheckWindow();
+      if (this.tickCount >= this.quorumGraceUntilTick && !this.hasQuorumContact(checkWindow)) {
+        // Raft §6 CheckQuorum: a leader without quorum contact must step down so
+        // it stops sending heartbeats and renewing followers' leader leases.
+        this.stepDownToFollower();
+        return { messages: [], committedEntries: [] };
+      }
       this.heartbeatElapsed += 1;
       if (this.heartbeatElapsed >= this.heartbeatInterval) {
         this.heartbeatElapsed = 0;
@@ -695,6 +722,7 @@ export class RaftNode {
     this.recomputeConfigFromLog();
     this.matchIndex.set(this.id, this.lastLogIndex());
     for (const m of this.allConfigMembers()) this.ensurePeerTracked(m);
+    this.quorumGraceUntilTick = Math.max(this.quorumGraceUntilTick, this.tickCount + this.quorumCheckWindow());
     const messages = this.broadcastAppendEntries();
     if (this.autoAdvanceCommit) {
       this.advanceLeaderCommit(messages);
@@ -923,7 +951,7 @@ export class RaftNode {
           committedEntries: [],
         };
       }
-      const trimmedEntries = msg.entries.slice(skip);
+      const trimmedEntries = msg.entries.slice(skip).map(cloneEntry);
       const nextLog = mergeLog(this.log, 0, trimmedEntries) as RaftLogEntry[];
       if (nextLog !== this.log) {
         this.log = nextLog;
@@ -990,9 +1018,10 @@ export class RaftNode {
     }
 
     const localPrev = msg.prevLogIdx - this.snapshotIndex;
-    const prevConflict = findFirstConflict(this.log, localPrev, msg.entries);
-    if (prevConflict < msg.entries.length) {
-      this.log = mergeLog(this.log, localPrev, msg.entries) as RaftLogEntry[];
+    const normalizedEntries = msg.entries.map(cloneEntry);
+    const prevConflict = findFirstConflict(this.log, localPrev, normalizedEntries);
+    if (prevConflict < normalizedEntries.length) {
+      this.log = mergeLog(this.log, localPrev, normalizedEntries) as RaftLogEntry[];
       this.recomputeConfigFromLog();
       dirty = true;
     }

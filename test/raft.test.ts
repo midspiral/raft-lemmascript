@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RaftCluster } from "../src/cluster";
-import { entryKind, RaftNode } from "../src/node";
+import { entryKind, RaftNode, type RaftMessage } from "../src/node";
+import { WAL_FORMAT_VERSION, type PersistedState } from "../src/storage";
 import {
   computeCommitIndex,
   countVotes,
@@ -402,4 +403,197 @@ test("RaftNode §5+§6: application commands matching legacy internal prefixes n
   assert.equal(spoofCfg.ready.committedEntries.length, 1);
   assert.equal(spoofCfg.ready.committedEntries[0].kind, "command");
   assert.deepEqual(s1.config.oldMembers, ["s1"], "spoofed config string must not alter membership");
+});
+
+test("RaftNode WAL safety: rejects unversioned legacy WALs and untagged entries; round-trips v2 WALs", () => {
+  const legacyWal = {
+    currentTerm: 2,
+    votedFor: "s1",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: { oldMembers: ["s1", "s2", "s3"], newMembers: ["s1", "s2", "s3"], inJoint: false },
+    log: [
+      { term: 1, command: "__raft_noop__" },
+      { term: 1, command: '__raft_cfg__:{"oldMembers":["s1","s2","s3"],"newMembers":["s2","s3","s4"],"inJoint":true}' },
+    ],
+  };
+
+  assert.throws(
+    () => new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], persisted: legacyWal as unknown as PersistedState }),
+    /Unsupported Raft WAL formatVersion/,
+  );
+
+  const missingKindWal = {
+    formatVersion: WAL_FORMAT_VERSION,
+    currentTerm: 1,
+    votedFor: "s1",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: { oldMembers: ["s1"], newMembers: ["s1"], inJoint: false },
+    log: [{ term: 1, command: "untagged" }],
+  };
+  assert.throws(
+    () => new RaftNode({ id: "s1", initialMembers: ["s1"], persisted: missingKindWal as unknown as PersistedState }),
+    /missing or invalid entry kind/,
+  );
+
+  // Valid v2 WAL round-trip preserves explicit entry kinds (including reserved-looking application strings)
+  const s1 = new RaftNode({ id: "s1", initialMembers: ["s1"] });
+  s1.startElection();
+  s1.propose("__raft_noop__");
+  s1.propose('__raft_cfg__:{"oldMembers":["evil"],"newMembers":["evil"],"inJoint":false}');
+  const snap = s1.persistedSnapshot();
+  assert.equal(snap.formatVersion, WAL_FORMAT_VERSION);
+  assert.deepEqual(
+    snap.log.map(e => e.kind),
+    ["noop", "command", "command"],
+  );
+  const reloaded = new RaftNode({ id: "s1", initialMembers: ["s1"], persisted: snap });
+  assert.deepEqual(reloaded.config.oldMembers, ["s1"]);
+  assert.equal(reloaded.log.length, 3);
+  assert.equal(entryKind(reloaded.log[0]), "noop");
+  assert.equal(entryKind(reloaded.log[1]), "command");
+  assert.equal(entryKind(reloaded.log[2]), "command");
+});
+
+test("RaftNode §6 CheckQuorum: leader without quorum steps down so asymmetric (A->B, B<->C) and symmetric 5-node majorities elect cleanly", () => {
+  function runFilteredSimulation(
+    ids: string[],
+    canDeliver: (from: string, to: string) => boolean,
+    rngSeeds: number[],
+    maxTicks: number,
+  ): { nodes: Map<string, RaftNode>; rejectedVotes: number } {
+    const nodes = new Map<string, RaftNode>();
+    ids.forEach((id, i) => {
+      let state = rngSeeds[i];
+      const rng = () => {
+        state = (state * 1664525 + 1013904223) >>> 0;
+        return state / 0x100000000;
+      };
+      nodes.set(
+        id,
+        new RaftNode({
+          id,
+          initialMembers: ids,
+          electionTimeoutMin: 6,
+          electionTimeoutMax: 12,
+          heartbeatInterval: 2,
+          rng,
+        }),
+      );
+    });
+
+    // Elect node A in term 1 on a fully connected network first.
+    const deliverAll = (queue: RaftMessage[], filter?: (from: string, to: string) => boolean) => {
+      let rejected = 0;
+      while (queue.length > 0) {
+        const msg = queue.shift()!;
+        if (filter && !filter(msg.from, msg.to)) continue;
+        const ready = nodes.get(msg.to)!.stepMessage(msg);
+        if (msg.type === "RequestVoteReq" && ready.messages[0]?.type === "RequestVoteResp" && !ready.messages[0].granted) {
+          rejected += 1;
+        }
+        queue.push(...ready.messages);
+      }
+      return rejected;
+    };
+
+    const initQ = [...nodes.get("A")!.startElection().messages];
+    deliverAll(initQ);
+    assert.equal(nodes.get("A")!.role, "leader");
+    assert.equal(nodes.get("A")!.currentTerm, 1);
+
+    // Run under partition filter
+    let rejectedVotes = 0;
+    for (let tick = 0; tick < maxTicks; tick++) {
+      const q: RaftMessage[] = [];
+      for (const n of nodes.values()) {
+        q.push(...n.tick().messages);
+      }
+      rejectedVotes += deliverAll(q, canDeliver);
+    }
+    return { nodes, rejectedVotes };
+  }
+
+  // Case 1: 3-node asymmetric partition (A->B one-way, B<->C symmetric)
+  const asym = runFilteredSimulation(
+    ["A", "B", "C"],
+    (from, to) => (from === "A" && to === "B") || (from === "B" && to === "C") || (from === "C" && to === "B"),
+    [11, 29, 47],
+    100,
+  );
+  assert.notEqual(asym.nodes.get("A")!.role, "leader", "minority leader A must step down via CheckQuorum");
+  const asymLeaders = ["B", "C"].filter(id => asym.nodes.get(id)!.role === "leader");
+  assert.equal(asymLeaders.length, 1, "connected majority {B, C} must elect a new leader");
+  assert.ok(asym.nodes.get(asymLeaders[0])!.currentTerm >= 2);
+
+  // Case 2: 5-node symmetric partial partition (A<->B, B<->C<->D; A isolated from C,D,E; E isolated)
+  const symEdges = new Set(["A:B", "B:A", "B:C", "C:B", "B:D", "D:B", "C:D", "D:C"]);
+  const sym = runFilteredSimulation(
+    ["A", "B", "C", "D", "E"],
+    (from, to) => symEdges.has(`${from}:${to}`),
+    [13, 31, 53, 71, 97],
+    140,
+  );
+  assert.notEqual(sym.nodes.get("A")!.role, "leader", "5-node minority leader A (only A<->B) must step down via CheckQuorum");
+  const symLeaders = ["B", "C", "D"].filter(id => sym.nodes.get(id)!.role === "leader");
+  assert.equal(symLeaders.length, 1, "connected 3-of-5 majority {B, C, D} must elect a new leader");
+  const newLeader = sym.nodes.get(symLeaders[0])!;
+  assert.ok(newLeader.currentTerm >= 2);
+  // Verify the newly elected majority leader can commit a client command cleanly.
+  const prop = newLeader.propose("after-partition");
+  assert.equal(prop.ok, true);
+  const q: RaftMessage[] = [...prop.ready.messages];
+  while (q.length > 0) {
+    const m = q.shift()!;
+    if (!symEdges.has(`${m.from}:${m.to}`)) continue;
+    q.push(...sym.nodes.get(m.to)!.stepMessage(m).messages);
+  }
+  assert.equal(newLeader.commitIndex, prop.index, "{B, C, D} leader must commit new writes after CheckQuorum failover");
+});
+
+test("mutation CI gate (scripts/mutate.mjs) enforces killed clauses and fails on regressions or new errors", async () => {
+  const mutateUrl = new URL("../scripts/mutate.mjs", import.meta.url).href;
+  const { MUTATION_SUITES, verifyMutationReport } = (await import(mutateUrl)) as {
+    MUTATION_SUITES: Record<string, { expected: { killed: string[]; allowedSurvived: string[]; allowedEmitError: string[]; allowedTypecheckError: string[] } }>;
+    verifyMutationReport: (suiteName: string, report: unknown, expected: unknown) => string[];
+  };
+
+  const membership = MUTATION_SUITES.membership;
+  const makeGoodReport = () => ({
+    baselineOk: true,
+    summary: { total: 5, killed: 4, survived: 1, emitError: 0, typecheckError: 0, runtimeError: 0 },
+    results: [
+      ...membership.expected.killed.map(label => ({ clauseLabel: label, status: "killed" })),
+      ...membership.expected.allowedSurvived.map(label => ({ clauseLabel: label, status: "survived" })),
+    ],
+  });
+
+  assert.deepEqual(verifyMutationReport("membership", makeGoodReport(), membership.expected), []);
+
+  // Previously killed mutant now survives -> MUST fail
+  const regressed = makeGoodReport();
+  regressed.results[0].status = "survived";
+  const regressedFails = verifyMutationReport("membership", regressed, membership.expected);
+  assert.ok(regressedFails.some(m => m.includes("previously killed clause") && m.includes("isJointQuorum[0.0]")));
+
+  // New runtime-error -> MUST fail
+  const withRuntimeErr = makeGoodReport();
+  withRuntimeErr.results.push({ clauseLabel: "extra[0]", status: "runtime-error" });
+  const rtFails = verifyMutationReport("membership", withRuntimeErr, membership.expected);
+  assert.ok(rtFails.some(m => m.includes("runtime-error")));
+
+  // New unexpected typecheck-error -> MUST fail
+  const withTcErr = makeGoodReport();
+  withTcErr.results[1].status = "typecheck-error";
+  const tcFails = verifyMutationReport("membership", withTcErr, membership.expected);
+  assert.ok(tcFails.some(m => m.includes("typecheck-error")));
+
+  // Missing expected clause -> MUST fail
+  const missingClause = makeGoodReport();
+  missingClause.results.shift();
+  const missingFails = verifyMutationReport("membership", missingClause, membership.expected);
+  assert.ok(missingFails.some(m => m.includes("missing from mutation report")));
 });

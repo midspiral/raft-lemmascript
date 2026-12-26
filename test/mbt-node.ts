@@ -42,6 +42,7 @@ const NODE_IDS = ["s1", "s2", "s3"];
 
 type RVReqMsg = Extract<RaftMessage, { type: "RequestVoteReq" }>;
 type RVRespMsg = Extract<RaftMessage, { type: "RequestVoteResp" }>;
+type AEReqMsg = Extract<RaftMessage, { type: "AppendEntriesReq" }>;
 type AERespMsg = Extract<RaftMessage, { type: "AppendEntriesResp" }>;
 
 function getVar(s: Record<string, unknown>, name: string): unknown {
@@ -62,6 +63,57 @@ function rvRespKey(term: number, from: string, to: string, granted: boolean): st
 
 function aeRespKey(term: number, from: string, to: string, success: boolean, matchIdx: number): string {
   return `${term}:${from}:${to}:${success}:${matchIdx}`;
+}
+
+function aeReqKey(term: number, from: string, to: string, prevLogIdx: number, leaderCommit: number): string {
+  return `${term}:${from}:${to}:${prevLogIdx}:${leaderCommit}`;
+}
+
+function assertValidOutgoingAppendEntries(
+  leader: RaftNode,
+  msg: RaftMessage,
+  expectedPeer?: string,
+): AEReqMsg {
+  assert.equal(msg.type, "AppendEntriesReq");
+  assert.equal(msg.from, leader.id);
+  assert.equal(msg.term, leader.currentTerm);
+  assert.equal(msg.leaderCommit, leader.commitIndex);
+  assert.notEqual(msg.to, leader.id);
+  if (expectedPeer !== undefined) {
+    assert.equal(msg.to, expectedPeer);
+  }
+  const nextIdx = leader.nextIndex.get(msg.to);
+  assert.ok(nextIdx !== undefined, `leader ${leader.id} missing nextIndex for ${msg.to}`);
+  const expectedPrevIdx = nextIdx - 1;
+  assert.equal(
+    msg.prevLogIdx,
+    expectedPrevIdx,
+    `AppendEntriesReq prevLogIdx mismatch for ${leader.id}->${msg.to}`,
+  );
+  assert.equal(
+    msg.prevLogTerm,
+    leader.termAt(expectedPrevIdx),
+    `AppendEntriesReq prevLogTerm mismatch for ${leader.id}->${msg.to}`,
+  );
+  const expectedSuffix = leader.log.slice(expectedPrevIdx - leader.snapshotIndex);
+  assert.equal(
+    msg.entries.length,
+    expectedSuffix.length,
+    `AppendEntriesReq entries.length mismatch for ${leader.id}->${msg.to}: expected ${expectedSuffix.length}, got ${msg.entries.length}`,
+  );
+  for (let i = 0; i < expectedSuffix.length; i++) {
+    assert.equal(
+      msg.entries[i].term,
+      expectedSuffix[i].term,
+      `AppendEntriesReq entry[${i}].term mismatch for ${leader.id}->${msg.to}`,
+    );
+    assert.equal(
+      msg.entries[i].command,
+      expectedSuffix[i].command,
+      `AppendEntriesReq entry[${i}].command mismatch for ${leader.id}->${msg.to}`,
+    );
+  }
+  return msg;
 }
 
 function projectState(
@@ -146,6 +198,8 @@ const stats = {
   rvReqsSent: 0,
   rvRespsSent: 0,
   aeReqsSent: 0,
+  aeReqEntriesVerified: 0,
+  aeReqMatchedDeliveries: 0,
   aeRespsSent: 0,
   aeRespSuccess: 0,
   aeRespReject: 0,
@@ -180,7 +234,22 @@ const report = await runQuintMBT({
     // Strictly populated from actual `RaftNode` emitted `ready.messages` — zero synthetic reconstruction!
     const emittedRVReqs = new Map<string, RVReqMsg>();
     const emittedRVResps = new Map<string, RVRespMsg>();
+    const emittedAEReqs = new Map<string, AEReqMsg>();
     const emittedAEResps = new Map<string, AERespMsg>();
+
+    function recordValidLeaderBroadcast(leader: RaftNode, messages: RaftMessage[], context: string) {
+      const peers = NODE_IDS.filter(p => p !== leader.id).sort();
+      assert.equal(messages.length, peers.length, `${context}: leader ${leader.id} must broadcast AppendEntriesReq to all peers`);
+      const seenPeers: string[] = [];
+      for (const m of messages) {
+        const ae = assertValidOutgoingAppendEntries(leader, m);
+        seenPeers.push(ae.to);
+        emittedAEReqs.set(aeReqKey(ae.term, ae.from, ae.to, ae.prevLogIdx, ae.leaderCommit), ae);
+        stats.aeReqsSent += 1;
+        stats.aeReqEntriesVerified += ae.entries.length;
+      }
+      assert.deepEqual(seenPeers.sort(), peers, `${context}: broadcast target mismatch on ${leader.id}`);
+    }
 
     function makeNode(id: string, persisted?: import("../src/storage").PersistedState | null): RaftNode {
       return new RaftNode({
@@ -198,6 +267,7 @@ const report = await runQuintMBT({
       stores.clear();
       emittedRVReqs.clear();
       emittedRVResps.clear();
+      emittedAEReqs.clear();
       emittedAEResps.clear();
       for (const id of NODE_IDS) {
         nodes.set(id, makeNode(id));
@@ -290,17 +360,15 @@ const report = await runQuintMBT({
             const ready = target.stepMessage(msg);
             if (prevRole !== "leader" && target.role === "leader") {
               const peers = NODE_IDS.filter(p => p !== msg.to);
-              assert.equal(ready.messages.length, peers.length, `new leader ${msg.to} must broadcast initial AppendEntries`);
-              for (const m of ready.messages) {
-                assert.equal(m.type, "AppendEntriesReq");
-                assert.equal(m.term, target.currentTerm);
-                assert.equal(m.prevLogIdx, target.lastLogIndex());
-                assert.equal(m.entries.length, 0);
-                stats.aeReqsSent += 1;
-              }
               for (const peer of peers) {
                 assert.equal(target.nextIndex.get(peer), target.lastLogIndex() + 1);
                 assert.equal(target.matchIndex.get(peer), 0);
+              }
+              recordValidLeaderBroadcast(target, ready.messages, "deliverVoteResponse");
+              for (const m of ready.messages) {
+                assert.equal(m.type, "AppendEntriesReq");
+                assert.equal(m.prevLogIdx, target.lastLogIndex());
+                assert.equal(m.entries.length, 0);
               }
             }
             await persistIfNeeded(msg.to, ready);
@@ -314,12 +382,7 @@ const report = await runQuintMBT({
             const res = n.propose(cmd);
             assert.equal(res.ok, true);
             assert.ok(res.ready.persist, `clientRequest on ${id} must persist appended entry`);
-            assert.equal(res.ready.messages.length, NODE_IDS.length - 1);
-            for (const m of res.ready.messages) {
-              assert.equal(m.type, "AppendEntriesReq");
-              assert.equal(m.term, n.currentTerm);
-              stats.aeReqsSent += 1;
-            }
+            recordValidLeaderBroadcast(n, res.ready.messages, "clientRequest");
             await persistIfNeeded(id, res.ready);
             break;
           }
@@ -341,7 +404,7 @@ const report = await runQuintMBT({
               term: toNum(e.term),
               command: String(e.command),
             }));
-            const msg: RaftMessage = {
+            const msg: AEReqMsg = {
               type: "AppendEntriesReq",
               term: toNum(raw.term),
               from: String(raw.from),
@@ -351,6 +414,18 @@ const report = await runQuintMBT({
               entries,
               leaderCommit: toNum(raw.leaderCommit),
             };
+            // When RaftNode itself emitted a request at the exact same coordinates, verify payload equality too.
+            const emitted = emittedAEReqs.get(
+              aeReqKey(msg.term, msg.from, msg.to, msg.prevLogIdx, msg.leaderCommit),
+            );
+            if (emitted && emitted.entries.length === msg.entries.length) {
+              assert.equal(emitted.prevLogTerm, msg.prevLogTerm);
+              for (let i = 0; i < msg.entries.length; i++) {
+                assert.equal(emitted.entries[i].term, msg.entries[i].term);
+                assert.equal(emitted.entries[i].command, msg.entries[i].command);
+              }
+              stats.aeReqMatchedDeliveries += 1;
+            }
             const target = nodes.get(msg.to)!;
             const prevTerm = target.currentTerm;
             const prevLogLen = target.log.length;
@@ -408,10 +483,13 @@ const report = await runQuintMBT({
                 assert.ok(curNext >= curMatch + 1, `nextIndex must stay >= matchIndex + 1`);
                 if (curNext <= target.lastLogIndex()) {
                   assert.equal(ready.messages.length, 1);
-                  const followUp = ready.messages[0];
-                  assert.equal(followUp.type, "AppendEntriesReq");
-                  assert.equal(followUp.to, from);
-                  assert.equal(followUp.prevLogIdx, curNext - 1);
+                  const followUp = assertValidOutgoingAppendEntries(target, ready.messages[0], from);
+                  emittedAEReqs.set(
+                    aeReqKey(followUp.term, followUp.from, followUp.to, followUp.prevLogIdx, followUp.leaderCommit),
+                    followUp,
+                  );
+                  stats.aeReqsSent += 1;
+                  stats.aeReqEntriesVerified += followUp.entries.length;
                   stats.aeRespRetrySent += 1;
                 }
               } else {
@@ -422,10 +500,13 @@ const report = await runQuintMBT({
                 if (curNext < prevNext) {
                   stats.aeRespBacktracked += 1;
                   assert.equal(ready.messages.length, 1, `backtracked rejection must emit retry AppendEntriesReq`);
-                  const retry = ready.messages[0];
-                  assert.equal(retry.type, "AppendEntriesReq");
-                  assert.equal(retry.to, from);
-                  assert.equal(retry.prevLogIdx, curNext - 1);
+                  const retry = assertValidOutgoingAppendEntries(target, ready.messages[0], from);
+                  emittedAEReqs.set(
+                    aeReqKey(retry.term, retry.from, retry.to, retry.prevLogIdx, retry.leaderCommit),
+                    retry,
+                  );
+                  stats.aeReqsSent += 1;
+                  stats.aeReqEntriesVerified += retry.entries.length;
                   stats.aeRespRetrySent += 1;
                 } else {
                   assert.equal(ready.messages.length, 0, `clamped stale rejection must not spin retries`);
@@ -442,11 +523,7 @@ const report = await runQuintMBT({
             const prevApplied = n.lastApplied;
             const ready = n.advanceCommit();
             if (n.commitIndex > prevCommit) {
-              assert.equal(ready.messages.length, NODE_IDS.length - 1);
-              for (const m of ready.messages) {
-                assert.equal(m.type, "AppendEntriesReq");
-                assert.equal(m.leaderCommit, n.commitIndex);
-              }
+              recordValidLeaderBroadcast(n, ready.messages, "advanceCommit");
               assert.equal(ready.committedEntries.length, n.commitIndex - prevApplied);
               stats.advanceCommitBroadcasts += 1;
             }
@@ -486,6 +563,8 @@ console.log(
 );
 console.log("     real RaftNode RPC & nextIndex checks:", JSON.stringify(stats));
 
+assert.ok(stats.aeReqsSent > 0, "expected RaftNode MBT to verify emitted AppendEntriesReq messages");
+assert.ok(stats.aeReqEntriesVerified > 0, "expected RaftNode MBT to verify non-empty AppendEntriesReq log payloads");
 assert.ok(stats.aeRespSuccess > 0, "expected RaftNode MBT to exercise successful AppendEntriesResp");
 assert.ok(stats.aeRespReject > 0, "expected RaftNode MBT to exercise rejected AppendEntriesResp");
 assert.ok(stats.aeRespBacktracked > 0, "expected RaftNode MBT to exercise nextIndex backtracking on rejection");

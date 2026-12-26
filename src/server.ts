@@ -81,7 +81,9 @@ export class RaftServer<R = unknown> {
   private timer: ReturnType<typeof setInterval> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private running = false;
+  private tickPending = false;
   private hasStartedOnce = false;
+  private initialStateSnapshot: string | null = null;
   private fatalError: Error | null = null;
   private pendingProposals = new Map<number, PendingProposal<R>>();
 
@@ -163,10 +165,17 @@ export class RaftServer<R = unknown> {
       appendNoOpOnElection: this.appendNoOpOnElection,
       rng: this.rng,
     });
+    if (!this.hasStartedOnce && typeof this.stateMachine.reset !== "function") {
+      this.initialStateSnapshot = this.stateMachine.snapshot();
+    }
     if (persisted && persisted.snapshotIndex > 0) {
       this.stateMachine.restore(persisted.snapshotData);
     } else if (this.hasStartedOnce) {
-      this.stateMachine.reset?.();
+      if (typeof this.stateMachine.reset === "function") {
+        this.stateMachine.reset();
+      } else if (this.initialStateSnapshot !== null) {
+        this.stateMachine.restore(this.initialStateSnapshot);
+      }
     }
     this.hasStartedOnce = true;
     this.running = true;
@@ -181,11 +190,16 @@ export class RaftServer<R = unknown> {
     });
 
     this.timer = setInterval(() => {
-      if (!this.running || this.fatalError) return;
+      if (!this.running || this.fatalError || this.tickPending) return;
+      this.tickPending = true;
       void this.enqueue(async () => {
-        if (!this.running || this.fatalError || !this._node) return;
-        const ready = this._node.tick();
-        await this.processReady(ready);
+        try {
+          if (!this.running || this.fatalError || !this._node) return;
+          const ready = this._node.tick();
+          await this.processReady(ready);
+        } finally {
+          this.tickPending = false;
+        }
       });
     }, this.tickIntervalMs);
   }

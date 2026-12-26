@@ -117,7 +117,7 @@ Each layer catches a **completely different failure mode** that slips past the o
 |---|---|---|---|---|
 | Write an off-by-one in `mergeLog` or snapshot indexing that only triggers at $N > 3$ | **Catches statically for all $N, L$** | Misses (3-node finite model) | Misses (3-node traces) | Might miss |
 | **Forget the Figure 8 rule** (`log[idx-1].term === currentTerm`) in your spec & code | Passes! (A weaker contract is *easier* to prove!) | **Catches automatically in 15 states (`mutate`)** | Misses if spec also omits it | Usually misses without a hand-crafted Figure 8 test |
-| **Drop one half of Joint Consensus** (`isJointQuorum`) | Passes! | **Catches split-brain in 9–25 states (`mutate`)** | Misses | Usually misses |
+| **Drop one half of Joint Consensus** (`isJointQuorum`) | **Catches via `jointQuorum_intersects_both` lemma** *(would pass without that lemma)* | **Catches split-brain in 9–25 states (`mutate`)** | Misses if spec omits it | Usually misses |
 | **Let `RaftNode` drift** from the Quint protocol (e.g. forget to clear `votedFor`) | Passes (`raft.ts` untouched) | Passes (`.qnt` untouched) | **Catches at exact diverging step** | Might miss |
 | Introduce an **async `Promise` queue deadlock** in `RaftServer.propose()` *(really happened during this build!)* | Passes (outside pure core) | Passes (outside abstract model) | Passes (sans-I/O `RaftNode` is sync) | **Catches immediately!** |
 
@@ -210,7 +210,7 @@ This runs two `quint-connect` MBT harnesses:
 npm test
 ```
 
-Runs 23 tests covering:
+Runs 29 tests covering:
 - Constructive quorum intersection up to $N = 51$ nodes and 7-node / 250-entry commit calculations.
 - `RaftNode` edge cases: Figure 2 Step 5 commit capping, stale `AppendEntriesResp` `nextIndex` bounds + snapshot repair, non-voting joining startup, removed-leader commit broadcast, and 1-node shrink.
 - Full 3-node → 4-node `FileStorage` (disk `fsync`) lifecycle: leader crash + disk reload, network partition + stale-leader heal, automatic §7 snapshotting + `InstallSnapshot`, and live §6 joint-consensus reconfiguration.
