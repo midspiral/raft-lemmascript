@@ -1,13 +1,13 @@
 # Verification Architecture Redesign (`DESIGN_VERIFICATION.md`)
 
-> **Status:** Design proposal — written before implementation for review and alignment.
-> **Baseline:** `raft-lemmascript` at `6eb2e00` (+ pending P1/P2 fixes for KV `__proto__` snapshots, mixed-version RPC rejection, Pre-Vote, and MBT entry-kind checks).
+> **Status:** Revised design proposal — incorporating review feedback on `edeaa5d` before implementation.
+> **Baseline:** `raft-lemmascript` at `ddefc18` (all 33 tests, 107 Dafny VCs, 3,800 Quint traces, 7,657 MBT steps, 3 enforced mutation gates, and 4-process `demo:cluster` passing).
 
 ---
 
 ## 1. Executive Summary & Design Principle
 
-Across four independent reviews of `raft-lemmascript`, we proved 107 Dafny verification conditions, simulated 3,800 Quint traces, ran 26 contract-mutation checks, and replayed 7,657 MBT steps—yet continued finding serious correctness bugs in the seams *between* those layers:
+Across four independent reviews of `raft-lemmascript`, we proved 107 Dafny verification conditions, simulated 3,800 Quint traces, enforced 26 contract-mutation checks, and replayed 7,657 MBT steps—yet repeatedly discovered real correctness bugs in the seams *between* those layers:
 
 - A `KVStateMachine` write to key `"__proto__"` was acknowledged, readable, and then silently lost after automatic snapshot compaction.
 - Untagged entries from legacy WALs or mixed-version `AppendEntries` RPCs were interpreted as application commands, causing split brain and bricking reconfigured joiners despite verified quorum proofs.
@@ -15,17 +15,28 @@ Across four independent reviews of `raft-lemmascript`, we proved 107 Dafny verif
 - Restarting a custom `StateMachine` without `reset()` replayed committed entries onto dirty state and duplicated effects.
 - Removing all 434 outgoing log entries—or turning all 434 application commands into no-ops—still passed 5,497 `RaftNode` MBT replay steps.
 
-These failures share one structural root cause: **the verified kernel currently knows only about term/index arithmetic on untyped log arrays, while entry meaning, snapshot equivalence, durability gating, and effect release exist only in unverified imperative glue.**
+These failures share one structural root cause: **the verified kernel currently knows only about term/index arithmetic on untyped log arrays, while entry semantics, recovery equivalence, durability gating, and effect release exist only in unverified imperative glue.**
 
 ### Core Principle
 
 > **Every externally observable effect must be justified by the corresponding durable protocol history, and recovery must preserve the meaning of that history.**
 
-Rather than moving async I/O, `node:fs`, `node:http`, or liveness heuristics (Pre-Vote, CheckQuorum, timers) into Dafny, this design adds **three minimal, composable abstractions** to the verified core and connects them to a compact integrated Quint/MBT layer with explicit negative controls:
+### Foundational State Separation
 
-1. **Semantic Log Entries** (`LogEntry = { term, payload: EntryPayload }`) — first-class `Command`, `Config`, and `NoOp` variants across Dafny, Quint, runtime, wire/WAL codecs, and MBT.
-2. **Recovery Equivalence** — verified command-extraction and membership-fold projections proving that `snapshot + suffix` preserves both observable application state (up to an explicit codec round-trip law) and effective cluster membership across compaction, restart, and `InstallSnapshot`.
-3. **Two-Phase Effect Authorization (`DurabilityGate`)** — separating confirmed `durable` state from `pending` (unpersisted) transitions and a fail-closed `halted` latch so outbound RPCs, state-machine applies, log truncation, and client acknowledgments can only be authorized from confirmed durable state.
+To state sound theorems without conflating distinct phases of a node's execution, this design explicitly separates **four distinct concepts** per node (plus the cluster's immutable genesis membership):
+
+1. **Full Logical Log (`L: seq<LogEntry>`, 1-based indices `1..|L|`):** The node's complete logical entry sequence—including both committed entries (`1..commitIndex`) and uncommitted tail entries (`commitIndex+1..|L|`), which in Raft §6 already determine active voting membership.
+2. **Durable Storage State (`disk` vs. confirmed `durable`):**
+   - `durable` is the last `DurableState` confirmed persisted on stable storage by a successful `storage.save()`.
+   - `disk` is what physically resides on stable storage—which may diverge from `durable` during an in-flight or failed `save()` (e.g., if `rename` succeeded before `dirFh.sync()` threw `EIO`, or on a crash between `save()` resolving and `confirmPersist()`).
+3. **Committed State (`commitIndex`, `L[0..commitIndex]`):** The prefix known to be committed (`durable.snapshotIndex <= commitIndex <= |L|`), agreeing with the cluster's global committed log history.
+4. **Successfully Applied State (`lastApplied`, `appState`):** The prefix whose effects have actually been restored/applied to `StateMachine` (`durable.snapshotIndex <= lastApplied <= commitIndex`), advancing strictly one index at a time (or to `durable.snapshotIndex` upon confirmed `StateMachine.restore()`).
+
+Rather than pulling async I/O, `node:fs`, `node:http`, or liveness heuristics (Pre-Vote, CheckQuorum, timers) into Dafny, we add **three minimal, composable abstractions** built on this four-way separation and connect them to an integrated Quint/MBT layer with explicit negative controls:
+
+1. **Semantic Log Entries & Validated Unique Configurations** (`LogEntry = { term, payload: EntryPayload }`, `hasValidMembers`).
+2. **Index-Preserving, Boundary-Exact Recovery Equivalence** (distinguishing `clusterGenesisCfg` from joiner non-voting status, preserving absolute command indices, and binding snapshot contents to the exact compaction boundary).
+3. **Three-Stage Effect Lifecycle (`DurabilityGate`)** (strictly separating pre-transition admission, post-persistence release with ambiguous-disk modeling, and sequential apply/restore/proposal completion).
 
 ---
 
@@ -35,27 +46,20 @@ Rather than moving async I/O, `node:fs`, `node:http`, or liveness heuristics (Pr
 
 | Layer | Currently Verified / Checked | Currently Unverified / Blind Spots |
 |---|---|---|
-| **Dafny (`src/raft.ts` + `src/raft.dfy`)** | Unbounded quorum intersection, log term matching (`mergeLog`), Figure 8 & joint commit index guards, offset-translated index arithmetic (`compactLogSuffix`, `installSnapshotSuffix`), `nextIndexOnReject`. | `LogEntry` has only `{ term, command: string }`—no entry `kind`, no structured `ClusterConfig`, no `effectiveConfig` fold, no `extractCommands` filter, no snapshot semantic meaning, no durability gate, no `compactTo <= lastApplied` or non-empty snapshot-config requirement. |
-| **Quint (`specs/raft.qnt`, `raft_snapshot.qnt`, `raft_membership.qnt`)** | Three **separate** specs: §5 core, §7 snapshots, §6 membership (swap + 3→5 expansion). | Siloed by section: compaction × membership (`5ec5c63` #2) was never explored together; persistence failure is unmodeled; application state & duplicate replay are unmodeled; `raft.qnt` picks arbitrary `prevIdx` instead of tracking `nextIndex`, preventing MBT from checking emitted `AppendEntriesReq` directly against the spec. |
-| **MBT (`test/mbt-node.ts`)** | Replays `specs/raft.qnt` (§5 only) against 3 `RaftNode` + `MemoryStorage` instances; checks `nodes`, `rvReqs`, `rvResps`, `aeResps`, and (recently) outgoing `AppendEntriesReq` payloads. | Replays §5 only—never exercises snapshots, membership changes, election no-ops, persistence failures, `StateMachine` application, or recovery after restart; still reconstructs `deliverAppendEntries` inputs from Quint rather than delivering only emitted RPCs; has no automated negative controls proving the harness catches injected regressions. |
-| **Runtime (`src/node.ts`, `src/server.ts`, `src/storage.ts`, `src/kv.ts`)** | Covered by 33 unit/integration tests and `demo:cluster`. | `RaftNode` mutates in-memory durable fields *eagerly before* `storage.save()` completes; fail-closed persistence lives only in `RaftServer`; `recomputeConfigFromLog()` and compaction config scanning are hand-written outside `src/raft.ts`; `KVStateMachine` serialization had no independent reference-model check. |
-
-### Four Structural Gaps Exposed by Historical Bugs
-
-1. **Untyped log semantics:** Stringly-typed internal entries (`"__raft_cfg__:..."`, `"__raft_noop__"`) forced `RaftNode` to parse JSON strings to compute voting membership, while `src/raft.ts` saw opaque strings. Every boundary (WAL load, RPC receive, MBT projection, state-machine apply) had to remember the convention independently—and repeatedly drifted.
-2. **Index-only compaction proofs:** Proving `compactLogSuffix` shifts indices by `compactTo - snapshotIndex` says nothing about *what the discarded prefix meant*—neither its effect on voting membership (allowing empty-config snapshots on joiners) nor its effect on application state (allowing `"__proto__"` loss or restart double-apply).
-3. **Eager mutation before durability:** Because `RaftNode` mutated `currentTerm`, `votedFor`, and `log` in place before `storage.save()` finished, durability enforcement depended entirely on `RaftServer` remembering to halt the node on every error path. Any caller or missed error path could emit RPCs backed by undurable memory.
-4. **Siloed specs + permissive MBT:** Splitting §5, §6, and §7 across separate Quint modules left cross-feature interactions unchecked, while MBT reconstructed requests from the model and lacked negative controls to expose projection omissions.
+| **Dafny (`src/raft.ts` + `src/raft.dfy`)** | Unbounded quorum intersection, log term matching (`mergeLog`), Figure 8 & joint commit index guards, offset-translated index arithmetic (`compactLogSuffix`, `installSnapshotSuffix`), `nextIndexOnReject`. | `LogEntry` has only `{ term, command: string }`—no entry `kind`, no structured `ClusterConfig`, no member-uniqueness check, no index-preserving command projection, no snapshot-boundary correspondence check, no non-empty snapshot-config guard, and no durability gate. |
+| **Quint (`specs/raft.qnt`, `raft_snapshot.qnt`, `raft_membership.qnt`)** | Three **separate** specs: §5 core, §7 snapshots, §6 membership (swap + 3→5 expansion). | Siloed by section: compaction × membership (`5ec5c63` #2) was never explored together; persistence failures and ambiguous disk outcomes are unmodeled; applied state and duplicate replay are unmodeled; `raft.qnt` picks arbitrary `prevIdx` instead of tracking `nextIndex`. |
+| **MBT (`test/mbt-node.ts`)** | Replays `specs/raft.qnt` (§5 only) against 3 `RaftNode` + `MemoryStorage` instances; checks `nodes`, `rvReqs`, `rvResps`, `aeResps`, and emitted `AppendEntriesReq` payloads. | Replays §5 only—never exercises snapshots, membership changes, election no-ops, persistence failures, `StateMachine` application, or recovery after restart; still reconstructs `deliverAppendEntries` inputs from Quint; lacks automated negative controls proving the harness catches injected regressions. |
+| **Runtime (`src/node.ts`, `src/server.ts`, `src/storage.ts`, `src/kv.ts`)** | Covered by 33 unit/integration tests and `demo:cluster`. | `RaftNode` mutates in-memory durable fields *eagerly before* `storage.save()` completes; fail-closed persistence lives only in `RaftServer`; config scanning lives outside `src/raft.ts`; `KVStateMachine` lacks an independent reference-model conformance suite. |
 
 ---
 
 ## 3. Proposed Abstractions & Invariants
 
-All new verified abstractions stay pure, small, and directly within the LemmaScript + `lemmascript-quint` subset (records, discriminated unions, arrays, `Set`, `Map`, bounded quantifiers, structural folds—no `undefined`/`null` unions or async I/O).
+All new verified abstractions stay pure, small, and **empirically confirmed compatible with current LemmaScript + `lemmascript-quint`** (no `undefined`/`null` unions, no unlowerable recursive calls inside emitted Quint contracts, no toolchain fork required).
 
-### 3.1 Semantic Log Entries
+### 3.1 Semantic Log Entries & Unique Voting Configurations
 
-Replace `{ term: number; command: string }` in `src/raft.ts` with a structured payload ADT while keeping `term` at the top level so all existing term-comparison helpers remain clean:
+Upgrade `LogEntry` in `src/raft.ts` to keep `term` top-level while making entry meaning a 3-variant discriminated union:
 
 ```ts
 export interface ClusterConfig {
@@ -75,92 +79,156 @@ export interface LogEntry {
 }
 ```
 
-**Why `{ term, payload: EntryPayload }` instead of a flat 3-variant `LogEntry` or string-tagged record?**
-- **Simpler than a flat 3-variant `LogEntry`:** Every term lookup (`log[i].term`, `termAt`, `prevLogMatches`, `canCommitIndex`, `findFirstConflict`) reads `entry.term` directly with zero tag-projection boilerplate in Dafny or Quint.
-- **Stronger than `{ term, kind, command }`:** Makes illegal states unrepresentable—`"command"` cannot carry a config, `"config"` carries structured membership arrays directly (eliminating `"__raft_cfg__:"` string encoding and `JSON.parse` inside consensus logic), and `"noop"` carries no payload (eliminating `"__raft_noop__"`).
-- **Toolchain fit:** LemmaScript compiles `EntryPayload` directly to a Dafny `datatype`; `lemmascript-quint` already supports discriminated unions (emitting sum types, `EntryPayload_is_*` tag tests, and total field projections, as proved in `runoff-lemmascript`).
-- **Strict boundary codecs:** `decodePersistedState` (requiring `formatVersion === 3`) and `decodeRaftMessage` (requiring `protocolVersion === 2` and well-typed `EntryPayload` objects) sit at the JSON I/O boundary and reject unversioned, untagged, or malformed payloads fail-closed before they can reach `RaftNode`.
+**Voting Configuration Validity (Non-Empty, Non-Blank, Pairwise Distinct):**
+Non-empty arrays alone allow duplicate voters (`["s1", "s1", "s2"]`), letting one node be counted twice in quorum tallies. Enforce uniqueness directly in `src/raft.ts` via pure recursive functions with definitional postconditions:
 
-**Immediate structural consequence:** Because `mergeLog`, `compactLogSuffix`, `installSnapshotSuffix`, `takePrefix`, `sliceFrom`, and `concatLogs` already prove element-wise equality (`\result[i] === log[...]`), upgrading `LogEntry` automatically upgrades all existing log-reconciliation and compaction proofs to preserve **term, kind, and payload**. `logsAgreeUpTo` upgrades from comparing `(term, command)` to full structural `LogEntry` equality.
+```ts
+// Proved in Dafny (0 errors) AND emitted cleanly as `pure def` in Quint:
+export function hasValidMembers(members: string[]): boolean
+// members.length >= 1
+// && forall(i, 0 <= i && i < members.length ==> members[i] !== "")
+// && forall(i, 0 <= i && i < members.length ==>
+//      forall(j, i < j && j < members.length ==> members[i] !== members[j]))
+
+export function isValidVotingConfig(cfg: ClusterConfig): boolean
+// hasValidMembers(cfg.oldMembers) && (!cfg.inJoint || hasValidMembers(cfg.newMembers))
+
+export function isValidConfigPayload(p: EntryPayload): boolean
+// p.tag === "config" && hasValidMembers(p.oldMembers) && (!p.inJoint || hasValidMembers(p.newMembers))
+```
+
+**Why `{ term, payload: EntryPayload }` + strict codecs?**
+- Every existing term helper (`lastLogTerm`, `termAt`, `prevLogMatches`, `findFirstConflict`, `canCommitIndex`, `snapTermAt`, `installSnapshotSuffix`) still accesses `entry.term` directly with zero tag-projection noise.
+- Illegal states are unrepresentable: `"command"` cannot carry a config, `"config"` carries structured membership arrays (removing `"__raft_cfg__:"` string encoding and `JSON.parse` inside consensus logic), and `"noop"` carries no payload (removing `"__raft_noop__"`).
+- `mergeLog`, `compactLogSuffix`, `installSnapshotSuffix`, and `logsAgreeUpTo` automatically upgrade to preserve/compare full structural `LogEntry` (`term` + `payload`).
+- Strict boundary codecs (`src/codec.ts`, `WAL_FORMAT_VERSION = 3`, `RPC_PROTOCOL_VERSION = 2`) reject unversioned, untagged, malformed, or duplicate-member WALs and RPCs fail-closed before they reach `RaftNode`.
 
 ---
 
-### 3.2 Recovery Equivalence (Logical History ↔ Physical State)
+### 3.2 Recovery Equivalence (Four-State Model, Genesis vs. Joiner, Verified Quint Lowering)
 
-Define the exact relationship between a node's **logical committed history** `H` (a sequence of `LogEntry`s from index `1..commitIndex`) and its **physical representation** `(bootstrapConfig, snapshotIndex, snapshotData, snapshotConfig, logSuffix, lastApplied)` using three small verified functions in `src/raft.ts`:
+#### Toolchain-Verified Config Lookup (Resolving `lemmascript-quint` Lowering)
+
+Current `lemmascript-quint` rejects emitted contracts that reference recursive functions lacking a built-in fold lowering (such as `effectiveConfig` or `takePrefix`). Instead of calling `effectiveConfig(snapshotConfig, takePrefix(...))` inside `canCompactLog`, express rightmost config lookup as a **bounded-integer contract oracle** (the same pattern `lemmascript-quint` already uses for `findQuorumOverlap`):
 
 ```ts
-export function isValidVotingConfig(cfg: ClusterConfig): boolean
-// cfg.oldMembers.length >= 1 && (!cfg.inJoint || cfg.newMembers.length >= 1)
+//@ inline-ensures
+export function lastConfigOffsetInPrefix(log: LogEntry[], count: number): number
+// requires 0 <= count && count <= log.length
+// ensures \result === -1 || (0 <= \result && \result < count)
+// ensures \result >= 0 ==> log[\result].payload.tag === "config"
+// ensures \result >= 0 ==> forall(j, \result < j && j < count ==> log[j].payload.tag !== "config")
+// ensures \result === -1 ==> forall(j, 0 <= j && j < count ==> log[j].payload.tag !== "config")
 
-export function extractCommands(entries: LogEntry[]): string[]
-// Pure structural list fold preserving only { tag: "command" } payloads in exact order.
-
-export function effectiveConfig(base: ClusterConfig, entries: LogEntry[]): ClusterConfig
-// Pure structural fold starting from `base`, updating only on { tag: "config" } entries.
+export function hasValidConfigAfterPrefix(
+  snapshotConfig: ClusterConfig,
+  log: LogEntry[],
+  count: number,
+): boolean
+// requires 0 <= count && count <= log.length
+// ensures \result === (lastConfigOffsetInPrefix(log, count) < 0
+//   ? isValidVotingConfig(snapshotConfig)
+//   : isValidConfigPayload(log[lastConfigOffsetInPrefix(log, count)].payload))
 ```
 
-*(Toolchain note: `lemmascript-quint`'s built-in fold lowering currently covers sum, first-match, repeat, map, and slice-update—not arbitrary filter/accumulator folds. Thus `extractCommands` and `effectiveConfig` are proved unbounded in Dafny, while Quint uses one-line `foldl` expressions checked against their emitted `_ensures` predicates—requiring zero changes to `lemmascript-quint` itself.)*
+*(Empirically verified against current LemmaScript + `lemmascript-quint`: `lsc gen` + `dafny verify` discharges 17/17 VCs with 0 errors, and `lemmascript-quint check` emits `lastConfigOffsetInPrefix_valid`, deterministic selector `lastConfigOffsetInPrefix`, `hasValidConfigAfterPrefix`, and `canCompactLog_valid` and passes `quint typecheck` cleanly with zero changes to `lemmascript-quint`.)*
 
-#### Upgraded Verified Guards in `src/raft.ts`
+In `proofs/raft_recovery.dfy` (companion Dafny proof file registered in `lemmascript.json`), we define the left-fold `FoldConfig(base, log)` and prove `lastConfigOffsetInPrefix` / `EffectiveConfig` agrees with `FoldConfig` for all prefixes (giving the concatenation homomorphism for free without requiring `lemmascript-quint` to lower `FoldConfig`).
 
-1. **Compaction guard (`canCompactLog`):**
-   ```
-   compactTo > snapshotIndex
-   && compactTo <= commitIndex
-   && compactTo <= lastApplied
-   && isValidVotingConfig(effectiveConfig(snapshotConfig, takePrefix(log, compactTo - snapshotIndex)))
-   ```
-   This moves both the **non-empty membership check** (`5ec5c63` #2) and the **applied-before-compact check** directly into the verified core.
-2. **Snapshot admission guard (`canAcceptSnapshot`):**
-   ```
-   reqTerm >= currentTerm
-   && lastIncludedIndex > snapshotIndex
-   && lastIncludedIndex > commitIndex
-   && isValidVotingConfig(reqConfig)
-   ```
-   Rejects empty-membership snapshots at the verified guard level rather than via ad-hoc checks in `RaftNode`.
+#### Upgraded Pre-Transition Compaction & Snapshot Admission Guards
 
-#### Abstract State-Machine & Codec Laws (Parameterized Proof)
+```ts
+export function canCompactLog(
+  snapshotIndex: number,
+  commitIndex: number,
+  lastApplied: number,
+  snapshotAppliedIndex: number,
+  snapshotConfig: ClusterConfig,
+  log: LogEntry[],
+  compactTo: number,
+): boolean
+// requires snapshotIndex >= 0 && commitIndex >= snapshotIndex && commitIndex <= snapshotIndex + log.length
+// requires lastApplied >= snapshotIndex && lastApplied <= commitIndex && snapshotAppliedIndex >= 0
+// ensures \result === (
+//   compactTo > snapshotIndex
+//   && compactTo <= commitIndex
+//   && compactTo <= lastApplied
+//   && compactTo === snapshotAppliedIndex
+//   && hasValidConfigAfterPrefix(snapshotConfig, log, compactTo - snapshotIndex)
+// )
 
-To avoid coupling the Raft kernel to `KVStateMachine` or `JSON.stringify`, recovery proofs in a companion Dafny proof file (`proofs/raft_recovery.dfy`, registered via `lemmascript.json`'s `proof-files`) parameterize over an abstract deterministic state machine:
+export function canAcceptSnapshot(
+  currentTerm: number,
+  reqTerm: number,
+  snapshotIndex: number,
+  commitIndex: number,
+  lastIncludedIndex: number,
+  reqConfig: ClusterConfig,
+): boolean
+// ensures \result === (
+//   reqTerm >= currentTerm
+//   && lastIncludedIndex > snapshotIndex
+//   && lastIncludedIndex > commitIndex
+//   && isValidVotingConfig(reqConfig)
+// )
+```
 
-- `type AppState` with distinguished `InitState: AppState`
-- `function ApplyCmd(s: AppState, cmd: string): AppState`
-- `function ApplyAll(s: AppState, cmds: seq<string>): AppState` (left fold of `ApplyCmd`)
-- `function Encode(s: AppState): string`, `function Decode(d: string): AppState`
-- **Explicit Codec Round-Trip Hypothesis (dischargeable empirically per concrete `StateMachine`):**
-  $$\forall s \in \text{ReachableAppState}.\quad \text{Decode}(\text{Encode}(s)) \equiv s$$
-- **Explicit Reset Hypothesis:**
-  Fresh construction starts at `InitState`; in-place restart with `snapshotIndex == 0` invokes `reset()` or `Decode(Encode(InitState))`, both yielding `InitState`.
+**Why `compactTo === snapshotAppliedIndex` is required:**
+If a state machine has applied index 2 (`count = 2`), calling `compact(compactTo = 1, stateMachine.snapshot())` passes `compactTo <= lastApplied` and every codec law, yet writes a snapshot of index 2 at boundary 1—so recovery restores `2` and replays entry 2 to get `3`! Requiring `compactTo === snapshotAppliedIndex` (equal to `lastApplied` for a live single-snapshot `StateMachine`, or the exact index captured by a point-in-time historical snapshot) binds snapshot contents to the exact compaction boundary.
 
-**Physical Representation Invariant (`RepresentsHistory(phys, H, bootstrapCfg)`):**
-A node's physical state `(snapshotIndex, snapshotData, snapshotConfig, suffix)` accurately represents logical history `H` iff:
-1. `0 <= snapshotIndex <= |H|` and `suffix == H[snapshotIndex..]`
-2. `snapshotIndex > 0 ==> isValidVotingConfig(snapshotConfig)`
-3. `snapshotConfig == effectiveConfig(bootstrapCfg, H[0..snapshotIndex])`
-4. `snapshotIndex > 0 ==> Decode(snapshotData) == ApplyAll(InitState, extractCommands(H[0..snapshotIndex]))`
-5. `snapshotIndex == 0 ==> snapshotData == ""` *(fresh empty storage never calls `Decode("")`)*
+#### Index-Preserving Command Projection & Abstract State Machine
 
-Given `RepresentsHistory`, the **Recovered Observable State** at any committed index `c` (`snapshotIndex <= c <= |H|`) is defined as:
+Because `StateMachine.apply(command, index)` receives the absolute 1-based log index (e.g., `KVStateMachine` stores `lastAppliedIndex`), `[Command("A")]` and `[NoOp, Command("A")]` are **observationally distinct**. Preserve indices explicitly:
+
+```ts
+export interface IndexedCommand {
+  index: number;   // 1-based absolute logical Raft index
+  command: string;
+}
+```
+
+In `proofs/raft_recovery.dfy` (and mirrored as a `foldl` in `specs/raft_integrated.qnt`, since no emitted `raft.contracts.qnt` oracle calls it):
+- `ExtractIndexedCommands(entries: seq<LogEntry>, startIndex: int): seq<IndexedCommand>` maps `entries[i]` with `payload == Command(c)` to `IndexedCommand(startIndex + i, c)` and drops `Config`/`NoOp`.
+- Abstract state machine `(AppState, InitState, ApplyCmd(s, ic), ApplyAll(s, ics), Encode(s), Decode(d))` with two explicit hypotheses (discharged empirically per concrete `StateMachine`):
+  1. **Codec Round-Trip Law:** $\forall s \in \text{ReachableAppState}.\ \text{Decode}(\text{Encode}(s)) \equiv s$.
+  2. **Clean Initialization / Reset Law:** Fresh construction starts at `InitState`; in-place restart with `snapshotIndex == 0` invokes `reset()` or `Decode(Encode(InitState))`, both yielding `InitState`.
+
+#### Exact Representation Invariant (Full Logical Log + Cluster Genesis vs. Joiner Status)
+
+Distinguish the cluster's immutable genesis voting configuration **`clusterGenesisCfg`** (`isValidVotingConfig(clusterGenesisCfg)`) from a node's local startup status:
+- **Original voter:** starts with `snapshotIndex = 0`, `snapshotConfig = clusterGenesisCfg`.
+- **Joining node (`join: true`):** starts with `snapshotIndex = 0`, `snapshotConfig = EMPTY_CONFIG` (`oldMembers: [], newMembers: [], inJoint: false`).
+
+A node's physical state `phys = (snapshotIndex, snapshotTerm, snapshotData, snapshotConfig, logSuffix)` accurately represents its **full logical log `L`** (including uncommitted entries!) under `clusterGenesisCfg` — written `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg)` — iff:
+
+1. **Index & suffix bounds:** `0 <= phys.snapshotIndex <= commitIndex <= |L|` and `phys.logSuffix == L[phys.snapshotIndex .. |L|]`.
+2. **Snapshot boundary term:** `phys.snapshotIndex == 0 ==> phys.snapshotTerm == 0` and `phys.snapshotIndex > 0 ==> phys.snapshotTerm == L[phys.snapshotIndex - 1].term`.
+3. **Snapshot application content:**
+   - `phys.snapshotIndex == 0 ==> phys.snapshotData == ""` *(fresh empty storage never invokes `Decode("")`)*.
+   - `phys.snapshotIndex > 0 ==> Decode(phys.snapshotData) == ApplyAll(InitState, ExtractIndexedCommands(L[0 .. phys.snapshotIndex], 1))`.
+4. **Membership representation (distinguishing genesis from unconfigured joiner):**
+   - Let `configured(phys) := isValidVotingConfig(phys.snapshotConfig) || lastConfigOffsetInPrefix(phys.logSuffix, |phys.logSuffix|) >= 0`.
+   - If `phys.snapshotIndex > 0`: `isValidVotingConfig(phys.snapshotConfig)` **and** `phys.snapshotConfig == FoldConfig(clusterGenesisCfg, L[0 .. phys.snapshotIndex])`. *(Handles `S4` receiving a snapshot at index 1 containing only `[NoOp]` with `snapshotConfig == clusterGenesisCfg`!)*
+   - If `!configured(phys)`: `phys.snapshotIndex == 0` **and** `EffectiveConfig(phys.snapshotConfig, phys.logSuffix) == EMPTY_CONFIG` *(unconfigured joiner: non-voting, cannot start elections, cannot compact!)*.
+   - If `configured(phys)`: `EffectiveConfig(phys.snapshotConfig, phys.logSuffix) == FoldConfig(clusterGenesisCfg, L)` *(tracks the full logical log `L`, including any uncommitted `Config` entry in `phys.logSuffix`!)*.
+
+And a node's volatile applied state `(lastApplied, appState)` satisfies `AppliedMatchesLog(phys, L, commitIndex, lastApplied, appState)` iff:
+- `phys.snapshotIndex <= lastApplied <= commitIndex <= |L|`, and
+- `appState == ApplyAll(InitState, ExtractIndexedCommands(L[0 .. lastApplied], 1))`.
+
+Recovered observable state at any committed target `c` (`phys.snapshotIndex <= c <= commitIndex`) is:
 
 ```
 RecoverState(phys, c) =
   let base = if phys.snapshotIndex > 0 then Decode(phys.snapshotData) else InitState
-  ApplyAll(base, extractCommands(phys.suffix[0 .. c - phys.snapshotIndex]))
-```
-
-And **Effective Membership** is:
-
-```
-RecoverConfig(phys) = effectiveConfig(phys.snapshotConfig, phys.suffix)
+  ApplyAll(base, ExtractIndexedCommands(phys.logSuffix[0 .. c - phys.snapshotIndex], phys.snapshotIndex + 1))
 ```
 
 ---
 
-### 3.3 Two-Phase Effect Authorization (`DurabilityGate`)
+### 3.3 Three-Stage Effect Lifecycle (`DurabilityGate`) & Ambiguous Disk Model
 
-To enforce *"no externally observable effect before its justifying state is durable"* inside the verified boundary—without dragging `Promise`s or disk I/O into Dafny—split `NodeReady` into a **two-phase commit protocol between the pure core and the I/O shell**:
+To avoid conflating pre-transition checks with post-persistence state—and to support multi-entry apply batches like `[NoOp@1, A@2, B@3]` and ambiguous disk failures cleanly—split every transition into **three distinct stages**:
 
 ```ts
 export interface DurableState {
@@ -176,42 +244,47 @@ export interface DurableState {
 export type GatePhase = "ready" | "awaiting_persist" | "halted";
 ```
 
-#### Lifecycle Rules (Verified Pure State Machine)
+#### Stage 1 — Pre-Transition Admission (on `(preDurable, preVolatile)` while `phase === "ready"`)
 
-1. **`durable: DurableState`** always holds the **last confirmed-persisted** state—never mutated speculatively.
-2. When a protocol step produces `(nextDurable, effects)`:
-   - **If `durableEquals(durable, nextDurable)`** (no durable mutation, e.g., periodic heartbeat or leader `matchIndex` update):
-     - Stay in `"ready"` and release `effects` immediately—subject to the authorization predicates below against `durable`.
-   - **If `nextDurable` differs from `durable`** (term bump, vote grant, log append/merge, `C_new` append, compaction, or `InstallSnapshot`):
-     - Enter `"awaiting_persist"`, storing `(nextDurable, nextVolatile, deferredEffects)` in `pending`.
-     - **Release zero effects** until persistence completes.
-     - While in `"awaiting_persist"`, **no new protocol transition may execute** (calling `step`/`tick`/`propose` returns a rejected/no-op result).
-3. **`confirmPersist()`** (called by the shell *only* after `await storage.save(nextDurable)` resolves):
+Evaluates whether a requested transition is legal **before** mutating `durable` or `lastApplied`:
+- Election / vote grant (`canGrantVote`), replication (`canAcceptAppend` / `snapPrevLogMatches`), commit advancement (`canCommitIndex` / `canCommitJointIndex` / `advanceFollowerCommit`), config change (`canStartConfigChange`), compaction (`canCompactLog` including `compactTo === snapshotAppliedIndex`), and snapshot install (`canAcceptSnapshot`).
+- If `nextDurable` differs from `preDurable`: records `pending = { preDurable, nextDurable, nextCommitIndex, deferredMessages, originatingEvidence }` and transitions `phase: "ready" -> "awaiting_persist"`. **Zero effects are released.** Any new transition while `awaiting_persist` is rejected.
+- If `nextDurable` equals `preDurable`: remains `"ready"` and proceeds straight to Stage 2.
+
+#### Stage 2 — Post-Persistence Release (inside `confirmPersist()` on confirmed `postDurable`)
+
+1. **On `storage.save(nextDurable)` success → `confirmPersist()`:**
    - Requires `phase === "awaiting_persist"`.
-   - Atomically commits `durable := pending.nextDurable`, `volatile := pending.nextVolatile`, `pending := null`, `phase := "ready"`.
-   - Returns `pending.deferredEffects` (all justified by the newly confirmed `durable` state!).
-4. **`failPersist()`** (called by the shell on *any* storage error):
-   - Sets `pending := null`, `phase := "halted"`.
-   - Leaves `durable` untouched and discards `deferredEffects`.
-   - While `phase === "halted"`, **every transition (`step`, `tick`, `propose`, `proposeConfigChange`, `compact`, `confirmPersist`) is a strict no-op returning zero effects** until a fresh node instance recovers from storage.
+   - Atomically commits `durable := pending.nextDurable`, `commitIndex := max(commitIndex, pending.nextCommitIndex)`, `pending := null`, `phase := "ready"`.
+   - Releases `pending.deferredMessages`—every outbound acknowledgment satisfies its **post-persistence** authorization predicate against confirmed `durable` **and** its originating request:
 
-#### Explicit Effect Authorization Predicates (Verified in `src/raft.ts`)
-
-Every effect released by `confirmPersist()` or a non-mutating `"ready"` step must satisfy its corresponding pure guard evaluated against the **confirmed** `durable` state (`phase === "ready"`):
-
-| Effect | Authorization Condition (all require `phase === "ready"`) |
+| Outbound RPC | Post-Persistence Authorization Predicate (`phase === "ready"`, evaluated against confirmed `durable`) |
 |---|---|
-| **Send `RequestVoteResp(term, to, granted)`** | `term === durable.currentTerm` and (`granted ==> durable.votedFor === to`). |
-| **Send `AppendEntriesResp(term, success, matchIdx)`** | `term === durable.currentTerm` and (`success ==> matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log)`). |
-| **Send `InstallSnapshotResp(term, success, matchIdx)`** | `term === durable.currentTerm` and (`success ==> durable.snapshotIndex >= matchIdx && isValidVotingConfig(durable.snapshotConfig)`). |
-| **Apply command `(index, cmd)` to `StateMachine`** | `index === lastApplied + 1 && index <= commitIndex && index > durable.snapshotIndex && durable.log[index - durable.snapshotIndex - 1].payload === Command(cmd)`. |
-| **Complete client proposal `(index, term)` as `ok: true`** | `index <= lastApplied` and the entry applied at `index` had `term === proposal.term && payload.tag === "command"` (checked before advancing `lastApplied` or discarding prefix). |
-| **Compact log to `compactTo`** | `canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, durable.snapshotConfig, durable.log, compactTo)`. |
-| **Install snapshot `(lastIncludedIndex, reqConfig)`** | `canAcceptSnapshot(durable.currentTerm, reqTerm, durable.snapshotIndex, commitIndex, lastIncludedIndex, reqConfig)` and `appliedSnapshotIndex := lastIncludedIndex`. |
+| **`RequestVoteResp(term, to, granted)`** | `term === durable.currentTerm` and (`granted ==> durable.votedFor === to`). |
+| **`AppendEntriesResp(term, success, matchIdx)`** *(for originating `req: AppendEntriesReq`)* | `term === durable.currentTerm`; and if `success`: (a) when `req.prevLogIdx + req.entries.length <= durable.snapshotIndex`, `matchIdx === durable.snapshotIndex`; (b) otherwise, `matchIdx === req.prevLogIdx + req.entries.length <= snapLastLogIndex(durable.snapshotIndex, durable.log)`, boundary agrees with `durable` (`snapPrevLogMatches` if `req.prevLogIdx >= durable.snapshotIndex`, else `req.entries[durable.snapshotIndex - req.prevLogIdx - 1].term === durable.snapshotTerm`), **and every entry of `req.entries` at logical index `i > durable.snapshotIndex` equals `durable.log[i - durable.snapshotIndex - 1]` verbatim (`term` + `EntryPayload`)**. |
+| **`InstallSnapshotResp(term, success, matchIdx)`** *(for originating `req: InstallSnapshotReq`)* | `term === durable.currentTerm`; and if `success`: `isValidVotingConfig(req.config)` and **either** *(installed)* `durable.snapshotIndex >= req.lastIncludedIndex && matchIdx === durable.snapshotIndex && isValidVotingConfig(durable.snapshotConfig)`, **or** *(already durably covered by committed log/snapshot)* `req.lastIncludedIndex <= commitIndex && matchIdx === max(durable.snapshotIndex, commitIndex) && matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log)`. |
 
-**Why this is minimal yet decisive:**
-- Notice how `RaftServer` shrinks to a dumb ~60-line I/O pump: serialize work → ask `RaftNode` to propose a transition → if `awaiting_persist`, `await storage.save(...)` → call `confirmPersist()` or `failPersist()` → execute returned authorized effects.
-- Even if a future bug in `RaftServer` (or a third-party caller using `RaftNode` directly) forgets to stop delivering RPCs after a failed `storage.save()`, **`RaftNode` itself cannot acknowledge undurable state** because `durable` was never mutated and `phase === "halted"` blocks all effects!
+   - **Note:** `confirmPersist()` does **not** advance `lastApplied`! It only exposes pending restore/apply work for Stage 3.
+
+2. **On `storage.save()` error → `failPersist()` (and Ambiguous Disk Outcomes):**
+   - Transitions `pending := null`, `phase := "halted"`. Releases **zero** effects; all future transitions while `"halted"` return zero effects and leave `durable` untouched.
+   - **Ambiguous disk modeling:** Because a failure such as `dirFh.sync()` `EIO` can happen *after* atomic `rename(tmp, wal)`—and a process can crash between `save()` finishing and `confirmPersist()` running—the physical `disk` state after `failPersist()` or a crash during `awaiting_persist` is **nondeterministically either `preDurable` or `nextDurable`**.
+   - Safety holds under **both** recovery outcomes because `nextDurable` was already admitted by Stage 1 Raft guards and zero effects were released before `confirmPersist()`.
+
+#### Stage 3 — Sequential Completion (Restore, Apply One-by-One, Client Proposal Ack)
+
+Separating Stage 3 from Stage 2 makes batch application (`[NoOp@1, A@2, B@3]`) and partial-apply failure completely sound:
+
+1. **Snapshot restoration (`durable.snapshotIndex > lastApplied`):**
+   - While `phase === "ready" && durable.snapshotIndex > lastApplied`, no log entry may be applied yet (`nextEntryToApply()` returns none).
+   - Shell calls `stateMachine.restore(durable.snapshotData)` → only on success calls `confirmSnapshotRestored(durable.snapshotIndex)`, which checks `idx === durable.snapshotIndex && idx > lastApplied` and sets `lastApplied := durable.snapshotIndex` (failing any pending proposals with `index <= durable.snapshotIndex`).
+2. **Sequential entry application (`lastApplied >= durable.snapshotIndex && lastApplied < commitIndex`):**
+   - `nextEntryToApply()` yields `{ index: lastApplied + 1, entry: durable.log[lastApplied - durable.snapshotIndex] }` iff `phase === "ready"`.
+   - For `entry.payload.tag === "command"`: shell invokes `result = stateMachine.apply(entry.payload.command, index)`, then calls `confirmApplied(index)` which checks `index === lastApplied + 1 && index <= commitIndex` and advances `lastApplied := index`.
+   - For `entry.payload.tag === "config" | "noop"`: shell does **not** invoke `stateMachine.apply()`, and calls `confirmApplied(index)` directly.
+   - If `stateMachine.apply()` throws mid-batch, `confirmApplied` is never called, so `lastApplied` remains at the last successfully applied index.
+3. **Client proposal completion:**
+   - A pending proposal `(index, term, command)` may resolve `{ ok: true, result }` **only** when `confirmApplied(index)` completes for an entry at `index` with `entry.term === term && entry.payload === Command(command)`. If an entry at `index` has `entry.term !== term`, or `confirmSnapshotRestored` jumps past `index`, the proposal resolves `{ ok: false }`.
 
 ---
 
@@ -219,172 +292,159 @@ Every effect released by `confirmPersist()` or a non-mutating `"ready"` step mus
 
 | Responsibility | Current Location | Proposed Location |
 |---|---|---|
-| Entry type (`Command` / `Config` / `NoOp`) & structured `ClusterConfig` | Unverified `src/node.ts` + `src/storage-memory.ts` (string conventions / optional `kind`) | **Verified `src/raft.ts`** (first-class ADT `EntryPayload`, exported to Dafny & Quint) |
-| Config recomputation from snapshot + log suffix (`recomputeConfigFromLog`, compaction config scan) | Unverified loops in `src/node.ts` | **Verified `src/raft.ts`** (`effectiveConfig`, `isValidVotingConfig`) |
-| Filtering committed entries to application commands (`kind === "command"`) | Unverified `if` in `src/server.ts` | **Verified `src/raft.ts`** (`extractCommands`, `canApplyEntry`) |
-| Non-empty snapshot membership & `compactTo <= lastApplied` checks | Ad-hoc `if` in `src/node.ts` | **Verified `src/raft.ts`** (`canCompactLog`, `canAcceptSnapshot`) |
-| Two-phase durability gate (`ready` / `awaiting_persist` / `halted`) & effect-authorization guards | Unverified eager mutation in `src/node.ts` + ad-hoc `try/catch` in `src/server.ts` | **Verified `src/raft.ts`** (pure gate state + authorization predicates) enforced structurally by `RaftNode` |
-| Recovery equivalence (compaction, restart, `InstallSnapshot`) | Unproved | **Verified `proofs/raft_recovery.dfy`** (unbounded Dafny lemmas) + **Quint `raft_integrated.qnt`** + **independent `KVRefModel` conformance tests** |
-| Wire & WAL versioned JSON decoding (`formatVersion`, `protocolVersion`) | `src/storage-memory.ts` + `src/node.ts` | **Stays at typed boundary codec** (`src/codec.ts`) — strict fail-closed validation tested with legacy/malformed vectors |
-| Async `Promise` queue, timers (`setInterval`), `FileStorage` (`node:fs` `fsync`/`rename`), `HttpTransport` (`node:http`) | `src/server.ts`, `src/storage.ts`, `src/transport.ts` | **Stays outside verified kernel** — kept thin and covered by integration + fault-injection tests |
-| Liveness & disruption heuristics (randomized timeouts, `nextIndex` hints, Pre-Vote §9.6, CheckQuorum, removed-peer catch-up) | `src/node.ts` | **Stays outside safety kernel** (except `nextIndex >= matchIndex + 1` safety bound) — covered by deterministic simulation & integration tests |
-| React UI (`src/App.tsx`, `src/LiveClusterDemo.tsx`) | `src/` | **Stays outside verified kernel** |
+| Entry type (`Command` / `Config` / `NoOp`), structured `ClusterConfig`, unique member validation (`hasValidMembers`) | Unverified `src/node.ts` + `src/storage-memory.ts` | **Verified `src/raft.ts`** (first-class ADT + pure Dafny/Quint predicates) |
+| Config prefix lookup (`lastConfigOffsetInPrefix`, `hasValidConfigAfterPrefix`) & `canCompactLog` / `canAcceptSnapshot` | Unverified loops & ad-hoc checks in `src/node.ts` | **Verified `src/raft.ts`** (including `compactTo === snapshotAppliedIndex` and `isValidVotingConfig`) |
+| Three-stage `DurabilityGate` (`ready` / `awaiting_persist` / `halted`), post-persistence RPC authorization, and sequential `confirmApplied` / `confirmSnapshotRestored` guards | Eager mutation in `src/node.ts` + ad-hoc error handling in `src/server.ts` | **Verified `src/raft.ts`** (pure gate transitions & authorization predicates) enforced structurally by `RaftNode` |
+| Unbounded recovery equivalence (full logical log `L`, index-preserving commands, genesis vs. joiner membership, compaction/restart/install) | Unproved | **Verified `proofs/raft_recovery.dfy`** + **Quint `specs/raft_integrated.qnt`** + **independent `KVRefModel`** |
+| Versioned wire & WAL JSON decoding (`formatVersion = 3`, `protocolVersion = 2`) | `src/storage-memory.ts` + `src/node.ts` | **Typed boundary codec (`src/codec.ts`)** — strict fail-closed parsing + unit/negative tests |
+| Async `Promise` queue, timers, `FileStorage` (`node:fs` `fsync`/`rename`), `HttpTransport` (`node:http`) | `src/server.ts`, `src/storage.ts`, `src/transport.ts` | **Stays outside verified kernel** — thin I/O shell + failure-injection tests (`EIO`, `SIGKILL`, `demo:cluster`) |
+| Liveness heuristics (randomized timers, `nextIndex` hints, Pre-Vote §9.6, CheckQuorum, removed-peer catch-up) & React UI | `src/node.ts`, `src/App.tsx`, `src/LiveClusterDemo.tsx` | **Stays outside safety kernel** — unit/integration tested |
 
 ---
 
 ## 5. Concrete Theorems, Quint Invariants, and Runtime Conformance Checks
 
-### 5.1 Proposed Unbounded Dafny Theorems (`src/raft.ts` + `proofs/raft_recovery.dfy`)
+### 5.1 Unbounded Dafny Theorems (`src/raft.ts` + `proofs/raft_recovery.dfy`)
 
-All existing 107 VCs remain (upgraded to structured `LogEntry`). We add **7 focused theorems**:
+All existing 107 VCs remain (upgraded to structured `LogEntry`). We add **8 focused theorems** (0 axioms):
 
-1. **`mergeLog_preserves_semantic_entries`** *(upgraded automatically from `mergeLog_ensures`)*:
-   For all logs `L`, `entries`, and `prevLogIndex`, `mergeLog` preserves exact `LogEntry` (`term` + `EntryPayload`) on the matched prefix and installs exact `LogEntry` on the divergent suffix; reordered matching RPCs return `L` identically.
-2. **`extractCommands_concat` (Command Homomorphism):**
-   `extractCommands(concatLogs(a, b)) == extractCommands(a) + extractCommands(b)` for all `a, b: seq<LogEntry>`.
-3. **`effectiveConfig_concat` (Membership Fold Homomorphism):**
-   `effectiveConfig(base, concatLogs(a, b)) == effectiveConfig(effectiveConfig(base, a), b)` for all `base, a, b`.
+1. **`mergeLog_preserves_semantic_entries`** *(upgraded automatically from `mergeLog_ensures`)*: `mergeLog` preserves exact `LogEntry` (`term` + `EntryPayload`) on the matched prefix and installs exact `LogEntry` on the divergent suffix; reordered matching RPCs return `L` identically.
+2. **`extractIndexedCommands_concat` (Shifted Command Homomorphism):**
+   `ExtractIndexedCommands(concatLogs(a, b), start) == ExtractIndexedCommands(a, start) + ExtractIndexedCommands(b, start + |a|)`.
+3. **`effectiveConfig_matches_fold` & `effectiveConfig_concat`:**
+   `lastConfigOffsetInPrefix` / `EffectiveConfig` agrees with the left-fold `FoldConfig`, yielding `FoldConfig(base, concatLogs(a, b)) == FoldConfig(FoldConfig(base, a), b)` and `hasValidConfigAfterPrefix(snapCfg, log, count) == isValidVotingConfig(FoldConfig(snapCfg, log[..count]))`.
 4. **`compaction_preserves_recovery_equivalence`:**
-   Assuming `RepresentsHistory(phys, H, bootstrapCfg)` and `canCompactLog(..., compactTo)` and the Codec Round-Trip Law (`Decode(Encode(s)) == s`), compacting `phys` to `compactTo` produces `phys'` satisfying:
-   - `RepresentsHistory(phys', H, bootstrapCfg)`,
-   - `RecoverState(phys', c) == RecoverState(phys, c)` for all `c` with `compactTo <= c <= |H|`,
-   - `RecoverConfig(phys') == RecoverConfig(phys)`, and
+   Assuming `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg)`, `AppliedMatchesLog(..., lastApplied, appState)`, `canCompactLog(..., snapshotAppliedIndex, ..., compactTo)` (so `compactTo == snapshotAppliedIndex`), **exact boundary snapshot correspondence** `Decode(snapshotData) == ApplyAll(InitState, ExtractIndexedCommands(L[0..compactTo], 1))` (discharged automatically when `snapshotData == Encode(appState)` and `compactTo == lastApplied` under the Codec Round-Trip Law), compacting `phys` to `compactTo` yields `phys'` such that:
+   - `RepresentsLogicalLog(phys', L, commitIndex, clusterGenesisCfg)`,
+   - `RecoverState(phys', c) == RecoverState(phys, c)` for all `compactTo <= c <= commitIndex`,
+   - `EffectiveConfig(phys'.snapshotConfig, phys'.logSuffix) == EffectiveConfig(phys.snapshotConfig, phys.logSuffix)`, and
    - `isValidVotingConfig(phys'.snapshotConfig)`.
 5. **`restart_preserves_recovery_equivalence`:**
-   Assuming `RepresentsHistory(phys, H, bootstrapCfg)` and the Reset + Codec Round-Trip Laws, restarting from `phys` and replaying committed entries up to any `c` (`phys.snapshotIndex <= c <= |H|`) yields `ApplyAll(InitState, extractCommands(H[0..c]))` (zero lost commands, zero duplicate applies, zero leaked `Config`/`NoOp` entries) and `effectiveConfig(bootstrapCfg, H)`.
+   Assuming `RepresentsLogicalLog(phys, L, commitIndex, clusterGenesisCfg)` and the Reset + Codec Round-Trip Laws, restarting from `phys` (setting `lastApplied := phys.snapshotIndex` after restoring `Decode(phys.snapshotData)` when `snapshotIndex > 0` or resetting to `InitState` when `snapshotIndex == 0`) and sequentially applying `phys.logSuffix[0 .. c - phys.snapshotIndex]` yields `ApplyAll(InitState, ExtractIndexedCommands(L[0..c], 1))` for all `phys.snapshotIndex <= c <= commitIndex`, and recovers `EffectiveConfig` identically.
 6. **`installSnapshot_preserves_recovery_equivalence`:**
-   Assuming incoming snapshot `(lastIncludedIndex, snapData, snapConfig)` accurately represents `H[0..lastIncludedIndex]` and `canAcceptSnapshot(...)` holds, installing the snapshot and retaining `installSnapshotSuffix(...)` preserves `RepresentsHistory` and `RecoverState`/`RecoverConfig` (including §7 Step 6 suffix retention when the boundary term matches and `H` agrees with the retained suffix).
+   Assuming an incoming snapshot `(lastIncludedIndex, lastIncludedTerm, snapData, snapConfig)` satisfies `canAcceptSnapshot` and represents a committed prefix `G[0..lastIncludedIndex]` (with `snapConfig == FoldConfig(clusterGenesisCfg, G[0..lastIncludedIndex])` and `Decode(snapData) == ApplyAll(InitState, ExtractIndexedCommands(G[0..lastIncludedIndex], 1))`), installing it and retaining `installSnapshotSuffix(...)` yields `phys'` satisfying `RepresentsLogicalLog(phys', L', max(commitIndex, lastIncludedIndex), clusterGenesisCfg)` (where `L'` retains the matching tail if the §7 Step 6 boundary term matches and agrees with `G`, or equals `G[0..lastIncludedIndex]` otherwise), and recovers identical state & membership—including for an unconfigured joiner whose prior `snapshotConfig` was `EMPTY_CONFIG`.
 7. **`durabilityGate_effect_soundness`:**
-   Under the two-phase gate transitions (`proposePersist`, `confirmPersist`, `failPersist`):
-   - `phase == "awaiting_persist"` emits empty effects;
-   - `phase == "halted"` is absorbing (all transitions emit empty effects and leave `durable` unchanged);
-   - Every effect emitted by `confirmPersist()` satisfies its authorization predicate against the *committed* `durable` state.
+   Under Stage 1–3 gate transitions: `awaiting_persist` and `halted` emit zero effects; `halted` is absorbing until recovery; every released RPC satisfies its post-persistence authorization predicate against confirmed `durable` (and originating request); `lastApplied` advances strictly by `+1` on `confirmApplied` or to `durable.snapshotIndex` on `confirmSnapshotRestored`, never exceeding `commitIndex`.
+8. **`ambiguous_persist_recovery_safety`:**
+   If `preDurable` and `nextDurable` both satisfy `RepresentsLogicalLog` (admitted by Stage 1) and a failure or crash occurs during `awaiting_persist` with zero released effects, recovering from *either* `disk == preDurable` or `disk == nextDurable` preserves `RepresentsLogicalLog` and `RecoveryEquivalence`.
 
-### 5.2 Proposed Quint Specification & Invariants (`specs/raft_integrated.qnt`)
+### 5.2 Integrated Quint Specification (`specs/raft_integrated.qnt`)
 
-Keep the three existing focused specs (`specs/raft.qnt`, `specs/raft_snapshot.qnt`, `specs/raft_membership.qnt`) upgraded to semantic `LogEntry` for fast contract-mutation CI (`scripts/mutate.mjs`). Add **one compact integrated spec** `specs/raft_integrated.qnt`:
+Keep `specs/raft.qnt`, `specs/raft_snapshot.qnt`, and `specs/raft_membership.qnt` (upgraded to `EntryPayload` + `hasValidConfigAfterPrefix`) for fast targeted contract mutation (`scripts/mutate.mjs`), and add **one compact integrated spec** `specs/raft_integrated.qnt`:
 
-- **Deliberately tight bounds (to keep randomized simulation & MBT fast):**
-  - 4 nodes: `C_old = {s1, s2, s3}`, joiner `s4` (initialized with empty voting config `oldMembers = []`), reconfiguring `C_old → (C_old, {s2, s3, s4}) → {s2, s3, s4}`.
-  - `MAX_TERM = 3`, `MAX_LOG = 5`, two non-idempotent application commands (`"A"`, `"B"`), plus `Config` and `NoOp` entries.
-  - Abstract application state per node: **`appliedCmds: List[str]`** (the exact sequence of commands delivered to `StateMachine.apply()`, which makes *any* missing, reordered, duplicated, or non-command apply immediately fail!).
-  - **`sendReplication(leader, peer)` driven by `nextIndex[peer]`**: emits `InstallSnapshotReq` when `nextIndex[peer] <= durable.snapshotIndex` and `AppendEntriesReq` with the exact log suffix from `nextIndex[peer]` otherwise—matching real `RaftNode.buildReplicationMsg()` 1-to-1!
-  - Explicit `persistOk(id)`, `persistFail(id)`, `compact(id, compactTo)`, `crashAndRecover(id)`, and `clientAck(id, idx)`.
-
-- **Global Invariants Checked on Every Step:**
-  1. **`CoreRaftSafetyInv`:** `ElectionSafetyInv`, `LogMatchingInv` (full `EntryPayload` equality), `LeaderCompletenessInv`, `StateMachineSafetyInv`.
-  2. **`EffectAuthorizationInv`:**
-     - Every `RequestVoteResp(granted=true)` in the network bag is backed by `durable.currentTerm >= resp.term` (and if equal, `durable.votedFor == resp.to`) on the sender (unless crashed after persisting).
-     - Every `AppendEntriesResp(success=true, matchIdx)` and `InstallSnapshotResp(success=true, matchIdx)` was emitted only after the sender's `durable` state contained `matchIdx` (never from `pending` or `halted`).
-     - No node in `halted` or `awaiting_persist` has pending unreleased effects leaked into the network bag or `appliedCmds`.
+- **Tight bounds:** 4 nodes (`C_old = {s1, s2, s3}` with `clusterGenesisCfg`, non-voting joiner `s4` starting with `EMPTY_CONFIG`, reconfiguring `C_old → (C_old, {s2, s3, s4}) → {s2, s3, s4}`), `MAX_TERM = 3`, `MAX_LOG = 5`, two non-idempotent commands (`"A"`, `"B"`), plus `Config` and `NoOp` entries.
+- **Per-node state:** `disk: DurableState`, `durable: DurableState`, `pending: PendingOp`, `gatePhase: GatePhase`, `role`, `commitIndex`, `lastApplied`, `nextIndex`, `matchIndex`, `appliedHistory: List[IndexedCommand]` (index-preserving!).
+- **Actions:** `timeout`, `persistOk`, `persistFail(diskWroteNew: bool)` (modeling both pre-rename failure and post-rename `dirFh.sync()` `EIO`!), `crashBeforeConfirm(diskWroteNew: bool)`, `crashAndRecover` (reloads strictly from `disk`!), `deliverRVReq`/`Resp`, `proposeCmd`, `proposeConfig`, `sendReplication` (strictly driven by `nextIndex[peer]`, choosing `InstallSnapshotReq` vs. `AppendEntriesReq`), `deliverAEReq`/`Resp`, `deliverSnapReq`/`Resp`, `applyNext` (Stage 3 step-by-step!), `restoreSnapshot` (Stage 3!), `compact` (Stage 1 at `compactTo == lastApplied`!).
+- **Global Invariants:**
+  1. **`CoreRaftSafetyInv`:** `ElectionSafetyInv`, `LogMatchingInv` (full `EntryPayload`), `LeaderCompletenessInv`, `StateMachineSafetyInv`.
+  2. **`EffectAuthorizationInv`:** Every RPC in all 6 network bags satisfies its Stage 2 authorization predicate against the sender's confirmed `durable` state at emission (including exact suffix agreement for `AppendEntriesResp` and both installed & already-committed branches for `InstallSnapshotResp`); `halted` / `awaiting_persist` nodes emit zero effects.
   3. **`RecoveryEquivalenceInv`:**
-     - For every non-halted node `n`: `n.appliedCmds == extractCommands(globalCommitted[1..n.lastApplied])`.
-     - For every node `n` with `n.durable.snapshotIndex > 0`: `n.snapshotCmds == extractCommands(globalCommitted[1..n.durable.snapshotIndex])` and `isValidVotingConfig(n.durable.snapshotConfig)`.
-     - For every node `n`: `n.activeConfig == effectiveConfig(n.durable.snapshotConfig, n.durable.log)` and `n.activeConfig == effectiveConfig(bootstrapConfig(n.id), logicalLog(n))`.
-  4. **`ClientAckDurabilityInv`:**
-     - Every completed client proposal `(idx, term, cmd)` matches `globalCommitted[idx] == { term, payload: Command(cmd) }`.
-  5. **Enforced Non-Vacuity Observations (must all fire during simulation):**
-     `persistFailObs`, `recoverFromHaltedObs`, `compactAfterApplyObs`, `installSnapshotObs`, `reconfigWithJoinerObs`, `joinerRefusesEmptyCompactObs`, `noopRecoversPriorCommitObs`, `clientAckObs`.
+     - `n.durable.snapshotIndex <= n.lastApplied <= n.commitIndex <= logicalLen(n.durable)`
+     - For every non-halted node with `lastApplied >= snapshotIndex`: `n.appliedHistory == extractIndexedCommands(globalCommitted[1..n.lastApplied], 1)`.
+     - Membership invariant distinguishing `clusterGenesisCfg` vs. unconfigured joiner `s4` holds for both `n.durable` and `n.disk` across full logical logs (including uncommitted `Config` entries).
+  4. **`ClientAckDurabilityInv`:** Every acknowledged client proposal `(idx, term, cmd)` has `idx <= n.lastApplied` and matches `globalCommitted[idx] == { term, payload: Command(cmd) }`.
+- **Enforced Non-Vacuity Observations (10):**
+  `persistFailKeepOldObs`, `ambiguousPersistRecoverNewObs`, `crashBeforeConfirmObs`, `compactAfterApplyObs`, `installSnapshotOnJoinerBeforeConfigObs`, `joinerRefusesEmptyCompactObs`, `reconfigCompleteObs`, `noopRecoversPriorCommitObs`, `batchApplyWithNoOpObs`, `clientAckObs`.
 
-### 5.3 Runtime Conformance Checks & Independent Reference Models
+### 5.3 Runtime Conformance Checks & Mandatory Negative Controls
 
-1. **Integrated Zero-Reconstruction MBT (`test/mbt-integrated.ts`):**
-   - Drives 4 real `RaftNode` instances + a fault-injectable `MemoryStorage` + a non-idempotent `HistoryStateMachine` (recording the exact `string[]` of applied commands, implementing strict JSON `snapshot`/`restore` with **no** `reset()` method on half the nodes and `reset()` on the other half!).
-   - **Strict emission matching:** Every single RPC delivered (`RVReq`, `RVResp`, `AEReq`, `AEResp`, `SnapReq`, `SnapResp`) is drawn verbatim from the `RaftNode` emission bag—**zero** messages reconstructed from Quint!
-   - Projects and compares on **every step**: confirmed `durable` state (including `EntryPayload` kind + structured config), `gatePhase` (`ready` / `awaiting_persist` / `halted`), `role`, `commitIndex`, `lastApplied`, `activeConfig`, `nextIndex`/`matchIndex`, `appliedCmds`, and all 6 RPC bags!
+1. **Zero-Reconstruction Integrated MBT (`test/mbt-integrated.ts`):**
+   - Replays `specs/raft_integrated.qnt` directly against 4 real `RaftNode` instances + a fault-injectable storage supporting both pre-rename and post-rename `persistFail` + a non-idempotent index-sensitive `HistoryStateMachine` (recording `{ index, command }[]`, strict JSON codec, tested both with and without `reset()`).
+   - **Zero synthetic RPC reconstruction:** Every delivered `RVReq`, `RVResp`, `AEReq`, `AEResp`, `SnapReq`, `SnapResp` is pulled verbatim from `RaftNode`'s actual emitted message set.
+   - Compares full `durable`, `disk`, `gatePhase`, `commitIndex`, `lastApplied`, `activeConfig`, `nextIndex`/`matchIndex`, `appliedHistory`, and all 6 RPC bags on every step.
 2. **Independent `KVRefModel` & `StateMachine` Contract Harness (`test/state-machine-conformance.test.ts`):**
-   - A standalone ~40-line `KVRefModel` using a plain ES `Map<string, string>` (zero JSON, zero plain-object property assignment) replaying raw committed commands from index 1.
-   - Property-based randomized trace runner (seeded, deterministic) testing `KVStateMachine` across `set`/`del`/`cas` over adversarial keys (`"__proto__"`, `"constructor"`, `"toString"`, `"valueOf"`, `"hasOwnProperty"`, `""`, `"\u0000"`, JSON strings), interleaved with `snapshot()`/`restore()`, in-place restarts (with and without `reset()`), and `FileStorage` round-trips, asserting full key-space equality with `KVRefModel`.
-   - Reusable `assertStateMachineContract(makeMachine, sampleCommands)` helper that any custom `StateMachine` can run to empirically discharge the Codec Round-Trip and Reset assumptions required by Theorems 4–6!
+   - Standalone `KVRefModel` built solely on `Map<string, string>` + `lastAppliedIndex` (zero JSON, zero object-property indexing) replaying raw `IndexedCommand[]` from index 1.
+   - Deterministic randomized traces testing `KVStateMachine` over adversarial keys (`"__proto__"`, `"constructor"`, `"toString"`, `"valueOf"`, `"hasOwnProperty"`, `""`, `"\u0000"`, JSON strings) across `set`/`del`/`cas`, compaction at `lastApplied`, `FileStorage` reload, and in-place restart.
+   - Reusable `assertStateMachineContract(factory, commands)` helper to discharge the Codec Round-Trip, Index Fidelity, and Reset hypotheses for any custom `StateMachine`.
 3. **Mandatory Negative-Control Suite (`test/negative-controls.test.ts`):**
-   Automated tests that deliberately inject 6 concrete historical faults into isolated test harnesses/drivers and assert that the corresponding verification layer **fails loudly**:
-   - **NC-1 (Semantic kind corruption):** Mutate outgoing `Command` → `NoOp` or strip `payload.tag` → integrated MBT + RPC decoder MUST fail.
-   - **NC-2 (Snapshot key loss):** Faulty `StateMachine` dropping `"__proto__"` in `snapshot()` → `KVRefModel` conformance test MUST fail.
-   - **NC-3 (Pre-persistence effect leak):** Release `AppendEntriesResp` before `confirmPersist()` or after `failPersist()` → `DurabilityGate` invariant + integrated MBT MUST fail.
-   - **NC-4 (Missing restart reset):** Omit initial-snapshot restore on restart with `snapshotIndex === 0` → non-idempotent `HistoryStateMachine` recovery check MUST fail.
-   - **NC-5 (Empty-config compaction):** Bypass `isValidVotingConfig` in `canCompactLog` → Dafny/unit guard + Quint `RecoveryEquivalenceInv` MUST fail.
-   - **NC-6 (Weakened protocol contract):** Existing `verifyMutationReport` negative tests (killed mutant surviving, unexpected runtime/typecheck error) MUST fail non-zero.
+   Eight targeted negative controls—each injecting a concrete historical fault and asserting the corresponding verification layer **fails**:
+   - **NC-1a (Malformed/untagged wire or WAL input):** Missing `payload.tag`, unknown tag, duplicate member IDs, or missing `formatVersion`/`protocolVersion` → boundary codec (`src/codec.ts`) and `handleAppendEntriesReq` MUST reject fail-closed.
+   - **NC-1b (Well-formed semantic substitution):** Mutate an outgoing `{ tag: "command", command: "A" }` to a syntactically valid `{ tag: "noop" }` in `AppendEntriesReq` → passes decoder, MUST fail integrated MBT sender-history & payload conformance.
+   - **NC-2 (Snapshot key loss):** Faulty `KVStateMachine` dropping `"__proto__"` during `snapshot()` → MUST fail independent `KVRefModel` conformance.
+   - **NC-3 (Pre-persistence or post-failure effect leak):** Emit `AppendEntriesResp` before `confirmPersist()` or after `failPersist()` → MUST fail `DurabilityGate` checks and integrated MBT.
+   - **NC-4 (Missing restart reset / duplicate apply):** Skip reset on in-place restart with `snapshotIndex === 0` → MUST fail non-idempotent `HistoryStateMachine` recovery check.
+   - **NC-5a (Empty-config or duplicate-member compaction):** Bypass `hasValidConfigAfterPrefix` on a joiner or duplicate member list → MUST fail verified `canCompactLog` and Quint `RecoveryEquivalenceInv`.
+   - **NC-5b (Snapshot-to-index mismatch):** Call `compact(compactTo = 1, snapshotFromIndex2)` when `lastApplied === 2` → MUST fail `canCompactLog` (`compactTo === snapshotAppliedIndex`) and recovery-equivalence check.
+   - **NC-6 (Weakened protocol contract):** Existing `verifyMutationReport` negative controls (killed mutant surviving, unexpected error, missing clause) → MUST exit non-zero.
 
 ---
 
 ## 6. Historical Bug → Verification Layer Mapping
 
-Every safety and verification-blind-spot bug found across `dda1ec0`, `5ec5c63`, `9cf512a`, and `6eb2e00`:
-
-| # | Historical Bug | Revision | How the New Architecture Prevents or Catches It |
+| # | Historical Bug | Revision | Layer Preventing / Catching It Under New Design |
 |---|---|---|---|
-| 1 | Joiners treated all peers as voters → 3→5 split brain | `dda1ec0` #1, #5 | **Quint `raft_integrated.qnt` + `raft_membership.qnt` + integrated MBT** (joiner starts `oldMembers = []`, replayed directly against `RaftNode`). |
+| 1 | Joiners treated all peers as voters → 3→5 split brain | `dda1ec0` #1, #5 | **Quint `raft_integrated.qnt` + `raft_membership.qnt` + integrated MBT** (joiner starts `EMPTY_CONFIG` while `clusterGenesisCfg` stays immutable). |
 | 2 | Failed `storage.save()` left mutated state in memory; retransmitted AE acked undurable entries | `dda1ec0` #2, #7 | **Structurally impossible via `DurabilityGate`** (`durable` unmutated until `confirmPersist()`; `failPersist()` latches `halted`) + **Dafny Theorem 7** + **Quint `persistFail` & `EffectAuthorizationInv`** + **NC-3**. |
-| 3 | Stale AE rejection rewound `nextIndex < matchIndex + 1` | `dda1ec0` #3 | **Verified `nextIndexOnReject` + MBT `nextIndex` invariant** (now exercised end-to-end with snapshots in `test/mbt-integrated.ts`). |
-| 4 | Committed entries unapplied after full-cluster restart | `dda1ec0` #4 | **Quint `raft_integrated.qnt` (`NoOp` on election + `noopRecoversPriorCommitObs`) + integrated MBT `appliedCmds` check**. |
-| 5 | Original node restarted with empty storage reconstructed 5-node voter set → split brain | `5ec5c63` #1 | **Explicit immutable `bootstrapConfig` in `RepresentsHistory` + Quint `crashAndRecover` + integrated MBT**. |
-| 6 | Joiner compacted entries before first config → empty-membership snapshot bricked cluster | `5ec5c63` #2 | **Deductively blocked by verified `canCompactLog` & `canAcceptSnapshot` (`isValidVotingConfig`) + Dafny Theorem 4 + Quint `RecoveryEquivalenceInv` + NC-5**. |
-| 7 | Directory `fsync` `EIO` swallowed, acking undurable write | `5ec5c63` #4 | **Still an OS/I/O boundary concern** (kept in `FileStorage` failure-injection tests); once `FileStorage` propagates the error, **`DurabilityGate.failPersist()`** guarantees zero subsequent effects. |
-| 8 | Application commands (`__raft_noop__`, `__raft_cfg__:...`) collided with internal entries | `5ec5c63` #5 | **Structurally impossible via `EntryPayload` ADT** (`Command` vs `Config` vs `NoOp` are disjoint constructors; zero string prefixes). |
-| 9 | Fresh startup called `restore("")`, crashing JSON state machines | `5ec5c63` #6 | **Formalized in `RepresentsHistory` (`snapshotIndex == 0 ==> snapshotData == ""`, never calling `Decode("")`) + `assertStateMachineContract`**. |
-| 10 | MBT concealed inverted vote/append responses, empty AE payloads, and corrupted entry `kind` | `dda1ec0` #6, `5ec5c63` #7, `9cf512a` #4, `6eb2e00` #4 | **Zero-reconstruction `test/mbt-integrated.ts`** (all 6 RPC types pulled verbatim from `RaftNode` emissions, full `EntryPayload` comparison) + **NC-1**. |
-| 11 | Legacy untagged WAL replay caused split brain & data loss | `9cf512a` #1 | **Strict versioned boundary codec (`formatVersion` + required `EntryPayload` schema)** — rejects unversioned/untagged WALs fail-closed before reaching kernel. |
-| 12 | In-place restart duplicated custom `StateMachine` effects when `reset()` omitted | `9cf512a` #3 | **Dafny Theorem 5 (Reset Hypothesis) + Quint `crashAndRecover` (`appliedCmds` non-idempotent list) + integrated MBT (`HistoryStateMachine` without `reset()`) + NC-4**. |
+| 3 | Stale AE rejection rewound `nextIndex < matchIndex + 1` | `dda1ec0` #3 | **Verified `nextIndexOnReject` + integrated MBT `nextIndex` invariant** (exercised alongside snapshots). |
+| 4 | Committed entries unapplied after full-cluster restart | `dda1ec0` #4 | **Quint `raft_integrated.qnt` (`NoOp` on election + `noopRecoversPriorCommitObs`) + integrated MBT `appliedHistory` check**. |
+| 5 | Original node restarted with empty storage reconstructed 5-node voter set → split brain | `5ec5c63` #1 | **Immutable `clusterGenesisCfg` / `localBootstrapCfg` in `RepresentsLogicalLog` + Quint `crashAndRecover` + integrated MBT**. |
+| 6 | Joiner compacted entries before first config → empty-membership snapshot bricked cluster | `5ec5c63` #2 | **Deductively blocked by verified `canCompactLog` (`hasValidConfigAfterPrefix`) & `canAcceptSnapshot` + Dafny Theorem 4 + Quint `RecoveryEquivalenceInv` + NC-5a**. |
+| 7 | Directory `fsync` `EIO` swallowed, acking undurable write | `5ec5c63` #4 | **`FileStorage` error propagation tests** + **`DurabilityGate.failPersist()`** (halting node with zero effects while **Dafny Theorem 8 & Quint `ambiguousPersistRecoverNewObs`** prove recovery is safe even if `rename` landed). |
+| 8 | Application commands (`__raft_noop__`, `__raft_cfg__:...`) collided with internal entries | `5ec5c63` #5 | **Structurally impossible via `EntryPayload` ADT** (disjoint constructors; zero magic string prefixes). |
+| 9 | Fresh startup called `restore("")`, crashing JSON state machines | `5ec5c63` #6 | **Formalized in `RepresentsLogicalLog` (`snapshotIndex == 0 ==> snapshotData == ""`, never calling `Decode("")`) + `assertStateMachineContract`**. |
+| 10 | MBT concealed inverted vote/append responses, empty AE payloads, and `Command`→`NoOp` substitution | `dda1ec0` #6, `5ec5c63` #7, `9cf512a` #4, `6eb2e00` #4 | **Zero-reconstruction `test/mbt-integrated.ts`** (all 6 RPC types pulled verbatim from `RaftNode` emissions, full `EntryPayload` & `appliedHistory` comparison) + **NC-1b**. |
+| 11 | Legacy untagged WAL replay caused split brain & data loss | `9cf512a` #1 | **Strict versioned boundary codec (`src/codec.ts`, `formatVersion = 3`)** + **NC-1a**. |
+| 12 | In-place restart duplicated custom `StateMachine` effects when `reset()` omitted | `9cf512a` #3 | **Dafny Theorem 5 (Reset Law) + Quint `crashAndRecover` (`appliedHistory: List[IndexedCommand]`) + integrated MBT (`HistoryStateMachine` without `reset()`) + NC-4**. |
 | 13 | `KVStateMachine` silently lost `"__proto__"` on snapshot compaction | `6eb2e00` #1 | **Independent `KVRefModel` + `assertStateMachineContract` adversarial key suite + NC-2**. |
-| 14 | Mixed-version untagged `AppendEntriesReq` committed config as command on joiners | `6eb2e00` #2 | **Strict RPC boundary codec + `EntryPayload` validation** before any `RaftNode` state transition + **NC-1**. |
+| 14 | Mixed-version untagged `AppendEntriesReq` committed config as command on joiners | `6eb2e00` #2 | **Strict RPC boundary codec (`protocolVersion = 2`) + `EntryPayload` validation** + **NC-1a**. |
 | 15 | Mutation CI reported results without failing on regressions | `9cf512a` #5 | **Enforced `scripts/mutate.mjs` gate + NC-6** (already implemented). |
+| 16 | *(Prevented proactively)* Compacting at index 1 using live snapshot from index 2 → duplicate apply on recovery | Design review #3 | **Verified `canCompactLog` (`compactTo === snapshotAppliedIndex`) + Dafny Theorem 4 + NC-5b**. |
+| 17 | *(Prevented proactively)* Duplicate voter IDs inflating quorum counts | Design review #9 | **Verified `hasValidMembers` pairwise-distinct guard + boundary codec + NC-5a**. |
 
-*Explicitly outside this table (intentionally out of scope per Section 7):* liveness/disruption bugs (`5ec5c63` #3 removed follower, `9cf512a` #2 CheckQuorum, `6eb2e00` #3 Pre-Vote), async `Promise` queue deadlocks (`propose()`), and UI presentation copy.
+*Explicitly out of scope for the verified safety kernel:* liveness/disruption heuristics (Pre-Vote, CheckQuorum, removed-peer catch-up), async `Promise` queue scheduling, and UI presentation copy.
 
 ---
 
 ## 7. Remaining Trusted Assumptions & Explicit Limitations
 
-Even after this redesign, the proof boundary rests on explicit trusted assumptions—each stated upfront rather than hidden:
-
-1. **State-machine & codec laws (`Decode(Encode(s)) == s`, determinism, clean reset):** Dafny proves recovery equivalence *assuming* these laws for an abstract `AppState`. For `KVStateMachine` (and user state machines), they are discharged **empirically** via `KVRefModel` and `assertStateMachineContract`, not proved over JavaScript's `JSON.stringify`/`JSON.parse` engine.
-2. **Bounded Quint simulation (safety only):** `specs/raft_integrated.qnt` explores finite bounds (4 nodes, `MAX_TERM = 3`, `MAX_LOG = 5`) via randomized simulation (`quint run`). It checks safety, effect authorization, and recovery equivalence—not exhaustive state spaces (unless TLC is later added) and **not liveness** under partial synchrony.
-3. **Storage & filesystem durability (`FileStorage`):** We trust Node.js `fs` and the OS/filesystem to honor `fsync` + atomic `rename` + directory `fsync` once `FileStorage.save()` resolves, and to propagate genuine I/O errors as rejected promises so `RaftServer` invokes `failPersist()`.
-4. **Async runtime & network plumbing (`RaftServer`, `HttpTransport`):** Queue serialization (enforcing single in-flight `awaiting_persist` transition), HTTP framing, and timer scheduling sit outside Dafny/Quint and remain verified by integration tests and `demo:cluster`. (The `DurabilityGate` ensures that even a scheduling bug trying to step while `awaiting_persist` or `halted` cannot leak unauthorized effects, though it cannot prevent an async queue deadlock.)
-5. **Toolchain TCB:** LemmaScript's TypeScript→Dafny transpiler, Dafny/Z3, `lemmascript-quint`'s Typed-IR→Quint emitter, and `quint`.
-6. **Out-of-scope Raft extensions:** Linearizable reads (`ReadIndex`), exactly-once client deduplication (§6.3), chunked `InstallSnapshot`, leader transfer, and formal proofs of Pre-Vote/CheckQuorum liveness remain outside the verified kernel.
+1. **Concrete state-machine & codec laws (`Decode(Encode(s)) == s`, determinism, index fidelity, clean reset):** Dafny proves recovery equivalence *parameterized over* an abstract `AppState` satisfying these laws. For `KVStateMachine` (and user state machines), they are discharged **empirically** via `KVRefModel` and `assertStateMachineContract`, not proved over V8's `JSON.stringify`/`JSON.parse`.
+2. **Bounded Quint simulation (safety only):** `specs/raft_integrated.qnt` explores finite bounds (4 nodes, `MAX_TERM = 3`, `MAX_LOG = 5`) via randomized simulation. It checks safety, effect authorization, and recovery equivalence—not exhaustive state spaces (unless TLC is later added) and **not liveness** under partial synchrony.
+3. **Storage & filesystem semantics (`FileStorage`):** We trust Node.js `fs` and the OS/filesystem to honor `fsync` + atomic `rename` + directory `fsync` when `save()` resolves, and to either preserve `preDurable` or atomically expose `nextDurable` on error/crash (no torn half-written JSON).
+4. **Async runtime & network plumbing (`RaftServer`, `HttpTransport`):** Queue serialization, HTTP framing, and timer scheduling stay outside Dafny/Quint and remain empirically tested. (`DurabilityGate` ensures scheduling bugs cannot release unauthorized effects while `awaiting_persist` or `halted`, though it cannot prevent an async queue deadlock.)
+5. **Toolchain TCB:** LemmaScript, Dafny/Z3, `lemmascript-quint`, and `quint`.
+6. **Out-of-scope Raft extensions:** Linearizable reads (`ReadIndex`), exactly-once client deduplication (§6.3), chunked `InstallSnapshot`, leader transfer, and formal proofs of Pre-Vote/CheckQuorum liveness.
 
 ---
 
 ## 8. Incremental Implementation Plan (Independently Reviewable Milestones)
 
-Each milestone lands as a self-contained PR/commit that leaves all existing tests, Dafny VCs, Quint checks, and mutation gates green.
+Each milestone lands as a standalone commit/PR leaving Dafny, Quint, mutation gates, MBT, unit/integration tests, and `demo:cluster` green.
 
-### Milestone 1 — Semantic Log Entries & Verified Projections (`src/raft.ts`, `src/raft.dfy`, `src/codec.ts`)
+### Milestone 1 — Semantic Log Entries, Unique Configs & Strict Codecs (`src/raft.ts`, `src/raft.dfy`, `src/codec.ts`)
 - **Scope:**
-  - Introduce `ClusterConfig`, `EntryPayload` (`command` / `config` / `noop`), and structured `LogEntry = { term, payload }` in `src/raft.ts`.
-  - Add `isValidVotingConfig`, `extractCommands`, and `effectiveConfig` in `src/raft.ts`; upgrade `canCompactLog` (adding `lastApplied` and `isValidVotingConfig`) and `canAcceptSnapshot` (adding `isValidVotingConfig`); update `logsAgreeUpTo`.
-  - Add strict versioned boundary codecs in `src/codec.ts` (`WAL_FORMAT_VERSION = 3`, `RPC_PROTOCOL_VERSION = 2`) rejecting unversioned/untagged/malformed WALs and RPCs fail-closed.
-  - Update `src/node.ts`, `src/storage-memory.ts`, `src/storage.ts`, `specs/raft*.qnt`, and existing tests to use `EntryPayload` directly (removing `"__raft_cfg__:"` / `"__raft_noop__"` string encoding from consensus code).
+  - Introduce `ClusterConfig`, `EntryPayload`, `LogEntry = { term, payload }`, `IndexedCommand`, `hasValidMembers`, `isValidVotingConfig`, `isValidConfigPayload`, `lastConfigOffsetInPrefix`, and `hasValidConfigAfterPrefix` in `src/raft.ts`.
+  - Upgrade `canCompactLog` (requiring `compactTo <= lastApplied`, `compactTo === snapshotAppliedIndex`, and `hasValidConfigAfterPrefix`), `canAcceptSnapshot` (requiring `isValidVotingConfig(reqConfig)`), and `logsAgreeUpTo`.
+  - Add strict boundary codecs in `src/codec.ts` (`WAL_FORMAT_VERSION = 3`, `RPC_PROTOCOL_VERSION = 2`) rejecting unversioned, untagged, malformed, or duplicate-member payloads fail-closed.
+  - Update `src/node.ts`, `src/storage*.ts`, `specs/raft*.qnt`, and tests to use `EntryPayload` directly (deleting legacy `"__raft_cfg__:"` / `"__raft_noop__"` string encoding).
 - **Acceptance Criteria:**
-  - `npm run verify:core` (0 errors, 0 axioms), `npm run quint:check`, `npm run test:mutate` (all 3 suites passing strict gate), `npm run test:mbt`, `npm test`, and `npm run demo:cluster` all green.
-  - Negative control **NC-1** passes (stripping/corrupting `payload.tag` fails boundary decoder & MBT).
+  - `npm run verify:core` (0 errors, 0 axioms), `npm run quint:check`, `npm run test:mutate` (all 3 suites passing strict gate), `npm run test:mbt`, `npm test`, and `npm run demo:cluster` all pass.
+  - Negative controls **NC-1a**, **NC-5a**, and **NC-5b** fail against injected faults.
 
 ### Milestone 2 — Unbounded Recovery Equivalence Proofs & Independent `KVRefModel` (`proofs/raft_recovery.dfy`, `test/state-machine-conformance.test.ts`)
 - **Scope:**
-  - Add `lemmascript.json` registering `proofs/raft_recovery.dfy` under `src/raft.ts`.
-  - Prove Theorems 2–6 (`extractCommands_concat`, `effectiveConfig_concat`, `compaction_preserves_recovery_equivalence`, `restart_preserves_recovery_equivalence`, `installSnapshot_preserves_recovery_equivalence`) with zero axioms (explicit hypotheses on `Decode(Encode(s)) == s` and `InitState`).
-  - Add `KVRefModel` (independent `Map`-based oracle) and reusable `assertStateMachineContract()` harness in `test/state-machine-conformance.test.ts`, testing `KVStateMachine` across randomized adversarial key traces (`__proto__`, `constructor`, `toString`, etc.) + compaction + `FileStorage` restart.
+  - Register `proofs/raft_recovery.dfy` under `src/raft.ts` in `lemmascript.json`.
+  - Formalize the four-state representation (`RepresentsLogicalLog`, `AppliedMatchesLog`, `clusterGenesisCfg` vs. unconfigured joiner) and prove Theorems 2–6 (`extractIndexedCommands_concat`, `effectiveConfig_matches_fold`/`_concat`, `compaction_preserves_recovery_equivalence`, `restart_preserves_recovery_equivalence`, `installSnapshot_preserves_recovery_equivalence`) with 0 axioms.
+  - Add `KVRefModel` (independent `Map`-based oracle tracking `lastAppliedIndex`) and `assertStateMachineContract()` in `test/state-machine-conformance.test.ts`, testing `KVStateMachine` on adversarial prototype keys, compaction, `FileStorage` reload, and in-place restart.
 - **Acceptance Criteria:**
   - `npm run verify:core` discharges all core VCs + all recovery-equivalence theorems with 0 errors and 0 axioms.
-  - Negative controls **NC-2** (faulty KV snapshot dropping `"__proto__"`) and **NC-5** (empty-config compaction) fail as expected.
+  - Negative control **NC-2** (faulty KV snapshot dropping `"__proto__"`) fails against `KVRefModel`.
 
-### Milestone 3 — Two-Phase Effect Authorization (`DurabilityGate`) (`src/raft.ts`, `src/node.ts`, `src/server.ts`)
+### Milestone 3 — Three-Stage `DurabilityGate` & Effect Authorization (`src/raft.ts`, `src/node.ts`, `src/server.ts`)
 - **Scope:**
-  - Add pure `GatePhase` (`ready` / `awaiting_persist` / `halted`), `DurabilityGate` transition rules, and the 6 pure effect-authorization predicates to `src/raft.ts` (and prove Theorem 7 in `proofs/raft_recovery.dfy`).
-  - Refactor `RaftNode` to hold confirmed `durable`, `pending`, and `gatePhase`—never mutating `durable` speculatively—exposing `confirmPersist()` and `failPersist()`.
-  - Simplify `RaftServer.processReady()` to a thin two-phase driver (`save` → `confirmPersist` / `failPersist` → execute authorized effects) while keeping existing public `RaftServer` APIs intact.
+  - Add `GatePhase`, Stage 1–3 pure transition/authorization guards (including originating-request suffix checks for `AppendEntriesResp`, both installed & already-committed branches for `InstallSnapshotResp`, and sequential `confirmSnapshotRestored`/`confirmApplied`), and prove Theorems 7–8 (including ambiguous post-rename disk recovery) in `proofs/raft_recovery.dfy`.
+  - Refactor `RaftNode` to separate confirmed `durable` from `pending` and `gatePhase`, exposing `confirmPersist()`, `failPersist()`, `nextEntryToApply()`, `confirmApplied()`, and `confirmSnapshotRestored()`.
+  - Simplify `RaftServer.processReady()` to a thin Stage 1→2→3 I/O driver preserving public `RaftServer` APIs.
 - **Acceptance Criteria:**
-  - Direct `RaftNode` unit tests confirm: calling `stepMessage()` while `awaiting_persist` or after `failPersist()` emits zero messages/applies/acks and leaves `durable` untouched.
-  - All existing integration tests (including persistence failure injection, dir `fsync` `EIO`, `HttpTransport`, and `demo:cluster`) pass without regression.
-  - Negative control **NC-3** passes.
+  - Direct `RaftNode` tests prove: `awaiting_persist` and `halted` emit zero effects; divergent equal-length `AppendEntriesResp` is unauthorized; delayed `InstallSnapshotResp` over committed logs is authorized; multi-entry `[NoOp, A, B]` batches advance `lastApplied` strictly one index at a time; mid-batch apply error halts further completion without advancing `lastApplied`.
+  - All integration tests (including persistence failure injection, dir `fsync` `EIO`, `HttpTransport`, and `demo:cluster`) pass.
+  - Negative controls **NC-3** and **NC-4** pass.
 
-### Milestone 4 — Integrated Quint Spec, Zero-Reconstruction MBT & Full Negative-Control Suite (`specs/raft_integrated.qnt`, `test/mbt-integrated.ts`, `test/negative-controls.test.ts`)
+### Milestone 4 — Integrated Quint Spec, Zero-Reconstruction MBT & Negative-Control Suite (`specs/raft_integrated.qnt`, `test/mbt-integrated.ts`, `test/negative-controls.test.ts`)
 - **Scope:**
-  - Author `specs/raft_integrated.qnt` (4 nodes: 3 voters + 1 joiner, semantic `LogEntry`, `DurabilityGate` with `persistOk`/`persistFail`, compaction, `InstallSnapshot`, `NoOp` election recovery, `crashAndRecover`, non-idempotent `appliedCmds`) with `CoreRaftSafetyInv`, `EffectAuthorizationInv`, `RecoveryEquivalenceInv`, `ClientAckDurabilityInv`, and 8 enforced non-vacuity observations.
-  - Author `test/mbt-integrated.ts` replaying `specs/raft_integrated.qnt` directly against 4 real `RaftNode`s + fault-injectable `MemoryStorage` + `HistoryStateMachine` (both with and without `reset()`), with **zero** reconstructed RPCs and full state/effect projection.
-  - Consolidate **NC-1..NC-6** in `test/negative-controls.test.ts` and wire `raft_integrated.qnt` + `mbt-integrated.ts` into `.github/workflows/verify.yml`.
+  - Author `specs/raft_integrated.qnt` (4 nodes: `C_old` + joiner `s4`, distinct `disk` & `durable`, `persistOk`/`persistFail(diskWroteNew)`/`crashBeforeConfirm(diskWroteNew)`, `nextIndex`-driven replication, compaction at `lastApplied`, `InstallSnapshot`, `NoOp` election recovery, step-by-step `applyNext` into `appliedHistory: List[IndexedCommand]`) with all 4 invariants and 10 enforced non-vacuity observations.
+  - Author `test/mbt-integrated.ts` replaying `specs/raft_integrated.qnt` against 4 real `RaftNode`s + fault-injectable storage + `HistoryStateMachine` (both with and without `reset()`) with **zero** reconstructed RPCs.
+  - Consolidate **NC-1a, NC-1b, NC-2, NC-3, NC-4, NC-5a, NC-5b, NC-6** in `test/negative-controls.test.ts` and wire `raft_integrated.qnt` + `mbt-integrated.ts` into `.github/workflows/verify.yml`.
 - **Acceptance Criteria:**
-  - `quint run specs/raft_integrated.qnt` passes with 0 invariant violations and 8/8 non-vacuity observations firing.
-  - `test/mbt-integrated.ts` replays ≥ 100 traces with 0 diffs, 100% required action coverage (including `persistFail`, `compact`, `installSnapshot`, `reconfig`, `crashAndRecover`), and zero synthetic RPC fallbacks.
-  - All 6 negative controls (**NC-1..NC-6**) fail cleanly against their injected faults in CI, keeping total `verify.yml` runtime under ~4 minutes.
+  - `quint run specs/raft_integrated.qnt` passes with 0 invariant violations and 10/10 observations firing (including `ambiguousPersistRecoverNewObs` and `installSnapshotOnJoinerBeforeConfigObs`).
+  - `test/mbt-integrated.ts` replays ≥ 100 traces with 0 diffs, 100% required action coverage, and zero synthetic RPC fallbacks.
+  - All 8 negative controls fail cleanly against their injected faults in CI, keeping total `verify.yml` runtime under ~4 minutes.
