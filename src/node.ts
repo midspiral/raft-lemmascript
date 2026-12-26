@@ -1220,6 +1220,24 @@ export class RaftNode {
     });
   }
 
+  /**
+   * Sans-I/O Stage 1 helper: emit a single `nextIndex`-driven replication RPC
+   * (`InstallSnapshotReq` or `AppendEntriesReq`) to `peer` if this node is a
+   * ready leader tracking `peer`. Leaves logical tick counters untouched.
+   */
+  replicateTo(peer: string): NodeReady {
+    return this.runStage1(() => {
+      if (
+        this.role !== "leader" ||
+        peer === this.id ||
+        (!this.isVotingMember(peer) && !this.catchUpRemovedPeers.has(peer))
+      ) {
+        return { messages: [], evidence: { type: "none" } };
+      }
+      return { messages: [this.buildReplicationMsg(peer)], evidence: { type: "none" } };
+    });
+  }
+
   // ── Public Stage 1 API: Client Command Proposal ────────────
 
   propose(command: string): {

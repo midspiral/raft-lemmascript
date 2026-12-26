@@ -136,3 +136,31 @@ runSimulation({
   maxSamples: 600,
   maxSteps: 30,
 });
+
+// 4. Integrated Spec (Replication + DurabilityGate + Crashes/Ambiguous Persist + Compaction + Membership + Apply/Client Ack)
+execFileSync("quint", ["typecheck", "specs/raft_integrated.qnt"], { stdio: "inherit", env });
+execFileSync(
+  "quint",
+  ["test", "specs/raft_integrated.qnt", "--main=raft_integrated", "--backend=typescript", "--max-samples=10"],
+  { stdio: "inherit", env },
+);
+runSimulation({
+  spec: "specs/raft_integrated.qnt",
+  main: "raft_integrated",
+  invariant: "IntegratedSafety",
+  expectedObservations: [
+    "persistFailKeepOldObs",
+    "ambiguousPersistRecoverNewObs",
+    "crashBeforeConfirmObs",
+    "immediateHeartbeatCommitObs",
+    "compactAfterApplyObs",
+    "installSnapshotOnJoinerBeforeConfigObs",
+    "joinerRefusesEmptyCompactObs",
+    "reconfigCompleteObs",
+    "noopRecoversPriorCommitObs",
+    "batchApplyWithNoOpObs",
+    "clientAckObs",
+  ],
+  maxSamples: 800,
+  maxSteps: 80,
+});
