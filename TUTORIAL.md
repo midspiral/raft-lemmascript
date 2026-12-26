@@ -87,14 +87,13 @@ That single toggle is the heart of Raft — and the heart of why we combine Lemm
 
 ## 2. What is the point of combining LemmaScript + `lemmascript-quint` + Quint?
 
-Look at the architecture of `raft-lemmascript`:
+Look at how the layers of `raft-lemmascript` fit together:
 
 ```text
   src/raft.ts  (real TypeScript Raft rules + //@ contracts)
        │
        ├──▶ LemmaScript / Dafny (src/raft.dfy + proofs/raft_recovery.dfy)
        │      Proves: code ⇒ contract + recovery equivalence for ALL cluster sizes N >= 1, ALL log lengths L >= 0
-       │      Result: 237 verified, 0 errors
        │
        └──▶ lemmascript-quint (src/raft.contracts.qnt)
               Compiles //@ contracts directly into Quint predicates & nondeterministic *_valid oracles
@@ -102,10 +101,10 @@ Look at the architecture of `raft-lemmascript`:
               ▼
          specs/raft.qnt, raft_snapshot.qnt, raft_membership.qnt, raft_integrated.qnt
               Simulates: contract ⇒ global Raft safety, effect authorization & recovery equivalence across concurrent nodes, crashes, ambiguous persistence, snapshots & reconfig
-              AND `mutate` drops one emitted contract clause at a time to test if every safety guard matters!
+              AND `mutate` drops one emitted contract clause at a time to test if every safety guard matters
               │
               ├──▶ quint-connect MBT (test/mbt.ts + test/mbt-node.ts + test/mbt-integrated.ts)
-              │      Replays 16,673 Quint steps against RaftCluster & real RaftNode (zero reconstructed RPCs, 0 diffs)
+              │      Replays Quint traces against RaftCluster & real RaftNode (zero reconstructed RPCs)
               │
               └──▶ Real runtime, conformance & negative-control tests (src/server.ts, FileStorage, HttpTransport, KVRefModel, NC-1a..NC-6)
                      Catches real async / disk / network / serialization / fault-injection bugs outside the pure math
@@ -115,16 +114,18 @@ Each layer catches a **completely different failure mode** that slips past the o
 
 | If you accidentally... | Dafny (`verify:core`) | Quint + `mutate` | MBT (`test:mbt`) | Integration (`npm test`) |
 |---|---|---|---|---|
-| Write an off-by-one in `mergeLog` or snapshot indexing that only triggers at $N > 3$ | **Catches statically for all $N, L$** | Misses (3-node finite model) | Misses (3-node traces) | Might miss |
-| **Forget the Figure 8 rule** (`log[idx-1].term === currentTerm`) in your spec & code | Passes! (A weaker contract is *easier* to prove!) | **Catches automatically in 15 states (`mutate`)** | Misses if spec also omits it | Usually misses without a hand-crafted Figure 8 test |
+| Write an off-by-one in `mergeLog` or snapshot indexing that only triggers at $N > 3$ | **Catches statically for all $N, L$** | Misses (finite small-cluster model) | Misses (finite small-cluster traces) | Might miss |
+| **Forget the Figure 8 rule** (`log[idx-1].term === currentTerm`) in your spec & code | Passes (a weaker contract is *easier* to prove) | **Catches automatically in 15 states (`mutate`)** | Misses if spec also omits it | Usually misses without a hand-crafted Figure 8 test |
 | **Drop one half of Joint Consensus** (`isJointQuorum`) | **Catches via `jointQuorum_intersects_both` lemma** *(would pass without that lemma)* | **Catches split-brain in 9–25 states (`mutate`)** | Misses if spec omits it | Usually misses |
-| **Let `RaftNode` drift** from the Quint protocol (e.g. forget to clear `votedFor`) | Passes (`raft.ts` untouched) | Passes (`.qnt` untouched) | **Catches at exact diverging step** | Might miss |
-| Introduce an **async `Promise` queue deadlock** in `RaftServer.propose()` *(really happened during this build!)* | Passes (outside pure core) | Passes (outside abstract model) | Passes (sans-I/O `RaftNode` is sync) | **Catches immediately!** |
+| **Let `RaftNode` drift** from the Quint protocol (e.g. forget to clear `votedFor` or drop an entry kind) | Passes (`raft.ts` untouched) | Passes (`.qnt` untouched) | **Catches at exact diverging step** | Might miss |
+| Introduce an **async bug in `RaftServer`** (e.g. a `propose()` queue deadlock or an old timeout canceling a reused-index waiter) | Passes (outside pure core) | Passes (outside abstract model) | Passes (sans-I/O `RaftNode` is sync) | **Catches immediately** |
 
 **That is the whole point:**
 - **LemmaScript** prevents algorithmic bugs for *all* sizes ($N = 3, 5, 51, 10{,}000$).
-- **`lemmascript-quint`** prevents the classic formal-verification blind spot — **writing a weak contract that Dafny happily proves `0 errors` on, but that isn't strong enough to keep the distributed system safe.**
-- **`quint-connect` MBT + integration tests** keep the real running TypeScript server locked to the verified design all the way down to real disk `fsync` and HTTP sockets.
+- **`lemmascript-quint`** prevents the classic formal-verification blind spot — **writing a weak contract that Dafny proves with `0 errors`, but that isn't strong enough to keep the distributed system safe.**
+- **`quint-connect` MBT + integration tests** keep the running TypeScript server locked to the verified design all the way down to real disk `fsync` and HTTP sockets.
+
+For exact proof links, premises, and trust boundaries, see **[What is proved?](VERIFICATION.md)**.
 
 ---
 
@@ -147,7 +148,7 @@ Dafny program verifier finished with 237 verified, 0 errors
 ```
 
 Open [`src/raft.ts`](src/raft.ts) and look at three functions to see what Dafny just proved for *all* $N \ge 1, L \ge 0$:
-- `findQuorumOverlap(a, b)` — constructively proves that **any two majorities of any size $N \ge 1$ share a voting node**.
+- `findQuorumOverlap(a, b)` — constructively proves that **any two majorities over the same voter list of size $N \ge 1$ share a voter**.
 - `mergeLog(log, prevLogIndex, entries)` — proves that a reordered `AppendEntries` RPC whose entries already match returns `log` untouched (never truncating a longer suffix!).
 - `canCommitIndex(...)` — contains the 3-part Figure 8 commit guard:
   ```ts
@@ -196,7 +197,7 @@ Without editing `src/raft.ts`, `lemmascript-quint` removes each `//@ ensures` cl
 
 Notice what this proves: **some guards are already constrained by explicit Dafny lemmas (for example, removing the `C_new` quorum conjunct from both `isJointQuorum` and its postcondition fails `jointQuorum_intersects_both` in `src/raft.dfy`), while multi-node protocol guards not tied to a separate local Dafny theorem—such as Figure 8's `log[idx - 1].term === currentTerm` in `canCommitIndex`, `canGrantVote`, `canCompactLog`, or `canAcceptSnapshot`—would still verify with `0 errors` in Dafny if omitted from both implementation and contract, and `lemmascript-quint mutate` catches those protocol omissions automatically with concrete multi-node counterexamples.**
 
-### Step 5: Replay 16,673 Quint steps against the real `RaftNode` code
+### Step 5: Replay Quint traces against the TypeScript implementations
 
 ```sh
 npm run test:mbt
@@ -236,7 +237,7 @@ Runs 65 tests (57 unit, integration & `KVRefModel` conformance tests + **8 conso
 | [`src/server.ts`](src/server.ts) + [`src/kv.ts`](src/kv.ts) + [`src/kv-cli.ts`](src/kv-cli.ts) | Async `RaftServer`, replicated `KVStateMachine`, multi-process CLI |
 | [`src/LiveClusterDemo.tsx`](src/LiveClusterDemo.tsx) + [`src/App.tsx`](src/App.tsx) | Browser live KV cluster + Figure 8 mutant visualizer |
 | [`scripts/demo-cluster.mjs`](scripts/demo-cluster.mjs) | 1-command 4-process OS `SIGKILL` + WAL + §7 + §6 demo |
-| [`DESIGN.md`](DESIGN.md) & [`RETROSPECTIVE.md`](RETROSPECTIVE.md) | Full architecture, trust boundary, and honest retrospective |
+| [`VERIFICATION.md`](VERIFICATION.md), [`DESIGN.md`](DESIGN.md) & [`RETROSPECTIVE.md`](RETROSPECTIVE.md) | Proof claims & premises, full architecture, and honest retrospective |
 
 Run the entire build + verification + MBT + mutation pipeline in one command:
 

@@ -1,6 +1,6 @@
 # Verification Architecture Redesign (`DESIGN_VERIFICATION.md`)
 
-> **Status:** Revised design proposal — incorporating review feedback on `edeaa5d` and `41f4057` before implementation.
+> **Historical proposal.** This document records the design before implementation. See [What is proved?](VERIFICATION.md) for the resulting guarantees and their assumptions.
 > **Baseline:** `raft-lemmascript` at `ddefc18` (all 33 tests, 107 Dafny VCs, 3,800 Quint traces, 7,657 MBT steps, 3 enforced mutation gates, and 4-process `demo:cluster` passing).
 
 ---
