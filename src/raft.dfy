@@ -428,42 +428,35 @@ lemma canAcceptAppend_ensures(currentTerm: int, reqTerm: int, log: seq<LogEntry>
 {
 }
 
-function findFirstConflictFrom(log: seq<LogEntry>, prevLogIndex: int, entries: seq<LogEntry>, offset: int): int
+function findFirstConflictInRange(log: seq<LogEntry>, prevLogIndex: int, entries: seq<LogEntry>, lo: int, hi: int): (res: int)
   requires (0 <= prevLogIndex)
   requires (prevLogIndex <= |log|)
-  requires (0 <= offset)
-  requires (offset <= |entries|)
-  ensures offset <= findFirstConflictFrom(log, prevLogIndex, entries, offset) <= |entries|
-  ensures prevLogIndex + findFirstConflictFrom(log, prevLogIndex, entries, offset) <= |log| || findFirstConflictFrom(log, prevLogIndex, entries, offset) == offset
-  decreases (|entries| - offset)
+  requires (0 <= lo)
+  requires (lo <= hi)
+  requires (hi <= |entries|)
+  ensures (lo <= res)
+  ensures (res <= hi)
+  ensures (prevLogIndex + res <= |log| || res == lo)
+  ensures forall j: int :: ((lo <= j) ==> (j < res) ==> (((prevLogIndex + j) < |log|) && (log[(prevLogIndex + j)].term == entries[j].term)))
+  ensures ((res < hi) ==> (((prevLogIndex + res) >= |log|) || (log[(prevLogIndex + res)].term != entries[res].term)))
+  decreases (hi - lo)
 {
-  if (offset == |entries|) then
-    |entries|
+  if (lo == hi) then
+    hi
   else
-    var pos := (prevLogIndex + offset);
-    if ((pos >= |log|) || (log[pos].term != entries[offset].term)) then
-      offset
+    if ((hi - lo) == 1) then
+      var pos := (prevLogIndex + lo);
+      if ((pos >= |log|) || (log[pos].term != entries[lo].term)) then
+        lo
+      else
+        hi
     else
-      findFirstConflictFrom(log, prevLogIndex, entries, (offset + 1))
-}
-
-lemma findFirstConflictFrom_ensures(log: seq<LogEntry>, prevLogIndex: int, entries: seq<LogEntry>, offset: int)
-  requires (0 <= prevLogIndex)
-  requires (prevLogIndex <= |log|)
-  requires (0 <= offset)
-  requires (offset <= |entries|)
-  decreases |entries| - offset
-  ensures (offset <= findFirstConflictFrom(log, prevLogIndex, entries, offset))
-  ensures (findFirstConflictFrom(log, prevLogIndex, entries, offset) <= |entries|)
-  ensures forall j: int :: ((offset <= j) ==> (j < findFirstConflictFrom(log, prevLogIndex, entries, offset)) ==> (((prevLogIndex + j) < |log|) && (log[(prevLogIndex + j)].term == entries[j].term)))
-  ensures ((findFirstConflictFrom(log, prevLogIndex, entries, offset) < |entries|) ==> (((prevLogIndex + findFirstConflictFrom(log, prevLogIndex, entries, offset)) >= |log|) || (log[(prevLogIndex + findFirstConflictFrom(log, prevLogIndex, entries, offset))].term != entries[findFirstConflictFrom(log, prevLogIndex, entries, offset)].term)))
-{
-  if offset < |entries| {
-    var pos := prevLogIndex + offset;
-    if !((pos >= |log|) || (log[pos].term != entries[offset].term)) {
-      findFirstConflictFrom_ensures(log, prevLogIndex, entries, offset + 1);
-    }
-  }
+      var mid := (lo + JSFloorDiv((hi - lo), 2));
+      var left := findFirstConflictInRange(log, prevLogIndex, entries, lo, mid);
+      if (left < mid) then
+        left
+      else
+        findFirstConflictInRange(log, prevLogIndex, entries, mid, hi)
 }
 
 function findFirstConflict(log: seq<LogEntry>, prevLogIndex: int, entries: seq<LogEntry>): int
@@ -472,7 +465,7 @@ function findFirstConflict(log: seq<LogEntry>, prevLogIndex: int, entries: seq<L
   ensures 0 <= findFirstConflict(log, prevLogIndex, entries) <= |entries|
   ensures prevLogIndex + findFirstConflict(log, prevLogIndex, entries) <= |log|
 {
-  findFirstConflictFrom(log, prevLogIndex, entries, 0)
+  findFirstConflictInRange(log, prevLogIndex, entries, 0, |entries|)
 }
 
 lemma findFirstConflict_ensures(log: seq<LogEntry>, prevLogIndex: int, entries: seq<LogEntry>)
@@ -483,7 +476,6 @@ lemma findFirstConflict_ensures(log: seq<LogEntry>, prevLogIndex: int, entries: 
   ensures forall j: int :: ((0 <= j) ==> (j < findFirstConflict(log, prevLogIndex, entries)) ==> (((prevLogIndex + j) < |log|) && (log[(prevLogIndex + j)].term == entries[j].term)))
   ensures ((findFirstConflict(log, prevLogIndex, entries) < |entries|) ==> (((prevLogIndex + findFirstConflict(log, prevLogIndex, entries)) >= |log|) || (log[(prevLogIndex + findFirstConflict(log, prevLogIndex, entries))].term != entries[findFirstConflict(log, prevLogIndex, entries)].term)))
 {
-  findFirstConflictFrom_ensures(log, prevLogIndex, entries, 0);
 }
 
 function takePrefix(log: seq<LogEntry>, count: int): seq<LogEntry>
@@ -601,37 +593,34 @@ lemma canCommitIndex_ensures(log: seq<LogEntry>, matchIndices: seq<int>, cluster
 {
 }
 
-function computeCommitIndexFrom(log: seq<LogEntry>, matchIndices: seq<int>, clusterSize: int, currentTerm: int, currentCommit: int, idx: int): int
+function computeCommitIndexInRange(log: seq<LogEntry>, matchIndices: seq<int>, clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int): (res: int)
   requires (clusterSize >= 1)
   requires (0 <= currentCommit)
   requires (currentCommit <= |log|)
-  requires (currentCommit <= idx)
-  requires (idx <= |log|)
-  decreases (idx - currentCommit)
+  requires (currentCommit <= lo)
+  requires (lo <= hi)
+  requires (hi <= |log|)
+  ensures (lo <= res)
+  ensures (res <= hi)
+  ensures ((res > lo) ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, res))
+  ensures forall k: int :: ((res < k) ==> (k <= hi) ==> !(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k)))
+  decreases (hi - lo)
 {
-  if (idx == currentCommit) then
-    currentCommit
+  if (lo == hi) then
+    lo
   else
-    if canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, idx) then
-      idx
+    if ((hi - lo) == 1) then
+      if canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, hi) then
+        hi
+      else
+        lo
     else
-      computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, (idx - 1))
-}
-
-lemma computeCommitIndexFrom_ensures(log: seq<LogEntry>, matchIndices: seq<int>, clusterSize: int, currentTerm: int, currentCommit: int, idx: int)
-  requires (clusterSize >= 1)
-  requires (0 <= currentCommit)
-  requires (currentCommit <= |log|)
-  requires (currentCommit <= idx)
-  requires (idx <= |log|)
-  ensures (currentCommit <= computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, idx))
-  ensures (computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, idx) <= idx)
-  ensures ((computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, idx) > currentCommit) ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, idx)))
-  ensures forall k: int :: ((computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, idx) < k) ==> (k <= idx) ==> !(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k)))
-{
-  if idx > currentCommit && !canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, idx) {
-    computeCommitIndexFrom_ensures(log, matchIndices, clusterSize, currentTerm, currentCommit, idx - 1);
-  }
+      var mid := (lo + JSFloorDiv((hi - lo), 2));
+      var right := computeCommitIndexInRange(log, matchIndices, clusterSize, currentTerm, currentCommit, mid, hi);
+      if (right > mid) then
+        right
+      else
+        computeCommitIndexInRange(log, matchIndices, clusterSize, currentTerm, currentCommit, lo, mid)
 }
 
 function computeCommitIndex(log: seq<LogEntry>, matchIndices: seq<int>, clusterSize: int, currentTerm: int, currentCommit: int): int
@@ -639,7 +628,7 @@ function computeCommitIndex(log: seq<LogEntry>, matchIndices: seq<int>, clusterS
   requires (0 <= currentCommit)
   requires (currentCommit <= |log|)
 {
-  computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, |log|)
+  computeCommitIndexInRange(log, matchIndices, clusterSize, currentTerm, currentCommit, currentCommit, |log|)
 }
 
 lemma computeCommitIndex_ensures(log: seq<LogEntry>, matchIndices: seq<int>, clusterSize: int, currentTerm: int, currentCommit: int)
@@ -651,7 +640,6 @@ lemma computeCommitIndex_ensures(log: seq<LogEntry>, matchIndices: seq<int>, clu
   ensures ((computeCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit) > currentCommit) ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, computeCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit)))
   ensures forall k: int :: ((computeCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit) < k) ==> (k <= |log|) ==> !(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k)))
 {
-  computeCommitIndexFrom_ensures(log, matchIndices, clusterSize, currentTerm, currentCommit, |log|);
 }
 
 function advanceFollowerCommit(currentCommit: int, leaderCommit: int, logLen: int): int
@@ -914,40 +902,35 @@ lemma canCommitJointIndex_ensures(log: seq<LogEntry>, oldMatchIndices: seq<int>,
 {
 }
 
-function computeJointCommitIndexFrom(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): int
+function computeJointCommitIndexInRange(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int): (res: int)
   requires (oldSize >= 1)
   requires (!(inJoint) || (newSize >= 1))
   requires (0 <= currentCommit)
   requires (currentCommit <= |log|)
-  requires (currentCommit <= idx)
-  requires (idx <= |log|)
-  decreases (idx - currentCommit)
+  requires (currentCommit <= lo)
+  requires (lo <= hi)
+  requires (hi <= |log|)
+  ensures (lo <= res)
+  ensures (res <= hi)
+  ensures ((res > lo) ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res))
+  ensures forall k: int :: ((res < k) ==> (k <= hi) ==> !(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))
+  decreases (hi - lo)
 {
-  if (idx == currentCommit) then
-    currentCommit
+  if (lo == hi) then
+    lo
   else
-    if canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) then
-      idx
+    if ((hi - lo) == 1) then
+      if canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, hi) then
+        hi
+      else
+        lo
     else
-      computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, (idx - 1))
-}
-
-lemma computeJointCommitIndexFrom_ensures(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int)
-  requires (oldSize >= 1)
-  requires (!(inJoint) || (newSize >= 1))
-  requires (0 <= currentCommit)
-  requires (currentCommit <= |log|)
-  requires (currentCommit <= idx)
-  requires (idx <= |log|)
-  decreases idx - currentCommit
-  ensures (currentCommit <= computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx))
-  ensures (computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) <= idx)
-  ensures ((computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) > currentCommit) ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx)))
-  ensures forall k: int :: ((computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) < k) ==> (k <= idx) ==> !(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))
-{
-  if idx > currentCommit && !canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx) {
-    computeJointCommitIndexFrom_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx - 1);
-  }
+      var mid := (lo + JSFloorDiv((hi - lo), 2));
+      var right := computeJointCommitIndexInRange(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, mid, hi);
+      if (right > mid) then
+        right
+      else
+        computeJointCommitIndexInRange(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, lo, mid)
 }
 
 function computeJointCommitIndex(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): int
@@ -956,7 +939,7 @@ function computeJointCommitIndex(log: seq<LogEntry>, oldMatchIndices: seq<int>, 
   requires (0 <= currentCommit)
   requires (currentCommit <= |log|)
 {
-  computeJointCommitIndexFrom(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, |log|)
+  computeJointCommitIndexInRange(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, currentCommit, |log|)
 }
 
 lemma computeJointCommitIndex_ensures(log: seq<LogEntry>, oldMatchIndices: seq<int>, oldSize: int, newMatchIndices: seq<int>, newSize: int, inJoint: bool, currentTerm: int, currentCommit: int)
@@ -969,7 +952,6 @@ lemma computeJointCommitIndex_ensures(log: seq<LogEntry>, oldMatchIndices: seq<i
   ensures ((computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) > currentCommit) ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit)))
   ensures forall k: int :: ((computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) < k) ==> (k <= |log|) ==> !(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))
 {
-  computeJointCommitIndexFrom_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, |log|);
 }
 
 function canStartTransition(phase: GatePhase): bool

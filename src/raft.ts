@@ -424,24 +424,32 @@ export function canAcceptAppend(
   return reqTerm >= currentTerm && prevLogMatches(log, prevLogIndex, prevLogTerm);
 }
 
-export function findFirstConflictFrom(
+//@ inline-ensures
+export function findFirstConflictInRange(
   log: LogEntry[],
   prevLogIndex: number,
   entries: LogEntry[],
-  offset: number,
+  lo: number,
+  hi: number,
 ): number {
   //@ verify
-  //@ contract Scans incoming AppendEntries from offset to find the first position where the follower log ends or has a conflicting term, or entries.length if all remaining entries match.
+  //@ contract Left-first divide-and-conquer scan in entries[lo..hi-1] for the first position where the follower log ends or has a conflicting term, or hi if all entries in [lo..hi-1] match (O(log n) stack depth).
   //@ requires 0 <= prevLogIndex && prevLogIndex <= log.length
-  //@ requires 0 <= offset && offset <= entries.length
-  //@ decreases entries.length - offset
-  //@ ensures offset <= \result && \result <= entries.length
-  //@ ensures forall(j, offset <= j && j < \result ==> prevLogIndex + j < log.length && log[prevLogIndex + j].term === entries[j].term)
-  //@ ensures \result < entries.length ==> (prevLogIndex + \result >= log.length || log[prevLogIndex + \result].term !== entries[\result].term)
-  if (offset === entries.length) return entries.length;
-  const pos = prevLogIndex + offset;
-  if (pos >= log.length || log[pos].term !== entries[offset].term) return offset;
-  return findFirstConflictFrom(log, prevLogIndex, entries, offset + 1);
+  //@ requires 0 <= lo && lo <= hi && hi <= entries.length
+  //@ decreases hi - lo
+  //@ ensures lo <= \result && \result <= hi
+  //@ ensures forall(j, lo <= j && j < \result ==> prevLogIndex + j < log.length && log[prevLogIndex + j].term === entries[j].term)
+  //@ ensures \result < hi ==> (prevLogIndex + \result >= log.length || log[prevLogIndex + \result].term !== entries[\result].term)
+  if (lo === hi) return hi;
+  if (hi - lo === 1) {
+    const pos = prevLogIndex + lo;
+    if (pos >= log.length || log[pos].term !== entries[lo].term) return lo;
+    return hi;
+  }
+  const mid = lo + Math.floor((hi - lo) / 2);
+  const left = findFirstConflictInRange(log, prevLogIndex, entries, lo, mid);
+  if (left < mid) return left;
+  return findFirstConflictInRange(log, prevLogIndex, entries, mid, hi);
 }
 
 export function findFirstConflict(
@@ -455,7 +463,7 @@ export function findFirstConflict(
   //@ ensures 0 <= \result && \result <= entries.length
   //@ ensures forall(j, 0 <= j && j < \result ==> prevLogIndex + j < log.length && log[prevLogIndex + j].term === entries[j].term)
   //@ ensures \result < entries.length ==> (prevLogIndex + \result >= log.length || log[prevLogIndex + \result].term !== entries[\result].term)
-  return findFirstConflictFrom(log, prevLogIndex, entries, 0);
+  return findFirstConflictInRange(log, prevLogIndex, entries, 0, entries.length);
 }
 
 export function takePrefix(log: LogEntry[], count: number): LogEntry[] {
@@ -527,27 +535,48 @@ export function canCommitIndex(
   );
 }
 
-export function computeCommitIndexFrom(
+//@ inline-ensures
+export function computeCommitIndexInRange(
   log: LogEntry[],
   matchIndices: number[],
   clusterSize: number,
   currentTerm: number,
   currentCommit: number,
-  idx: number,
+  lo: number,
+  hi: number,
 ): number {
   //@ verify
-  //@ contract Downward scan from idx for the highest commit-eligible index, falling back to currentCommit.
+  //@ contract Right-first divide-and-conquer search over (lo..hi] for the highest commit-eligible index, returning lo if none qualifies (O(log n) stack depth).
   //@ requires clusterSize >= 1 && 0 <= currentCommit && currentCommit <= log.length
-  //@ requires currentCommit <= idx && idx <= log.length
-  //@ decreases idx - currentCommit
-  //@ ensures currentCommit <= \result && \result <= idx
-  //@ ensures \result > currentCommit ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, \result)
-  //@ ensures forall(k, \result < k && k <= idx ==> !canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))
-  if (idx === currentCommit) return currentCommit;
-  if (canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, idx)) {
-    return idx;
+  //@ requires currentCommit <= lo && lo <= hi && hi <= log.length
+  //@ decreases hi - lo
+  //@ ensures lo <= \result && \result <= hi
+  //@ ensures \result > lo ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, \result)
+  //@ ensures forall(k, \result < k && k <= hi ==> !canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))
+  if (lo === hi) return lo;
+  if (hi - lo === 1) {
+    return canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, hi) ? hi : lo;
   }
-  return computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, idx - 1);
+  const mid = lo + Math.floor((hi - lo) / 2);
+  const right = computeCommitIndexInRange(
+    log,
+    matchIndices,
+    clusterSize,
+    currentTerm,
+    currentCommit,
+    mid,
+    hi,
+  );
+  if (right > mid) return right;
+  return computeCommitIndexInRange(
+    log,
+    matchIndices,
+    clusterSize,
+    currentTerm,
+    currentCommit,
+    lo,
+    mid,
+  );
 }
 
 export function computeCommitIndex(
@@ -563,7 +592,15 @@ export function computeCommitIndex(
   //@ ensures currentCommit <= \result && \result <= log.length
   //@ ensures \result > currentCommit ==> canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, \result)
   //@ ensures forall(k, \result < k && k <= log.length ==> !canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))
-  return computeCommitIndexFrom(log, matchIndices, clusterSize, currentTerm, currentCommit, log.length);
+  return computeCommitIndexInRange(
+    log,
+    matchIndices,
+    clusterSize,
+    currentTerm,
+    currentCommit,
+    currentCommit,
+    log.length,
+  );
 }
 
 export function advanceFollowerCommit(
@@ -785,7 +822,8 @@ export function canCommitJointIndex(
   );
 }
 
-export function computeJointCommitIndexFrom(
+//@ inline-ensures
+export function computeJointCommitIndexInRange(
   log: LogEntry[],
   oldMatchIndices: number[],
   oldSize: number,
@@ -794,19 +832,20 @@ export function computeJointCommitIndexFrom(
   inJoint: boolean,
   currentTerm: number,
   currentCommit: number,
-  idx: number,
+  lo: number,
+  hi: number,
 ): number {
   //@ verify
-  //@ contract Downward scan from idx for the highest joint-consensus commit-eligible index, falling back to currentCommit.
+  //@ contract Right-first divide-and-conquer search over (lo..hi] for the highest joint-consensus commit-eligible index, returning lo if none qualifies (O(log n) stack depth).
   //@ requires oldSize >= 1 && (!inJoint || newSize >= 1) && 0 <= currentCommit && currentCommit <= log.length
-  //@ requires currentCommit <= idx && idx <= log.length
-  //@ decreases idx - currentCommit
-  //@ ensures currentCommit <= \result && \result <= idx
-  //@ ensures \result > currentCommit ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, \result)
-  //@ ensures forall(k, \result < k && k <= idx ==> !canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))
-  if (idx === currentCommit) return currentCommit;
-  if (
-    canCommitJointIndex(
+  //@ requires currentCommit <= lo && lo <= hi && hi <= log.length
+  //@ decreases hi - lo
+  //@ ensures lo <= \result && \result <= hi
+  //@ ensures \result > lo ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, \result)
+  //@ ensures forall(k, \result < k && k <= hi ==> !canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))
+  if (lo === hi) return lo;
+  if (hi - lo === 1) {
+    return canCommitJointIndex(
       log,
       oldMatchIndices,
       oldSize,
@@ -815,12 +854,13 @@ export function computeJointCommitIndexFrom(
       inJoint,
       currentTerm,
       currentCommit,
-      idx,
+      hi,
     )
-  ) {
-    return idx;
+      ? hi
+      : lo;
   }
-  return computeJointCommitIndexFrom(
+  const mid = lo + Math.floor((hi - lo) / 2);
+  const right = computeJointCommitIndexInRange(
     log,
     oldMatchIndices,
     oldSize,
@@ -829,7 +869,21 @@ export function computeJointCommitIndexFrom(
     inJoint,
     currentTerm,
     currentCommit,
-    idx - 1,
+    mid,
+    hi,
+  );
+  if (right > mid) return right;
+  return computeJointCommitIndexInRange(
+    log,
+    oldMatchIndices,
+    oldSize,
+    newMatchIndices,
+    newSize,
+    inJoint,
+    currentTerm,
+    currentCommit,
+    lo,
+    mid,
   );
 }
 
@@ -849,7 +903,7 @@ export function computeJointCommitIndex(
   //@ ensures currentCommit <= \result && \result <= log.length
   //@ ensures \result > currentCommit ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, \result)
   //@ ensures forall(k, \result < k && k <= log.length ==> !canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))
-  return computeJointCommitIndexFrom(
+  return computeJointCommitIndexInRange(
     log,
     oldMatchIndices,
     oldSize,
@@ -857,6 +911,7 @@ export function computeJointCommitIndex(
     newSize,
     inJoint,
     currentTerm,
+    currentCommit,
     currentCommit,
     log.length,
   );

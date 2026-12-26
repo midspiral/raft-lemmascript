@@ -596,43 +596,53 @@ export class RaftNode {
       return emptyReady();
     }
     const preSnap = this.captureSnapshot();
-    let result: Stage1Result;
     try {
-      result = fn();
-    } catch (err) {
+      const result = fn();
+
+      // Verified Stage 1 -> Stage 2 branch: identical immutable reference short-circuits
+      // only on large logs (>512 entries); otherwise execute `nextGatePhaseOnPropose` directly.
+      const nextPhase: GatePhase =
+        preSnap.durable === this.durable && this.durable.log.length > 512
+          ? "ready"
+          : nextGatePhaseOnPropose(this._gatePhase, preSnap.durable, this.durable);
+
+      if (nextPhase === "ready") {
+        // Path 2A — Immediate Release (no durable state mutation)
+        this._applyStatus = deriveApplyStatus(this.durable.snapshotIndex, this.lastApplied);
+        const messages = this.authorizeOutboundMessages(result.messages, result.evidence);
+        return { messages, committedEntries: [] };
+      }
+
+      // Path 2B — Persisted Release: prepare persisted payload BEFORE arming pending state
+      // so a throwing serialization cannot leave a releasable pending transition behind.
+      const nextSnap = this.captureSnapshot();
+      const persist = this.toPersistedState(nextSnap.durable);
       this.restoreSnapshot(preSnap);
+      this.pending = {
+        nextSnap,
+        deferredMessages: result.messages,
+        evidence: result.evidence,
+      };
+      this._gatePhase = nextPhase; // "awaiting_persist"
+      return {
+        persist,
+        messages: [],
+        committedEntries: [],
+      };
+    } catch (err) {
+      // Option A (fail-closed): latch halted and clear pending before attempting
+      // rollback so the halt survives even if `restoreSnapshot` itself throws.
+      this.pending = null;
+      this._gatePhase = "halted";
+      try {
+        this.restoreSnapshot(preSnap);
+      } catch {
+        // Preserve halted state and rethrow the original transition exception.
+      }
+      this.pending = null;
+      this._gatePhase = "halted";
       throw err;
     }
-
-    // Verified Stage 1 -> Stage 2 branch: identical immutable reference short-circuits
-    // only on large logs (>512 entries); otherwise execute `nextGatePhaseOnPropose` directly.
-    const nextPhase: GatePhase =
-      preSnap.durable === this.durable && this.durable.log.length > 512
-        ? "ready"
-        : nextGatePhaseOnPropose(this._gatePhase, preSnap.durable, this.durable);
-
-    if (nextPhase === "ready") {
-      // Path 2A — Immediate Release (no durable state mutation)
-      this._applyStatus = deriveApplyStatus(this.durable.snapshotIndex, this.lastApplied);
-      const messages = this.authorizeOutboundMessages(result.messages, result.evidence);
-      return { messages, committedEntries: [] };
-    }
-
-    // Path 2B — Persisted Release: capture pending next state, roll back to preSnap,
-    // latch awaiting_persist, and emit ZERO outbound messages / apply effects!
-    const nextSnap = this.captureSnapshot();
-    this.restoreSnapshot(preSnap);
-    this.pending = {
-      nextSnap,
-      deferredMessages: result.messages,
-      evidence: result.evidence,
-    };
-    this._gatePhase = nextPhase; // "awaiting_persist"
-    return {
-      persist: this.toPersistedState(nextSnap.durable),
-      messages: [],
-      committedEntries: [],
-    };
   }
 
   // ── Public Stage 2B & Stage 3 DurabilityGate API ───────────
@@ -642,6 +652,10 @@ export class RaftNode {
    * has durably resolved. Atomically installs the pending durable state,
    * updates `applyStatus`, authorizes deferred outbound RPCs against confirmed
    * `durable`, and returns the released `NodeReady`.
+   *
+   * If deferred authorization throws after successful persistence, retains the
+   * newly confirmed durable state (matching storage), clears pending state,
+   * latches `gatePhase = "halted"`, and rethrows.
    */
   confirmPersist(): NodeReady {
     if (!canConfirmPersist(this._gatePhase) || this.pending === null) {
@@ -650,17 +664,25 @@ export class RaftNode {
     const prevSnapshotIndex = this.durable.snapshotIndex;
     const { nextSnap, deferredMessages, evidence } = this.pending;
     this.pending = null;
-    this.restoreSnapshot(nextSnap);
-    this._applyStatus = deriveApplyStatus(this.durable.snapshotIndex, this.lastApplied);
-    this._gatePhase = "ready";
-    const messages = this.authorizeOutboundMessages(deferredMessages, evidence);
-    const snapshotNeedsRestore =
-      this.durable.snapshotIndex > prevSnapshotIndex ? this.pendingSnapshotRestore() : null;
-    return {
-      messages,
-      committedEntries: [],
-      installedSnapshot: snapshotNeedsRestore ?? undefined,
-    };
+    try {
+      this.restoreSnapshot(nextSnap);
+      this._applyStatus = deriveApplyStatus(this.durable.snapshotIndex, this.lastApplied);
+      this._gatePhase = "ready";
+      const messages = this.authorizeOutboundMessages(deferredMessages, evidence);
+      const snapshotNeedsRestore =
+        this.durable.snapshotIndex > prevSnapshotIndex ? this.pendingSnapshotRestore() : null;
+      return {
+        messages,
+        committedEntries: [],
+        installedSnapshot: snapshotNeedsRestore ?? undefined,
+      };
+    } catch (err) {
+      // Storage has already persisted `nextSnap.durable`: retain confirmed durable
+      // state so memory never disagrees with storage, clear pending, latch halted.
+      this.pending = null;
+      this._gatePhase = "halted";
+      throw err;
+    }
   }
 
   /**

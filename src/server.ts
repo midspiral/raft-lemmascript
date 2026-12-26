@@ -409,7 +409,13 @@ export class RaftServer<R = unknown> {
         return false;
       }
       const appliedAtCapture = this._node.lastApplied;
-      const compactRes = this._node.compact(appliedAtCapture, snapData, appliedAtCapture);
+      let compactRes: ReturnType<RaftNode["compact"]>;
+      try {
+        compactRes = this._node.compact(appliedAtCapture, snapData, appliedAtCapture);
+      } catch (err) {
+        await this.failClosed(err, "Consensus failure");
+        return false;
+      }
       if (compactRes.ok && compactRes.ready.persist) {
         try {
           await this.storage.save(compactRes.ready.persist);
@@ -422,7 +428,13 @@ export class RaftServer<R = unknown> {
           this._node.failPersist();
           return false;
         }
-        this._node.confirmPersist();
+        try {
+          this._node.confirmPersist();
+        } catch (err) {
+          this._node.failApply();
+          await this.failClosed(err, "Consensus failure");
+          return false;
+        }
       }
     }
 
@@ -446,7 +458,19 @@ export class RaftServer<R = unknown> {
           },
         };
       }
-      const res = this._node.propose(command);
+      let res: ReturnType<RaftNode["propose"]>;
+      try {
+        res = this._node.propose(command);
+      } catch (err) {
+        await this.failClosed(err, "Consensus failure");
+        return {
+          immediate: {
+            ok: false,
+            leaderId: null,
+            error: this.failureReason("Consensus failure"),
+          },
+        };
+      }
       if (!res.ok || res.index === undefined || res.term === undefined) {
         return { immediate: { ok: false, leaderId: res.leaderId, error: "Not leader" } };
       }
@@ -487,7 +511,16 @@ export class RaftServer<R = unknown> {
           reason: this.failureReason("Server not running"),
         };
       }
-      const res = this._node.proposeConfigChange(newMembers);
+      let res: ReturnType<RaftNode["proposeConfigChange"]>;
+      try {
+        res = this._node.proposeConfigChange(newMembers);
+      } catch (err) {
+        await this.failClosed(err, "Consensus failure");
+        return {
+          ok: false,
+          reason: this.failureReason("Consensus failure"),
+        };
+      }
       if (!res.ok) {
         return { ok: false, reason: res.reason };
       }
@@ -515,7 +548,13 @@ export class RaftServer<R = unknown> {
         return false;
       }
       const appliedAtCapture = this._node.lastApplied;
-      const res = this._node.compact(appliedAtCapture, snapData, appliedAtCapture);
+      let res: ReturnType<RaftNode["compact"]>;
+      try {
+        res = this._node.compact(appliedAtCapture, snapData, appliedAtCapture);
+      } catch (err) {
+        await this.failClosed(err, "Consensus failure");
+        return false;
+      }
       if (!res.ok) return false;
       return await this.processReady(res.ready);
     });

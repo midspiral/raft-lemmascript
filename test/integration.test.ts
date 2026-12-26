@@ -1488,3 +1488,55 @@ test("NC-4 (negative control): skipping reset on in-place restart with snapshotI
     await s1.stop();
   }
 });
+
+test("RaftServer fail-closed second layer: internal transition exception in propose() halts server, blocks reads, stops RPCs, and recovers from storage", async () => {
+  const net = new InMemoryNetwork();
+  const storage = new MemoryStorage();
+  const kv = new KVStateMachine();
+  const errors: Error[] = [];
+
+  const s1 = new RaftServer({
+    id: "s1",
+    initialMembers: ["s1"],
+    storage,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: kv,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+    onError: err => errors.push(err),
+  });
+
+  try {
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "s1 elected");
+    assert.equal((await s1.propose(JSON.stringify({ op: "set", key: "k1", value: "v1" }))).ok, true);
+
+    // Inject a Stage 1 exception during propose() via toPersistedState
+    (s1.node as unknown as { toPersistedState: () => never }).toPersistedState = () => {
+      throw new Error("injected propose persist serialization failure");
+    };
+    const bad = await s1.propose(JSON.stringify({ op: "set", key: "k2", value: "v2" }));
+    assert.equal(bad.ok, false);
+    assert.match(bad.error ?? "", /Consensus failure/);
+    assert.equal(s1.isRunning, false, "RaftServer must fail closed after consensus exception");
+    assert.equal(s1.node.gatePhase, "halted");
+    assert.equal(s1.canReadLocalState, false);
+    assert.throws(() => s1.readState(sm => (sm as KVStateMachine).get("k1")), /Consensus failure|unavailable|halted/i);
+    assert.ok(errors.some(e => e.message.includes("injected propose persist serialization failure")));
+
+    // Restart cleanly from storage -> k1 recovered, k2 never persisted, new writes succeed
+    await s1.start();
+    await waitUntil(
+      () => s1.isRunning && s1.node.role === "leader" && s1.canReadLocalState && kv.get("k1") === "v1",
+      "s1 recovered from storage after consensus failure",
+    );
+    assert.equal(s1.readState(sm => (sm as KVStateMachine).get("k1")), "v1");
+    assert.equal(s1.readState(sm => (sm as KVStateMachine).get("k2")), undefined);
+    assert.equal((await s1.propose(JSON.stringify({ op: "set", key: "k3", value: "v3" }))).ok, true);
+    assert.equal(s1.readState(sm => (sm as KVStateMachine).get("k3")), "v3");
+  } finally {
+    await s1.stop();
+  }
+});

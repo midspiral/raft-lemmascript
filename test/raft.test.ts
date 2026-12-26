@@ -1729,3 +1729,280 @@ test("DurabilityGate AppendEntries: rejected same-term divergent request leaves 
   assert.deepEqual(snapFollower.log, [commandEntry(1, "A")], "rejected snapshot-overlap request must leave suffix unchanged");
   assert.equal(snapFollower.commitIndex, 1);
 });
+
+test("ISSUES.md P1: 20,001-entry election (computeJointCommitIndex) and full-log replication (findFirstConflict) complete without stack overflow", () => {
+  const N = 20_001;
+  const members = ["s1", "s2", "s3"];
+  const sharedLog = Array.from({ length: N }, (_, i) => commandEntry(1, `k${i + 1}`));
+  const baseWal = {
+    formatVersion: WAL_FORMAT_VERSION,
+    currentTerm: 1,
+    votedFor: "s1",
+    snapshotIndex: 0,
+    snapshotTerm: 0,
+    snapshotData: "",
+    snapshotConfig: { oldMembers: members, newMembers: members, inJoint: false },
+    log: sharedLog,
+  };
+
+  // Direct verified-core O(log n) checks on 20,001 entries
+  assert.equal(findFirstConflict(sharedLog, 0, sharedLog), N);
+  assert.equal(computeCommitIndex(sharedLog, [N, N, 0], 3, 2, 0), 0);
+  assert.equal(computeCommitIndex(sharedLog, [N, N, 0], 3, 1, 0), N);
+
+  // 1. Election reproduction: restart s1 & s2 with 20,001 uncompacted term-1 entries and snapshotIndex=0.
+  // s1 starts term-2 election, wins s2's vote, appends term-2 no-op at 20,002, runs computeJointCommitIndex,
+  // and cleanly returns `persist` without RangeError (persist-before-send preserved!).
+  const s1 = new RaftNode({ id: "s1", initialMembers: members, persisted: baseWal, preVote: false });
+  const s2 = new RaftNode({ id: "s2", initialMembers: members, persisted: baseWal, preVote: false });
+  assert.equal(s1.log.length, N);
+  assert.equal(s1.commitIndex, 0);
+
+  const electReady = s1.startElection();
+  assert.ok(electReady.persist, "term-2 election must require persistence");
+  const { released: electRel } = driveReady(s1, electReady);
+  const rvToS2 = electRel.messages.find(m => m.type === "RequestVoteReq" && m.to === "s2");
+  assert.ok(rvToS2);
+
+  const voteReady = s2.stepMessage(rvToS2);
+  assert.ok(voteReady.persist);
+  const { released: voteRel } = driveReady(s2, voteReady);
+  const rvResp = voteRel.messages.find(m => m.type === "RequestVoteResp" && m.to === "s1");
+  assert.ok(rvResp && rvResp.type === "RequestVoteResp" && rvResp.granted);
+
+  // Winning s2's vote appends term-2 no-op at 20,002 and invokes computeJointCommitIndex over 20,002 entries.
+  const winReady = s1.stepMessage(rvResp);
+  assert.ok(winReady.persist, "winning election with §8 no-op must return persist before sending RPCs");
+  assert.equal(winReady.messages.length, 0, "zero RPCs emitted before persist confirmation");
+  assert.equal(winReady.persist.log.length, N + 1);
+  assert.equal(s1.log.length, N, "confirmed durable remains at 20,001 until confirmPersist()");
+  const { released: winRel } = driveReady(s1, winReady);
+  assert.equal(s1.role, "leader");
+  assert.equal(s1.log.length, N + 1);
+
+  // Replicate index 20,002 to s2 and verify leader commits 20,002 cleanly
+  const aeToS2 = winRel.messages.find(m => m.type === "AppendEntriesReq" && m.to === "s2");
+  assert.ok(aeToS2);
+  const { released: s2Ack } = driveReady(s2, s2.stepMessage(aeToS2));
+  const aeResp = s2Ack.messages.find(m => m.type === "AppendEntriesResp" && m.to === "s1");
+  assert.ok(aeResp && aeResp.type === "AppendEntriesResp" && aeResp.success && aeResp.matchIdx === N + 1);
+  driveReady(s1, s1.stepMessage(aeResp));
+  assert.equal(s1.commitIndex, N + 1);
+
+  // 2. Replication reproduction: send follower s2 an AppendEntriesReq with prevLogIdx=0 and all 20,001 matching entries
+  const fullOverlapReady = s2.stepMessage({
+    protocolVersion: RPC_PROTOCOL_VERSION,
+    type: "AppendEntriesReq",
+    term: 2,
+    from: "s1",
+    to: "s2",
+    prevLogIdx: 0,
+    prevLogTerm: 0,
+    entries: sharedLog,
+    leaderCommit: 0,
+  });
+  assert.equal(fullOverlapReady.persist, undefined, "matching prefix must not truncate or mutate durable log");
+  assert.equal(fullOverlapReady.messages.length, 1);
+  assert.equal(fullOverlapReady.messages[0].type, "AppendEntriesResp");
+  assert.equal(fullOverlapReady.messages[0].success, true);
+  assert.equal(fullOverlapReady.messages[0].matchIdx, N);
+  assert.equal(s2.log.length, N + 1, "longer matching suffix at 20,002 preserved");
+});
+
+test("DurabilityGate Option A exception atomicity: fn(), secondary rollback error, immediate auth, toPersistedState(), and confirmPersist() deferred auth fail closed and recover cleanly", () => {
+  type NodePriv = {
+    authorizeOutboundMessages: (...args: unknown[]) => unknown;
+    toPersistedState: (...args: unknown[]) => unknown;
+    restoreSnapshot: (...args: unknown[]) => unknown;
+  };
+
+  function assertHaltedWithZeroEffects(node: RaftNode) {
+    assert.equal(node.gatePhase, "halted");
+    assert.equal(node.canReadLocalState(), false, "guarded local reads must be blocked while halted");
+    // No pending confirmation capable of releasing effects
+    const c = node.confirmPersist();
+    assert.equal(c.persist, undefined);
+    assert.equal(c.messages.length, 0);
+    assert.equal(c.installedSnapshot, undefined);
+    // Subsequent transitions emit zero RPCs and zero persistence requests
+    const t = node.tick();
+    assert.equal(t.persist, undefined);
+    assert.equal(t.messages.length, 0);
+    const e = node.startElection();
+    assert.equal(e.persist, undefined);
+    assert.equal(e.messages.length, 0);
+    const p = node.propose("after-halt");
+    assert.equal(p.ok, false);
+    assert.equal(p.ready.messages.length, 0);
+    const r = node.stepMessage({
+      protocolVersion: RPC_PROTOCOL_VERSION,
+      type: "RequestVoteReq",
+      term: node.currentTerm + 5,
+      from: "s2",
+      to: node.id,
+      lastLogIdx: 0,
+      lastLogTerm: 0,
+    });
+    assert.equal(r.persist, undefined);
+    assert.equal(r.messages.length, 0);
+  }
+
+  // Sanity: ordinary rejection paths & awaiting_persist no-op behavior remain intact
+  {
+    const n = new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], preVote: false });
+    const awaiting = n.startElection();
+    assert.ok(awaiting.persist);
+    assert.equal(n.gatePhase, "awaiting_persist");
+    assert.equal(n.tick().messages.length, 0);
+    assert.equal(n.propose("blocked").ok, false);
+    assert.equal(n.gatePhase, "awaiting_persist", "no-ops while awaiting_persist must not halt");
+    const rel = n.confirmPersist();
+    assert.equal(n.gatePhase, "ready");
+    assert.ok(rel.messages.length > 0);
+  }
+
+  // Case 1: Exception inside fn() (throwing rng during startElection) -> rolls back preSnap, halts, recovers cleanly
+  {
+    let shouldThrow = false;
+    const n = new RaftNode({
+      id: "s1",
+      initialMembers: ["s1", "s2", "s3"],
+      preVote: false,
+      rng: () => {
+        if (shouldThrow) throw new Error("injected fn() fault");
+        return 0.5;
+      },
+    });
+    const saved = n.persistedSnapshot();
+    shouldThrow = true;
+    assert.throws(() => n.startElection(), /injected fn\(\) fault/);
+    assert.equal(n.currentTerm, 0, "preSnap term must be restored");
+    assert.equal(n.votedFor, "", "preSnap votedFor must be restored");
+    assert.equal(n.role, "follower", "preSnap role must be restored");
+    assertHaltedWithZeroEffects(n);
+
+    // Recovery from storage works cleanly
+    const recovered = new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], persisted: saved, preVote: false });
+    assert.equal(recovered.gatePhase, "ready");
+    assert.equal(recovered.canReadLocalState(), true);
+    assert.ok(recovered.startElection().persist);
+  }
+
+  // Case 1b: Halt survives even if restoreSnapshot() itself throws during rollback, and original error is rethrown!
+  {
+    let shouldThrow = false;
+    const n = new RaftNode({
+      id: "s1",
+      initialMembers: ["s1", "s2", "s3"],
+      preVote: false,
+      rng: () => {
+        if (shouldThrow) throw new Error("primary stage1 error");
+        return 0.5;
+      },
+    });
+    (n as unknown as NodePriv).restoreSnapshot = () => {
+      throw new Error("secondary restore error");
+    };
+    shouldThrow = true;
+    assert.throws(() => n.startElection(), /primary stage1 error/);
+    assertHaltedWithZeroEffects(n);
+  }
+
+  // Case 2: Exception inside immediate Path 2A authorization -> rolls back commitIndex advancement, halts, recovers
+  {
+    const follower = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"], preVote: false });
+    const initReady = follower.stepMessage({
+      protocolVersion: RPC_PROTOCOL_VERSION,
+      type: "AppendEntriesReq",
+      term: 1,
+      from: "s1",
+      to: "s2",
+      prevLogIdx: 0,
+      prevLogTerm: 0,
+      entries: [commandEntry(1, "A")],
+      leaderCommit: 0,
+    });
+    const saved = initReady.persist!;
+    follower.confirmPersist();
+    assert.equal(follower.commitIndex, 0);
+
+    (follower as unknown as NodePriv).authorizeOutboundMessages = () => {
+      throw new Error("injected immediate auth fault");
+    };
+    assert.throws(
+      () =>
+        follower.stepMessage({
+          protocolVersion: RPC_PROTOCOL_VERSION,
+          type: "AppendEntriesReq",
+          term: 1,
+          from: "s1",
+          to: "s2",
+          prevLogIdx: 1,
+          prevLogTerm: 1,
+          entries: [],
+          leaderCommit: 1,
+        }),
+      /injected immediate auth fault/,
+    );
+    assert.equal(follower.commitIndex, 0, "Path 2A rollback must restore preSnap commitIndex");
+    assertHaltedWithZeroEffects(follower);
+
+    const recovered = new RaftNode({ id: "s2", initialMembers: ["s1", "s2", "s3"], persisted: saved, preVote: false });
+    assert.equal(recovered.gatePhase, "ready");
+    assert.equal(recovered.canReadLocalState(), true);
+    assert.equal(recovered.log.length, 1);
+  }
+
+  // Case 3: Exception inside toPersistedState() (Path 2B) -> rolls back, halts, and leaves NO pending confirmation!
+  {
+    const n = new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], preVote: false });
+    const saved = n.persistedSnapshot();
+    (n as unknown as NodePriv).toPersistedState = () => {
+      throw new Error("injected toPersistedState fault");
+    };
+    assert.throws(() => n.startElection(), /injected toPersistedState fault/);
+    assert.equal(n.currentTerm, 0, "durable term must stay at preSnap");
+    assert.equal(n.role, "follower");
+    // Specifically verifies the bug reproduced on b882d82: confirmPersist() MUST NOT release anything!
+    assertHaltedWithZeroEffects(n);
+    assert.equal(n.currentTerm, 0, "confirmPersist() after toPersistedState throw must not advance durable state");
+
+    const recovered = new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], persisted: saved, preVote: false });
+    assert.equal(recovered.gatePhase, "ready");
+    assert.equal(recovered.canReadLocalState(), true);
+  }
+
+  // Case 4: Exception inside deferred authorization during confirmPersist() AFTER successful storage.save() ->
+  // MUST retain the newly confirmed durable state (matching storage!), latch halted, emit zero effects, and recover!
+  {
+    const n = new RaftNode({ id: "s1", initialMembers: ["s1", "s2", "s3"], preVote: false });
+    const electReady = n.startElection();
+    assert.ok(electReady.persist);
+    // Simulate successful storage.save(electReady.persist)
+    const persistedOnDisk = electReady.persist;
+    assert.equal(persistedOnDisk.currentTerm, 1);
+    assert.equal(persistedOnDisk.votedFor, "s1");
+
+    (n as unknown as NodePriv).authorizeOutboundMessages = () => {
+      throw new Error("injected deferred auth fault");
+    };
+    assert.throws(() => n.confirmPersist(), /injected deferred auth fault/);
+
+    // Must retain the newly persisted durable state (term 1, votedFor s1) so memory agrees with disk!
+    assert.equal(n.currentTerm, 1, "confirmPersist() failure must retain newly persisted currentTerm");
+    assert.equal(n.votedFor, "s1", "confirmPersist() failure must retain newly persisted votedFor");
+    assertHaltedWithZeroEffects(n);
+
+    // Recovering from storage observes the newly persisted term 1 cleanly
+    const recovered = new RaftNode({
+      id: "s1",
+      initialMembers: ["s1", "s2", "s3"],
+      persisted: persistedOnDisk,
+      preVote: false,
+    });
+    assert.equal(recovered.gatePhase, "ready");
+    assert.equal(recovered.canReadLocalState(), true);
+    assert.equal(recovered.currentTerm, 1);
+    assert.equal(recovered.votedFor, "s1");
+  }
+});

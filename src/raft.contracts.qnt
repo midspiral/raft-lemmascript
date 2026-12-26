@@ -417,22 +417,22 @@ module raft_contracts {
   pure def canAcceptAppend_valid(currentTerm: int, reqTerm: int, log: List[LogEntry], prevLogIndex: int, prevLogTerm: int): Set[bool] =
     Set(true, false).filter(_r => canAcceptAppend_ensures(currentTerm, reqTerm, log, prevLogIndex, prevLogTerm, _r))
 
-  pure def findFirstConflictFrom_requires(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], offset: int): bool =
-    ((0 <= prevLogIndex)) and ((prevLogIndex <= log.length())) and ((0 <= offset)) and ((offset <= entries.length()))
+  pure def findFirstConflictInRange_requires(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], lo: int, hi: int): bool =
+    ((0 <= prevLogIndex)) and ((prevLogIndex <= log.length())) and ((0 <= lo)) and ((lo <= hi)) and ((hi <= entries.length()))
 
-  pure def findFirstConflictFrom_ensures(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], offset: int, res: int): bool =
-    ((offset <= res)) and
-    ((res <= entries.length())) and
-    (offset.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) and (log[(prevLogIndex + j)].term == entries[j].term)))) and
-    (((res < entries.length()) implies (((prevLogIndex + res) >= log.length()) or (log[(prevLogIndex + res)].term != entries[res].term))))
+  pure def findFirstConflictInRange_ensures(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], lo: int, hi: int, res: int): bool =
+    ((lo <= res)) and
+    ((res <= hi)) and
+    (lo.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) and (log[(prevLogIndex + j)].term == entries[j].term)))) and
+    (((res < hi) implies (((prevLogIndex + res) >= log.length()) or (log[(prevLogIndex + res)].term != entries[res].term))))
 
-  // Nondeterministic oracle: ALL return values permitted by findFirstConflictFrom's LemmaScript contract
-  pure def findFirstConflictFrom_valid(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], offset: int): Set[int] =
-    offset.to(entries.length()).filter(_r => findFirstConflictFrom_ensures(log, prevLogIndex, entries, offset, _r))
+  // Nondeterministic oracle: ALL return values permitted by findFirstConflictInRange's LemmaScript contract
+  pure def findFirstConflictInRange_valid(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], lo: int, hi: int): Set[int] =
+    lo.to(hi).filter(_r => findFirstConflictInRange_ensures(log, prevLogIndex, entries, lo, hi, _r))
 
-  // Contract-backed selector (unique when findFirstConflictFrom's contract is uniquely determining)
-  pure def findFirstConflictFrom(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], offset: int): int =
-    findFirstConflictFrom_valid(log, prevLogIndex, entries, offset).fold(-1, (_acc, _r) => _r)
+  // Contract-backed selector (unique when findFirstConflictInRange's contract is uniquely determining)
+  pure def findFirstConflictInRange(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], lo: int, hi: int): int =
+    findFirstConflictInRange_valid(log, prevLogIndex, entries, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def findFirstConflict_requires(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry]): bool =
     ((0 <= prevLogIndex)) and ((prevLogIndex <= log.length()))
@@ -492,22 +492,22 @@ module raft_contracts {
   pure def canCommitIndex_valid(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, idx: int): Set[bool] =
     Set(true, false).filter(_r => canCommitIndex_ensures(log, matchIndices, clusterSize, currentTerm, currentCommit, idx, _r))
 
-  pure def computeCommitIndexFrom_requires(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, idx: int): bool =
-    ((clusterSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length())) and ((currentCommit <= idx)) and ((idx <= log.length()))
+  pure def computeCommitIndexInRange_requires(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int): bool =
+    ((clusterSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length())) and ((currentCommit <= lo)) and ((lo <= hi)) and ((hi <= log.length()))
 
-  pure def computeCommitIndexFrom_ensures(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, idx: int, res: int): bool =
-    ((currentCommit <= res)) and
-    ((res <= idx)) and
-    (((res > currentCommit) implies canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, res))) and
-    ((res + 1).to(idx).forall(k => not(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))))
+  pure def computeCommitIndexInRange_ensures(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int, res: int): bool =
+    ((lo <= res)) and
+    ((res <= hi)) and
+    (((res > lo) implies canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, res))) and
+    ((res + 1).to(hi).forall(k => not(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))))
 
-  // Nondeterministic oracle: ALL return values permitted by computeCommitIndexFrom's LemmaScript contract
-  pure def computeCommitIndexFrom_valid(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, idx: int): Set[int] =
-    currentCommit.to(idx).filter(_r => computeCommitIndexFrom_ensures(log, matchIndices, clusterSize, currentTerm, currentCommit, idx, _r))
+  // Nondeterministic oracle: ALL return values permitted by computeCommitIndexInRange's LemmaScript contract
+  pure def computeCommitIndexInRange_valid(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int): Set[int] =
+    lo.to(hi).filter(_r => computeCommitIndexInRange_ensures(log, matchIndices, clusterSize, currentTerm, currentCommit, lo, hi, _r))
 
-  // Contract-backed selector (unique when computeCommitIndexFrom's contract is uniquely determining)
-  pure def computeCommitIndexFrom(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, idx: int): int =
-    computeCommitIndexFrom_valid(log, matchIndices, clusterSize, currentTerm, currentCommit, idx).fold(-1, (_acc, _r) => _r)
+  // Contract-backed selector (unique when computeCommitIndexInRange's contract is uniquely determining)
+  pure def computeCommitIndexInRange(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int): int =
+    computeCommitIndexInRange_valid(log, matchIndices, clusterSize, currentTerm, currentCommit, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def computeCommitIndex_requires(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int): bool =
     ((clusterSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length()))
@@ -683,22 +683,22 @@ module raft_contracts {
   pure def canCommitJointIndex_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): Set[bool] =
     Set(true, false).filter(_r => canCommitJointIndex_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx, _r))
 
-  pure def computeJointCommitIndexFrom_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): bool =
-    ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1))) and ((0 <= currentCommit)) and ((currentCommit <= log.length())) and ((currentCommit <= idx)) and ((idx <= log.length()))
+  pure def computeJointCommitIndexInRange_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int): bool =
+    ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1))) and ((0 <= currentCommit)) and ((currentCommit <= log.length())) and ((currentCommit <= lo)) and ((lo <= hi)) and ((hi <= log.length()))
 
-  pure def computeJointCommitIndexFrom_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int, res: int): bool =
-    ((currentCommit <= res)) and
-    ((res <= idx)) and
-    (((res > currentCommit) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res))) and
-    ((res + 1).to(idx).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))))
+  pure def computeJointCommitIndexInRange_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int, res: int): bool =
+    ((lo <= res)) and
+    ((res <= hi)) and
+    (((res > lo) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res))) and
+    ((res + 1).to(hi).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))))
 
-  // Nondeterministic oracle: ALL return values permitted by computeJointCommitIndexFrom's LemmaScript contract
-  pure def computeJointCommitIndexFrom_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): Set[int] =
-    currentCommit.to(idx).filter(_r => computeJointCommitIndexFrom_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx, _r))
+  // Nondeterministic oracle: ALL return values permitted by computeJointCommitIndexInRange's LemmaScript contract
+  pure def computeJointCommitIndexInRange_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int): Set[int] =
+    lo.to(hi).filter(_r => computeJointCommitIndexInRange_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, lo, hi, _r))
 
-  // Contract-backed selector (unique when computeJointCommitIndexFrom's contract is uniquely determining)
-  pure def computeJointCommitIndexFrom(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, idx: int): int =
-    computeJointCommitIndexFrom_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, idx).fold(-1, (_acc, _r) => _r)
+  // Contract-backed selector (unique when computeJointCommitIndexInRange's contract is uniquely determining)
+  pure def computeJointCommitIndexInRange(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int): int =
+    computeJointCommitIndexInRange_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def computeJointCommitIndex_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): bool =
     ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1))) and ((0 <= currentCommit)) and ((currentCommit <= log.length()))
