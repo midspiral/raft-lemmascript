@@ -8,14 +8,14 @@
  *   [compact]: proofs/raft_recovery.dfy#L525 "lemma compaction_preserves_recovery_equivalence"
  *
  * Usage:
- *   node scripts/check-doc-links.mjs [--fix] [file.md ...]
+ *   node .github/scripts/check-doc-links.mjs [--fix] [file.md ...]
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 const args = process.argv.slice(2);
 const fixMode = args.includes("--fix");

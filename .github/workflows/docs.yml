@@ -24,4 +24,4 @@ jobs:
           node-version: '24'
 
       - name: Check documentation links and line anchors
-        run: node scripts/check-doc-links.mjs
+        run: node .github/scripts/check-doc-links.mjs

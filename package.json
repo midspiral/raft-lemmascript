@@ -26,7 +26,7 @@
     "test:mutate": "node scripts/mutate.mjs",
     "kv:node": "tsx src/kv-cli.ts",
     "demo:cluster": "node scripts/demo-cluster.mjs",
-    "check:docs": "node scripts/check-doc-links.mjs",
+    "check:docs": "node .github/scripts/check-doc-links.mjs",
     "verify:all": "npm run build && npm run check:docs && npm run verify:core && npm run quint:check && npm test && npm run test:mbt && npm run test:mutate"
   },
   "dependencies": {
