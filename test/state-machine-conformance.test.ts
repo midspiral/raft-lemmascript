@@ -505,6 +505,7 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       config: s1.snapshotConfig,
     });
     assert.ok(snapReady.installedSnapshot);
+    assert.equal(snapReady.installedSnapshot.data, snapAt6);
     assert.ok(snapReady.persist, "InstallSnapshot must return durable state for persistence");
     await s4Storage.save(snapReady.persist);
 
@@ -550,6 +551,7 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       config: genesis,
     });
     assert.ok(noopSnapReady.installedSnapshot);
+    assert.equal(noopSnapReady.installedSnapshot.data, emptyKvSnap);
     assert.ok(noopSnapReady.persist);
     await s5Storage.save(noopSnapReady.persist);
 
@@ -593,6 +595,7 @@ test("end-to-end RaftNode + FileStorage + InstallSnapshot on unconfigured joiner
       config: genesis,
     });
     assert.ok(s2SnapReady.installedSnapshot);
+    assert.equal(s2SnapReady.installedSnapshot.data, snapAt6);
     assert.ok(s2SnapReady.persist);
     assert.equal(s2.log.length, 2, "§7 Step 6 retains matching-term suffix entries #7 and #8 (uncommitted)");
     assert.equal(s2.commitIndex, 6);
