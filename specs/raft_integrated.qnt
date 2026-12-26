@@ -709,12 +709,12 @@ module raft_integrated {
   }
 
   action keepAuthorized: bool = all {
-    authorizedRVReqs' = authorizedRVReqs,
-    authorizedRVResps' = authorizedRVResps,
-    authorizedAEReqs' = authorizedAEReqs,
-    authorizedAEResps' = authorizedAEResps,
-    authorizedSnapReqs' = authorizedSnapReqs,
-    authorizedSnapResps' = authorizedSnapResps,
+    authorizedRVReqs' = rvReqs,
+    authorizedRVResps' = rvResps,
+    authorizedAEReqs' = aeReqs,
+    authorizedAEResps' = aeResps,
+    authorizedSnapReqs' = snapReqs,
+    authorizedSnapResps' = snapResps,
   }
 
   action recordAuthorizedBatch(
@@ -727,12 +727,12 @@ module raft_integrated {
     val ok = authorizedBatchOf(phase, d, commitIdx, batch, ev)
     all {
       authOk' = (authOk and batchAuthorized(phase, d, commitIdx, batch, ev)),
-      authorizedRVReqs' = authorizedRVReqs.union(ok.rvReqs),
-      authorizedRVResps' = authorizedRVResps.union(ok.rvResps),
-      authorizedAEReqs' = authorizedAEReqs.union(ok.aeReqs),
-      authorizedAEResps' = authorizedAEResps.union(ok.aeResps),
-      authorizedSnapReqs' = authorizedSnapReqs.union(ok.snapReqs),
-      authorizedSnapResps' = authorizedSnapResps.union(ok.snapResps),
+      authorizedRVReqs' = rvReqs.union(ok.rvReqs),
+      authorizedRVResps' = rvResps.union(ok.rvResps),
+      authorizedAEReqs' = aeReqs.union(ok.aeReqs),
+      authorizedAEResps' = aeResps.union(ok.aeResps),
+      authorizedSnapReqs' = snapReqs.union(ok.snapReqs),
+      authorizedSnapResps' = snapResps.union(ok.snapResps),
     }
   }
 
