@@ -65,3 +65,35 @@ This mirrors the central lesson from Folio’s retrospective (where a JSON key-o
 If we revisit `raft-lemmascript`, the highest-leverage deepenings are concrete and narrow:
 1. **Exhaustive TLC + Liveness on `raft_abstract` / `raft_membership`:** Move from randomized simulation to 100% exhaustive TLC state-space verification and add weak-fairness liveness properties (which would also kill `computeCommitIndex[3]`).
 2. **Async MBT driving `RaftServer` directly (Folio-`mbt-sync` style):** Replay interleaved RPCs, timer ticks, storage delays, and `propose()` calls through the actual `RaftServer` async queue — the exact layer where the `propose()` deadlock lived.
+
+---
+
+## 6. The Verification Redesign (Moving the Boundary)
+
+Subsequent rounds of independent adversarial review surfaced recurring P0/P1 bugs even while every helper proof, Quint trace, and MBT replay passed. None of those failures broke an existing Dafny theorem; each lived in a distinction that existed only in the unverified runtime:
+
+- **Entry semantics collapsed into strings:** Untagged or legacy configuration entries could be misread as application commands (producing split brain and data loss), internal commands like `__raft_noop__` collided with client writes, and mutating all 434 outgoing commands to `noop` still passed [`test/mbt-node.ts`](test/mbt-node.ts).
+- **Four states collapsed into one:** Logical log history, physical disk, confirmed durable state, and applied state were not separated. Failed saves left mutated state in memory where retransmitted RPCs could acknowledge undurable entries; directory `fsync` errors were swallowed; compacting with a stale snapshot lost committed writes because capture index was untracked; restarting a custom state machine without `reset()` duplicated committed effects; and apply failures left dirty state readable.
+- **Bootstrap vs. joiner membership collapsed:** Restarting an original voter with empty storage reconstructed voters from all known peers (causing split brain at the same term and index), and non-voting joiners could compact an empty-config prefix and distribute an empty snapshot configuration.
+
+### What changed the trajectory
+
+1. **Designing and reviewing the theorems on paper first ([`DESIGN_VERIFICATION.md`](DESIGN_VERIFICATION.md)).**
+   Three review passes on the design proposal caught over a dozen specification and lowering defects before writing M1–M4 code — including modeling the full logical log separately from `commitIndex`, distinguishing cluster genesis from joiner startup, binding snapshot bytes to an exact capture index, preserving absolute indices in abstract application history, adding a no-persistence Path 2A for heartbeats, representing `restore_pending` explicitly, modeling ambiguous post-rename disk outcomes, and checking `lemmascript-quint` non-recursive lowering feasibility up front. Once implementation began, the architecture never needed redesign.
+2. **Moving three abstractions into the verified boundary.**
+   - First-class semantic `EntryPayload` (`"command" | "config" | "noop"`) + unique-member config validation + strict versioned WAL v3 / RPC v2 codecs ([`src/codec.ts`](src/codec.ts)).
+   - Unbounded recovery equivalence over an abstract `StateMachineSpec<S>` ([`proofs/raft_recovery.dfy`](proofs/raft_recovery.dfy)), paired with executable conformance tests against an independent `KVRefModel` ([`test/state-machine-conformance.test.ts`](test/state-machine-conformance.test.ts)).
+   - The three-stage `DurabilityGate` (`ready | awaiting_persist | halted`, `synced | restore_pending`) with post-persistence RPC authorization, ambiguous post-rename recovery safety (resetting `commitIndex` to `disk.snapshotIndex`), and asymmetric exception atomicity: Stage 1 faults roll back and halt, whereas post-persistence deferred-authorization faults halt while *retaining* confirmed durable state so memory cannot diverge from disk.
+3. **Zero-reconstruction integrated MBT and mandatory negative controls.**
+   [`test/mbt-integrated.ts`](test/mbt-integrated.ts) replays [`specs/raft_integrated.qnt`](specs/raft_integrated.qnt) against 4 real `RaftNode` + `FaultDisk` + `HistoryStateMachine` instances while pulling all 6 RPC bags and client completions verbatim from `RaftNode` emissions (zero reconstructed RPCs). [`test/negative-controls.test.ts`](test/negative-controls.test.ts) injects concrete historical faults (`NC-1a`..`NC-6`) to prove the codecs, MBT harness, `KVRefModel`, `DurabilityGate`, compaction guards, and mutation CLI fail loudly.
+
+### Verifier and runtime-envelope blind spots uncovered during the redesign
+
+Even while building the stronger boundary, review uncovered blind spots in both the verifier and the unmodeled JS runtime:
+
+- **Reconstructed MBT outputs:** Before the integrated harness, [`test/mbt-node.ts`](test/mbt-node.ts) synthesized outgoing responses and requests from Quint, allowing 100% inverted vote decisions, stripped `AppendEntries` payloads, and rewritten entry kinds to pass every step.
+- **Sticky authorization ledgers and false-positive witnesses:** In [`specs/raft_integrated.qnt`](specs/raft_integrated.qnt), `EffectAuthorizationInv` initially accumulated authorized messages forever — missing a halted follower re-emitting a previously consumed acknowledgment until the ledger was derived each step from the pre-transition network bag plus newly authorized emissions. Separately, `LogMatchingInv` needed full prefix agreement (not per-index term checks), and two non-vacuity observations (`noopRecoversPriorCommitObs` and `batchApplyWithNoOpObs`) initially fired on unintended paths.
+- **Unmodeled V8/JS runtime mechanics:** Dafny-verified linear recursive scans (`lastConfigOffsetInPrefix`, `findFirstConflict`, `computeCommitIndex`, `computeJointCommitIndex`) proved total for all $L \ge 0$ yet overflowed the V8 call stack at 20,001 entries until rewritten as verified $O(\log n)$-stack divide-and-conquer. Likewise, [`KVStateMachine`](src/kv.ts) silently lost key `__proto__` across JSON snapshot compaction despite abstract codec round-trip proofs, and a reused log index across leadership terms allowed an old proposal's timeout callback to evict a replacement waiter in [`RaftServer.propose()`](src/server.ts).
+- **Proof-to-doc drift:** Repeating hardcoded VC, trace, and test counts across six documents produced repeated documentation inaccuracies. Consolidating guarantees into [VERIFICATION.md](VERIFICATION.md) with symbol-checked `#L...` source anchors enforced by [`.github/scripts/check-doc-links.mjs`](.github/scripts/check-doc-links.mjs) and [`.github/workflows/docs.yml`](.github/workflows/docs.yml) replaced manual bookkeeping with a fast CI check.
+
+After closing M1–M4 and the two deferred runtime issues (stack-safe scans/exception atomicity and reused-index proposal timers), adversarial review shifted from production consensus bugs to tightening the verification harnesses themselves — the strongest signal that the verification boundary finally matched the system's real failure modes.
