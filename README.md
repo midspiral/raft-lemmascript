@@ -19,16 +19,18 @@ New to Raft or wondering what the point of combining LemmaScript, `lemmascript-q
 
 ## Two Live Demos
 
-### 1. Interactive Browser Demo (Live Replicated KV Cluster + Figure 8 Mutant)
+### 1. Interactive Browser Demo ([try live web demo](https://midspiral.github.io/raft-lemmascript/))
+
+Try it directly in your browser at **[midspiral.github.io/raft-lemmascript](https://midspiral.github.io/raft-lemmascript/)**, or run it locally:
 
 ```sh
 npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite for two tabs:
-- **Live Replicated KV Cluster:** Runs real async [`RaftServer`](src/server.ts) + [`RaftNode`](src/node.ts) + [`KVStateMachine`](src/kv.ts) nodes directly in the browser with real election timers, `PUT`/`DEL`/burst writes, **Kill / Restart from WAL**, **Isolate / Heal Partitions**, automatic **§7 Snapshot Compaction + `InstallSnapshot`**, and 1-click **§6 Joint-Consensus Reconfiguration** (`{s2,s3,s4}` or 5-node scale-out).
-- **Protocol Proof Playbooks:** Step through **Raft Figure 8 (§5.4.2)** with a live **`Figure 8 Rule: ON / OFF`** toggle to watch `Leader Completeness` and `State Machine Safety` break in real time, plus **Reordered AppendEntries (§5.3)** and **Stale Leader Fencing**.
+Open the local URL printed by Vite (or the live link above) for two tabs:
+- **Why Raft Needs Its Rules:** Step through **Raft Figure 8 (§5.4.2)** with a live **`Verified Rule: ON / OFF`** toggle to watch `Leader Completeness` and `State Machine Safety` break when the guard is removed, plus **Reordered Packet (§5.3)** and **Stale Leader Fencing**.
+- **Live KV Cluster:** Runs real async [`RaftServer`](src/server.ts) + [`RaftNode`](src/node.ts) + [`KVStateMachine`](src/kv.ts) nodes directly in the browser with real election timers, `PUT`/`DEL`/burst writes, **Kill / Restart**, **Partition / Heal**, automatic **§7 Snapshot Compaction + `InstallSnapshot`**, and 1-click **§6 Joint-Consensus Reconfiguration** (`{s2,s3,s4}` or 5-node expansion).
 
 ### 2. Real Multi-Process OS Cluster Demo (`SIGKILL`, Disk WAL, §7 Snapshots, §6 Reconfiguration)
 

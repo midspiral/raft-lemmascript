@@ -9,8 +9,11 @@ export interface PlaybookStep {
 
 export interface Playbook {
   id: string;
+  shortName: string;
   name: string;
-  subtitle: string;
+  stakes: string;
+  ruleLabel?: string;
+  ruleCode?: string;
   supportsFigure8Toggle?: boolean;
   steps: PlaybookStep[];
 }
@@ -18,16 +21,19 @@ export interface Playbook {
 export const PLAYBOOKS: Playbook[] = [
   {
     id: "figure8",
-    name: "Raft Figure 8 (§5.4.2)",
-    subtitle:
-      "The most famous subtle bug in Raft: a leader replicates an entry from an earlier term to a majority. Toggle the Figure 8 rule OFF to watch Leader Completeness & State Machine Safety break live.",
+    shortName: "1. Figure 8 Commit Bug",
+    name: "Raft Figure 8: Why leaders cannot commit old-term entries (§5.4.2)",
+    stakes:
+      "A leader replicates an entry from an earlier term onto a majority of servers. Intuitively it looks safe to commit—turn the verified rule OFF to watch already-committed data get silently erased.",
+    ruleLabel: "Current-term commit guard",
+    ruleCode: "log[idx - 1].term === currentTerm",
     supportsFigure8Toggle: true,
     steps: [
       {
-        title: "Term 1: s1 wins election ({s1, s2})",
+        title: "Term 1: S1 wins election with S2's vote",
         explanation:
-          "s1 times out to Term 1, requests votes, and wins a majority (2/3) with s2.",
-        contractTag: "canGrantVote + isQuorum",
+          "S1 starts an election in Term 1, receives S2's vote (2/3 majority), and becomes leader.",
+        contractTag: "canGrantVote · isQuorum",
         run: c => {
           c.timeout("s1");
           c.deliverRequestVote({ term: 1, from: "s1", to: "s2", lastLogIdx: 0, lastLogTerm: 0 });
@@ -35,17 +41,17 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Term 1: s1 appends (t1: A) locally only",
+        title: "Term 1: S1 appends (t1: A), then crashes before replicating",
         explanation:
-          "Client submits command 'A' to s1. Before s1 can replicate it, s1 gets partitioned/crashes.",
+          "A client writes command A to S1 at index #1. Before S1 can send it to anyone else, S1 goes offline.",
         run: c => {
           c.clientRequest("s1", "A");
         },
       },
       {
-        title: "Term 2: s3 wins election ({s3, s2}) & appends (t2: B)",
+        title: "Term 2: S3 wins election and appends (t2: B) locally",
         explanation:
-          "s3 reaches Term 2 and gets s2's vote (both have empty logs), then appends (t2: B) locally only.",
+          "S3 reaches Term 2, wins S2's vote (both logs are empty), and appends command B at index #1—also without replicating it yet.",
         contractTag: "isLogUpToDate",
         run: c => {
           c.timeout("s3");
@@ -56,9 +62,9 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Term 3: s1 restarts & wins Term 3 ({s1, s2})",
+        title: "Term 3: S1 recovers and wins leadership from S2",
         explanation:
-          "s1 wakes up with log [(t1: A)], reaches Term 3, and wins s2's vote because [(t1: A)] is more up-to-date than s2's empty log.",
+          "S1 restarts with log [(t1: A)] and campaigns in Term 3. S2 grants its vote because S1's log is ahead of S2's empty log.",
         contractTag: "canGrantVote",
         run: c => {
           c.restart("s1");
@@ -69,10 +75,10 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Term 3: s1 replicates old-term (t1: A) to s2 (MAJORITY!)",
+        title: "Term 3: S1 replicates old entry (t1: A) to S2 — now on a majority",
         explanation:
-          "s1 sends AppendEntries with (t1: A) to s2 and receives success. Index 1 is now replicated on {s1, s2} — a strict majority of 3!",
-        contractTag: "canAcceptAppend + mergeLog",
+          "S2 accepts (t1: A) at index #1. Even though {S1, S2} is a majority of 3, that entry was written in Term 1, not the current Term 3.",
+        contractTag: "canAcceptAppend · mergeLog",
         run: c => {
           const ae = c.sendAppendEntries("s1", "s2", 0);
           const resp = c.deliverAppendEntries(ae);
@@ -80,19 +86,19 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "THE FIGURE 8 MOMENT: s1 attempts advanceCommit()",
+        title: "The Figure 8 moment: S1 tries to commit index #1",
         explanation:
-          "Verified core refuses to commit (t1: A) because entry.term (1) !== currentTerm (3)! With the Figure 8 rule disabled, s1 ILLEGALLY commits (t1: A).",
-        contractTag: "canCommitIndex[0.1]: log[idx-1].term === currentTerm",
+          "With the verified rule ON, S1 refuses to commit (t1: A) because term 1 ≠ currentTerm 3. Flip the rule OFF and S1 illegally commits (t1: A).",
+        contractTag: "canCommitIndex",
         run: c => {
           c.advanceCommit("s1");
         },
       },
       {
-        title: "Term 4: s3 restarts & wins Term 4 ({s3, s2})",
+        title: "Term 4: S3 recovers and legally wins leadership from S2",
         explanation:
-          "s3 has [(t2: B)], which outranks s2's [(t1: A)] because term 2 > term 1! s3 legally wins Term 4 — if s1 had committed (t1: A), Leader Completeness is ALREADY BROKEN!",
-        contractTag: "LeaderCompletenessInv",
+          "S3's log [(t2: B)] has a higher last term than S2's [(t1: A)] (2 > 1), so S2 MUST vote for S3. If S1 committed (t1: A) in Step 6, Leader Completeness is already broken.",
+        contractTag: "Leader Completeness",
         run: c => {
           c.restart("s3");
           c.timeout("s3");
@@ -102,10 +108,10 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Term 4: s3 appends (t4: C), overwrites s2, and commits index 2",
+        title: "Term 4: S3 overwrites S2 with (t2: B), appends (t4: C), and commits",
         explanation:
-          "s3 overwrites s2's (t1: A) with [(t2: B), (t4: C)] and commits index 2 (current term 4!), safely committing (t2: B) indirectly. If (t1: A) was committed earlier, State Machine Safety explodes!",
-        contractTag: "StateMachineSafetyInv",
+          "S3 safely commits index #2 from its own Term 4 (indirectly committing B). If the Figure 8 rule was OFF, committed (t1: A) was just overwritten by (t2: B)—data loss!",
+        contractTag: "State Machine Safety",
         run: c => {
           c.clientRequest("s3", "C");
           const ae = c.sendAppendEntries("s3", "s2", 0);
@@ -118,13 +124,16 @@ export const PLAYBOOKS: Playbook[] = [
   },
   {
     id: "reordered-ae",
-    name: "Reordered AppendEntries (§5.3)",
-    subtitle:
-      "An older, shorter AppendEntries RPC arrives after a newer 2-entry RPC. `mergeLog` must preserve the longer matching suffix instead of truncating.",
+    shortName: "2. Reordered Packet",
+    name: "Reordered AppendEntries: Why followers never truncate matching suffixes (§5.3)",
+    stakes:
+      "Networks delay and reorder packets. If an older, shorter replication packet arrives after a newer one, blindly slicing the follower's log would erase already-committed entries.",
+    ruleLabel: "Prefix-preserving log merge",
+    ruleCode: "conflict === entries.length => keep log untouched",
     steps: [
       {
-        title: "Term 1: s1 elected leader",
-        explanation: "s1 wins election with vote from s2.",
+        title: "Term 1: S1 elected leader",
+        explanation: "S1 wins Term 1 with S2's vote and prepares to replicate client commands.",
         contractTag: "canGrantVote",
         run: c => {
           c.timeout("s1");
@@ -133,17 +142,19 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "s1 appends (t1: A) and sends 1-entry RPC (delayed)",
-        explanation: "RPC #1 carrying [(t1: A)] is placed in flight to s2, but delayed by the network.",
+        title: "S1 sends 1-entry packet [(t1: A)] — delayed in the network",
+        explanation:
+          "S1 appends A and sends packet #1 to S2, but the network holds packet #1 in flight.",
         run: c => {
           c.clientRequest("s1", "A");
           c.sendAppendEntries("s1", "s2", 0);
         },
       },
       {
-        title: "s1 appends (t1: B) and 2-entry RPC arrives FIRST",
-        explanation: "RPC #2 carrying [(t1: A), (t1: B)] overtakes RPC #1 and lands on s2 cleanly.",
-        contractTag: "mergeLog",
+        title: "Newer 2-entry packet [(t1: A), (t1: B)] overtakes and commits",
+        explanation:
+          "S1 appends B and sends packet #2, which arrives first. S2 stores both entries and S1 commits through index #2.",
+        contractTag: "mergeLog · computeCommitIndex",
         run: c => {
           c.clientRequest("s1", "B");
           const ae2 = c.sendAppendEntries("s1", "s2", 0);
@@ -153,10 +164,10 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Delayed 1-entry RPC #1 finally arrives at s2",
+        title: "Delayed 1-entry packet finally arrives — suffix preserved",
         explanation:
-          "findFirstConflict(s2.log, 0, [(t1: A)]) returns 1 === entries.length, so mergeLog returns s2's full 2-entry log untouched!",
-        contractTag: "findFirstConflict + mergeLog",
+          "findFirstConflict sees every incoming entry already matches S2's log, so mergeLog returns S2's full 2-entry log intact instead of truncating B.",
+        contractTag: "findFirstConflict · mergeLog",
         run: c => {
           c.deliverAppendEntries({
             term: 1,
@@ -173,13 +184,17 @@ export const PLAYBOOKS: Playbook[] = [
   },
   {
     id: "stale-leader",
-    name: "Stale Leader & Log Up-To-Date Fencing",
-    subtitle:
-      "A partitioned leader tries to replicate after a newer leader committed in Term 2, and a lagging node tries to win Term 3.",
+    shortName: "3. Stale Leader Fencing",
+    name: "Stale Leader Fencing: Higher terms and log freshness protect committed data (§5.2, §5.4.1)",
+    stakes:
+      "A partitioned leader still thinks it is in charge. Raft fences its writes with higher terms and blocks it from winning re-election with an outdated log.",
+    ruleLabel: "Term & log-freshness guards",
+    ruleCode: "reqTerm >= currentTerm && isLogUpToDate(...)",
     steps: [
       {
-        title: "Term 1: s1 elected leader, appends (t1: A) locally",
-        explanation: "s1 wins Term 1 from s2 and accepts client command 'A', then partitions.",
+        title: "Term 1: S1 wins leadership, appends (t1: A), then partitions",
+        explanation:
+          "S1 accepts command A locally, then loses contact with {S2, S3} before replicating it.",
         run: c => {
           c.timeout("s1");
           c.deliverRequestVote({ term: 1, from: "s1", to: "s2", lastLogIdx: 0, lastLogTerm: 0 });
@@ -188,8 +203,9 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Term 2: s2 wins ({s2, s3}), appends (t2: B) & commits it",
-        explanation: "s2 and s3 form a majority in Term 2, replicate (t2: B), and commit index 1.",
+        title: "Term 2: Majority {S2, S3} elects S2 and commits (t2: B)",
+        explanation:
+          "While S1 is cut off, S2 wins Term 2 from S3, replicates B at index #1, and commits it.",
         contractTag: "computeCommitIndex",
         run: c => {
           c.timeout("s2");
@@ -203,10 +219,10 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Stale Term-1 leader s1 tries AppendEntries -> REJECTED",
+        title: "Stale Term-1 leader S1 tries to replicate (t1: A) — fenced!",
         explanation:
-          "canAcceptAppend rejects s1's stale Term-1 AppendEntries, and the Term-2 reply forces s1 to step down to follower.",
-        contractTag: "canAcceptAppend[0.0]: reqTerm >= currentTerm",
+          "S2 rejects S1's Term-1 AppendEntries (1 < 2), and the Term-2 reply forces S1 to step down to follower.",
+        contractTag: "canAcceptAppend",
         run: c => {
           const staleAe = c.sendAppendEntries("s1", "s2", 0);
           const resp = c.deliverAppendEntries(staleAe);
@@ -214,10 +230,10 @@ export const PLAYBOOKS: Playbook[] = [
         },
       },
       {
-        title: "Lagging s1 (log [(t1: A)]) campaigns in Term 3 -> DENIED",
+        title: "Lagging S1 campaigns in Term 3 — votes denied",
         explanation:
-          "s1 times out to Term 3, but both s2 and s3 reject its RequestVote because (t1, len 1) is less up-to-date than (t2, len 1)!",
-        contractTag: "canGrantVote[0.2]: isLogUpToDate",
+          "S1 increments to Term 3 and asks S2 and S3 for votes, but both refuse because S1's last entry (t1) is older than their committed (t2: B).",
+        contractTag: "canGrantVote · isLogUpToDate",
         run: c => {
           c.timeout("s1");
           c.deliverRequestVote({ term: 3, from: "s1", to: "s2", lastLogIdx: 1, lastLogTerm: 1 });
