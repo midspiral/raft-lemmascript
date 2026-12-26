@@ -343,13 +343,8 @@ export const REQUIRED_INTEGRATED_ACTIONS = [
   "compact",
 ];
 
-export async function runIntegratedMBT(options: IntegratedMBTOptions = {}): Promise<IntegratedMBTStats> {
-  const { runQuintMBT } = await loadConnect();
-  const nTraces = options.nTraces ?? 120;
-  const maxSteps = options.maxSteps ?? 75;
-  const seed = options.seed ?? "0x42";
-
-  const stats: IntegratedMBTStats = {
+export function emptyIntegratedStats(): IntegratedMBTStats {
+  return {
     tracesReplayed: 0,
     totalSteps: 0,
     actionCounts: {},
@@ -364,16 +359,12 @@ export async function runIntegratedMBT(options: IntegratedMBTOptions = {}): Prom
     appliedEntries: 0,
     ackedWrites: 0,
   };
+}
 
-  const report = await runQuintMBT({
-    spec: "specs/raft_integrated.qnt",
-    main: "raft_integrated",
-    nTraces,
-    maxSteps,
-    seed,
-    invariant: "IntegratedSafety",
-    requiredActions: options.checkRequiredActions === false ? undefined : REQUIRED_INTEGRATED_ACTIONS,
-    createDriver() {
+export function createIntegratedDriver(
+  options: IntegratedMBTOptions = {},
+  stats: IntegratedMBTStats = emptyIntegratedStats(),
+) {
       const nodes = new Map<string, RaftNode>();
       const disks = new Map<string, FaultDisk>();
       const pendingPersists = new Map<string, PersistedState | null>();
@@ -794,12 +785,36 @@ export async function runIntegratedMBT(options: IntegratedMBTOptions = {}): Prom
               assert.equal(n.confirmApplied(next.index), true);
               if (prop !== undefined) {
                 pendingProps.get(id)!.delete(next.index);
-                if (canAck && next.payload.tag === "command") {
-                  const ackKey = `${next.index}:${next.term}:${next.payload.command}`;
+                if (canAck) {
+                  // Do NOT filter on `next.payload.tag === "command"` or substitute the
+                  // applied entry's fields: record the pending proposal's own identity
+                  // `(prop.index, prop.term, prop.command)` and assert exact agreement
+                  // with the applied entry so erroneous completion fails loudly.
+                  assert.equal(
+                    next.payload.tag,
+                    "command",
+                    `canCompleteProposal succeeded on non-command entry '${next.payload.tag}' at index ${next.index}`,
+                  );
+                  assert.equal(
+                    next.index,
+                    prop.index,
+                    `acknowledged proposal index ${prop.index} != applied index ${next.index}`,
+                  );
+                  assert.equal(
+                    next.term,
+                    prop.term,
+                    `acknowledged proposal term ${prop.term} != applied term ${next.term}`,
+                  );
+                  assert.equal(
+                    next.payload.command,
+                    prop.command,
+                    `acknowledged proposal command ${prop.command} != applied command ${next.payload.command}`,
+                  );
+                  const ackKey = `${prop.index}:${prop.term}:${prop.command}`;
                   ackedWrites.set(ackKey, {
-                    index: next.index,
-                    term: next.term,
-                    command: next.payload.command,
+                    index: prop.index,
+                    term: prop.term,
+                    command: prop.command,
                   });
                   stats.ackedWrites += 1;
                 }
@@ -973,7 +988,39 @@ export async function runIntegratedMBT(options: IntegratedMBTOptions = {}): Prom
           };
         },
       };
-    },
+}
+
+export async function runIntegratedMBT(options: IntegratedMBTOptions = {}): Promise<IntegratedMBTStats> {
+  const { runQuintMBT } = await loadConnect();
+  const nTraces = options.nTraces ?? 120;
+  const maxSteps = options.maxSteps ?? 80;
+  const seed = options.seed ?? "0x42";
+
+  const stats: IntegratedMBTStats = {
+    tracesReplayed: 0,
+    totalSteps: 0,
+    actionCounts: {},
+    rpcEmitted: { rvReqs: 0, rvResps: 0, aeReqs: 0, aeResps: 0, snapReqs: 0, snapResps: 0 },
+    persistedReleases: 0,
+    immediateReleases: 0,
+    persistFailsOld: 0,
+    persistFailsNew: 0,
+    crashesBeforeConfirm: 0,
+    failApplies: 0,
+    snapshotRestores: 0,
+    appliedEntries: 0,
+    ackedWrites: 0,
+  };
+
+  const report = await runQuintMBT({
+    spec: "specs/raft_integrated.qnt",
+    main: "raft_integrated",
+    nTraces,
+    maxSteps,
+    seed,
+    invariant: "IntegratedSafety",
+    requiredActions: options.checkRequiredActions === false ? undefined : REQUIRED_INTEGRATED_ACTIONS,
+    createDriver: () => createIntegratedDriver(options, stats),
     extractSpecState(decoded: Record<string, unknown>) {
       const rawNodes = getVar(decoded, "nodes") as Map<string, Record<string, unknown>>;
       const nodesOut = new Map<string, unknown>();

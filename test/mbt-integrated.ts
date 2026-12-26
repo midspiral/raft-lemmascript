@@ -15,7 +15,67 @@
  */
 
 import assert from "node:assert/strict";
-import { runIntegratedMBT } from "./mbt-integrated-harness";
+import { createIntegratedDriver, runIntegratedMBT } from "./mbt-integrated-harness";
+
+// Deterministic 23-step overwritten-proposal replay (mirrors `overwrittenProposalNotAckedTest`):
+// proves `applyNext` in the MBT driver checks pending-proposal identity against the applied entry
+// and never acknowledges a proposal overwritten in a higher term.
+{
+  const drv = createIntegratedDriver();
+  drv.step("timeout", { id: "s1" });
+  drv.step("persistOk", { id: "s1" });
+  drv.step("deliverRVReq", { req: { term: 1, from: "s1", to: "s2", lastLogIdx: 0, lastLogTerm: 0 } });
+  drv.step("persistOk", { id: "s2" });
+  drv.step("deliverRVResp", { resp: { term: 1, from: "s2", to: "s1", granted: true } });
+  drv.step("persistOk", { id: "s1" });
+  drv.step("proposeCmd", { leader: "s1", cmd: "A" });
+  drv.step("persistOk", { id: "s1" });
+  drv.step("timeout", { id: "s2" });
+  drv.step("persistOk", { id: "s2" });
+  drv.step("deliverRVReq", { req: { term: 2, from: "s2", to: "s3", lastLogIdx: 0, lastLogTerm: 0 } });
+  drv.step("persistOk", { id: "s3" });
+  drv.step("deliverRVResp", { resp: { term: 2, from: "s3", to: "s2", granted: true } });
+  drv.step("persistOk", { id: "s2" });
+  drv.step("proposeCmd", { leader: "s2", cmd: "B" });
+  drv.step("persistOk", { id: "s2" });
+  drv.step("deliverAEReq", {
+    req: {
+      term: 2,
+      from: "s2",
+      to: "s3",
+      prevLogIdx: 0,
+      prevLogTerm: 0,
+      entries: [
+        { term: 2, payload: { tag: "Noop", value: [] } },
+        { term: 2, payload: { tag: "Command", value: { command: "B" } } },
+      ],
+      leaderCommit: 0,
+    },
+  });
+  drv.step("persistOk", { id: "s3" });
+  drv.step("deliverAEResp", {
+    resp: { term: 2, from: "s3", to: "s2", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1 },
+  });
+  drv.step("deliverAEReq", {
+    req: {
+      term: 2,
+      from: "s2",
+      to: "s1",
+      prevLogIdx: 0,
+      prevLogTerm: 0,
+      entries: [
+        { term: 2, payload: { tag: "Noop", value: [] } },
+        { term: 2, payload: { tag: "Command", value: { command: "B" } } },
+      ],
+      leaderCommit: 2,
+    },
+  });
+  drv.step("persistOk", { id: "s1" });
+  drv.step("applyNext", { id: "s1" });
+  drv.step("applyNext", { id: "s1" });
+  const st = drv.getState();
+  assert.equal(st.ackedClientWrites.size, 0, "overwritten pending proposal must not be acknowledged");
+}
 
 const stats = await runIntegratedMBT({
   nTraces: 150,

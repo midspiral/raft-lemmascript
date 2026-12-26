@@ -181,9 +181,7 @@ module raft_integrated {
     // Application state (index-preserving command history) & pending client proposals
     appliedHistory: List[IndexedCmd],
     pendingProposals: int -> PendingClientProp,
-    hadPriorTermInLog: bool,
-    appliedNoop: bool,
-    appliedCmdAfterNoop: bool,
+    batchNoopCommitTarget: int,
   }
 
   // ── Pure Helpers ─────────────────────────────────────────────
@@ -359,26 +357,80 @@ module raft_integrated {
     )
   }
 
+  pure def authorizedBatchOf(
+    phase: GatePhase,
+    d: DurableState,
+    commitIdx: int,
+    batch: OutboundBatch,
+    ev: OrigEvidence,
+  ): OutboundBatch =
+    if (phase != "ready") EMPTY_BATCH
+    else {
+      rvReqs: batch.rvReqs.filter(m => m.term == d.currentTerm),
+      rvResps: batch.rvResps.filter(m => canSendVoteResponse(phase, d, m.term, m.to, m.granted)),
+      aeReqs: batch.aeReqs.filter(m => m.term == d.currentTerm),
+      aeResps: batch.aeResps.filter(m => match ev {
+        | EvAE(e) => canSendAppendResponse(phase, d, e.prevLogIdx, e.prevLogTerm, e.entries, m.term, m.success, m.matchIdx)
+        | _ => false
+      }),
+      snapReqs: batch.snapReqs.filter(m => m.term == d.currentTerm),
+      snapResps: batch.snapResps.filter(m => match ev {
+        | EvSnap(e) => canSendInstallSnapshotResponse(phase, d, commitIdx, e.lastIncludedIndex, e.config, m.term, m.success, m.matchIdx)
+        | _ => false
+      }),
+    }
+
   pure def batchAuthorized(
     phase: GatePhase,
     d: DurableState,
     commitIdx: int,
     batch: OutboundBatch,
     ev: OrigEvidence,
-  ): bool =
+  ): bool = {
+    val ok = authorizedBatchOf(phase, d, commitIdx, batch, ev)
     phase == "ready" and
-    batch.rvReqs.forall(m => m.term == d.currentTerm) and
-    batch.aeReqs.forall(m => m.term == d.currentTerm) and
-    batch.snapReqs.forall(m => m.term == d.currentTerm) and
-    batch.rvResps.forall(m => canSendVoteResponse(phase, d, m.term, m.to, m.granted)) and
-    batch.aeResps.forall(m => match ev {
-      | EvAE(e) => canSendAppendResponse(phase, d, e.prevLogIdx, e.prevLogTerm, e.entries, m.term, m.success, m.matchIdx)
-      | _ => false
-    }) and
-    batch.snapResps.forall(m => match ev {
-      | EvSnap(e) => canSendInstallSnapshotResponse(phase, d, commitIdx, e.lastIncludedIndex, e.config, m.term, m.success, m.matchIdx)
-      | _ => false
-    })
+    batch.rvReqs.subseteq(ok.rvReqs) and
+    batch.rvResps.subseteq(ok.rvResps) and
+    batch.aeReqs.subseteq(ok.aeReqs) and
+    batch.aeResps.subseteq(ok.aeResps) and
+    batch.snapReqs.subseteq(ok.snapReqs) and
+    batch.snapResps.subseteq(ok.snapResps)
+  }
+
+  // Exact §8 prior-term recovery witness: `commitIndex` advances to a current-term
+  // `NoOp` entry at `newC` that commits at least one strictly prior-term entry in `(oldC+1)..(newC-1)`.
+  pure def isNoopRecoveringPriorCommit(d: DurableState, oldC: int, newC: int): bool =
+    newC > oldC and
+    newC > d.snapshotIndex and
+    newC <= logicalLen(d) and
+    d.log[newC - d.snapshotIndex - 1].term == d.currentTerm and
+    EntryPayload_is_noop(d.log[newC - d.snapshotIndex - 1].payload) and
+    (oldC + 1).to(newC - 1).exists(idx =>
+      idx > d.snapshotIndex and
+      idx <= logicalLen(d) and
+      d.log[idx - d.snapshotIndex - 1].term < d.currentTerm
+    )
+
+  pure def logicalTermAt(d: DurableState, gc: int -> LogEntry, k: int): int =
+    if (k > d.snapshotIndex) d.log[k - d.snapshotIndex - 1].term
+    else if (k == d.snapshotIndex) d.snapshotTerm
+    else if (k.in(gc.keys())) gc.get(k).term
+    else -1
+
+  pure def logicalEntriesAgreeAt(
+    da: DurableState,
+    db: DurableState,
+    gc: int -> LogEntry,
+    k: int,
+  ): bool =
+    if (k > da.snapshotIndex and k > db.snapshotIndex)
+      logEntryEquals(da.log[k - da.snapshotIndex - 1], db.log[k - db.snapshotIndex - 1])
+    else if (k > da.snapshotIndex)
+      k.in(gc.keys()) and logEntryEquals(da.log[k - da.snapshotIndex - 1], gc.get(k))
+    else if (k > db.snapshotIndex)
+      k.in(gc.keys()) and logEntryEquals(db.log[k - db.snapshotIndex - 1], gc.get(k))
+    else
+      k.in(gc.keys())
 
   // Step-down to follower (keeps durable untouched; used when removed leader commits C_new)
   pure def stepDownVolatile(cfg: ClusterConfig, lastCfgIdx: int, commitIdx: int): VolatileState = {
@@ -521,16 +573,13 @@ module raft_integrated {
       catchUpRemovedPeers: Map(),
       appliedHistory: [],
       pendingProposals: Map(),
-      hadPriorTermInLog: false,
-      appliedNoop: false,
-      appliedCmdAfterNoop: false,
+      batchNoopCommitTarget: 0,
     }
   }
 
   pure def rebootNodeFromDisk(n: INode, diskD: DurableState, diskSnapHist: List[IndexedCmd]): INode = {
     val cfg = effectiveConfig(diskD)
     val lastCfg = effectiveLastConfigIndex(diskD)
-    val hasPriorEntries = diskD.log.length() > 0
     {
       disk: diskD,
       diskSnapshotHistory: diskSnapHist,
@@ -551,9 +600,7 @@ module raft_integrated {
       catchUpRemovedPeers: Map(),
       appliedHistory: [],
       pendingProposals: Map(),
-      hadPriorTermInLog: hasPriorEntries,
-      appliedNoop: false,
-      appliedCmdAfterNoop: false,
+      batchNoopCommitTarget: 0,
     }
   }
 
@@ -622,6 +669,12 @@ module raft_integrated {
   var globalCommittedTerm: int -> int
   var commitConflict: bool
   var authOk: bool
+  var authorizedRVReqs: Set[RVReq]
+  var authorizedRVResps: Set[RVResp]
+  var authorizedAEReqs: Set[AEReq]
+  var authorizedAEResps: Set[AEResp]
+  var authorizedSnapReqs: Set[SnapReq]
+  var authorizedSnapResps: Set[SnapResp]
   var ackedClientWrites: Set[AckedWrite]
   var faultsLeft: int
   var applyFaultsLeft: int
@@ -655,12 +708,41 @@ module raft_integrated {
     clientAckWitness' = clientAckWitness,
   }
 
+  action keepAuthorized: bool = all {
+    authorizedRVReqs' = authorizedRVReqs,
+    authorizedRVResps' = authorizedRVResps,
+    authorizedAEReqs' = authorizedAEReqs,
+    authorizedAEResps' = authorizedAEResps,
+    authorizedSnapReqs' = authorizedSnapReqs,
+    authorizedSnapResps' = authorizedSnapResps,
+  }
+
+  action recordAuthorizedBatch(
+    phase: GatePhase,
+    d: DurableState,
+    commitIdx: int,
+    batch: OutboundBatch,
+    ev: OrigEvidence,
+  ): bool = {
+    val ok = authorizedBatchOf(phase, d, commitIdx, batch, ev)
+    all {
+      authOk' = (authOk and batchAuthorized(phase, d, commitIdx, batch, ev)),
+      authorizedRVReqs' = authorizedRVReqs.union(ok.rvReqs),
+      authorizedRVResps' = authorizedRVResps.union(ok.rvResps),
+      authorizedAEReqs' = authorizedAEReqs.union(ok.aeReqs),
+      authorizedAEResps' = authorizedAEResps.union(ok.aeResps),
+      authorizedSnapReqs' = authorizedSnapReqs.union(ok.snapReqs),
+      authorizedSnapResps' = authorizedSnapResps.union(ok.snapResps),
+    }
+  }
+
   action keepGhost: bool = all {
     leadersByTerm' = leadersByTerm,
     globalCommitted' = globalCommitted,
     globalCommittedTerm' = globalCommittedTerm,
     commitConflict' = commitConflict,
     authOk' = authOk,
+    keepAuthorized,
     ackedClientWrites' = ackedClientWrites,
     faultsLeft' = faultsLeft,
     applyFaultsLeft' = applyFaultsLeft,
@@ -688,6 +770,12 @@ module raft_integrated {
     globalCommittedTerm' = Map(),
     commitConflict' = false,
     authOk' = true,
+    authorizedRVReqs' = Set(),
+    authorizedRVResps' = Set(),
+    authorizedAEReqs' = Set(),
+    authorizedAEResps' = Set(),
+    authorizedSnapReqs' = Set(),
+    authorizedSnapResps' = Set(),
     ackedClientWrites' = Set(),
     faultsLeft' = MAX_FAULTS,
     applyFaultsLeft' = MAX_APPLY_FAULTS,
@@ -733,7 +821,7 @@ module raft_integrated {
       canStartTransition(n.gatePhase),
       isVotingMember(id, n.config),
       n.durable.currentTerm < MAX_TERM,
-      logicalLen(n.durable) < MAX_LOG,
+      logicalLen(n.durable) + (if (n.config.inJoint) 2 else 1) <= MAX_LOG,
       nextPhase == "awaiting_persist",
       val pend: PendingOp = {
         nextDurable: dNext,
@@ -760,7 +848,6 @@ module raft_integrated {
     val vNew = p.nextVolatile
     val stNew = deriveApplyStatus(dNew.snapshotIndex, n.lastApplied)
     val b = p.deferred
-    val stepAuth = batchAuthorized("ready", dNew, vNew.commitIndex, b, p.evidence)
     val becameLeader = n.role != "leader" and vNew.role == "leader"
     val prevLeaders = if (dNew.currentTerm.in(leadersByTerm.keys())) leadersByTerm.get(dNew.currentTerm) else Set()
     val newConf = hasCommitConflict(globalCommitted, dNew, n.commitIndex, vNew.commitIndex)
@@ -771,10 +858,8 @@ module raft_integrated {
       listToSet(vNew.config.oldMembers) == C_NEW and
       vNew.commitIndex >= vNew.lastConfigIndex
     val recoveredPrior =
-      (n.hadPriorTermInLog and vNew.commitIndex > n.commitIndex and dNew.snapshotIndex == n.durable.snapshotIndex) or
-      (n.commitIndex + 1).to(vNew.commitIndex).exists(idx =>
-        idx > dNew.snapshotIndex and idx <= logicalLen(dNew) and dNew.log[idx - dNew.snapshotIndex - 1].term < dNew.currentTerm
-      )
+      dNew.snapshotIndex == n.durable.snapshotIndex and
+      isNoopRecoveringPriorCommit(dNew, n.commitIndex, vNew.commitIndex)
     all {
       id.in(ALL_NODES),
       canConfirmPersist(n.gatePhase),
@@ -802,7 +887,7 @@ module raft_integrated {
         globalCommitted' = recordCommitted(globalCommitted, dNew, n.commitIndex, vNew.commitIndex),
         globalCommittedTerm' = recordCommittedTerms(globalCommittedTerm, dNew, n.commitIndex, vNew.commitIndex),
         commitConflict' = (commitConflict or newConf),
-        authOk' = (authOk and stepAuth),
+        recordAuthorizedBatch("ready", dNew, vNew.commitIndex, b, p.evidence),
         ackedClientWrites' = ackedClientWrites,
         faultsLeft' = faultsLeft,
         applyFaultsLeft' = applyFaultsLeft,
@@ -850,6 +935,7 @@ module raft_integrated {
         globalCommittedTerm' = globalCommittedTerm,
         commitConflict' = commitConflict,
         authOk' = authOk,
+        keepAuthorized,
         ackedClientWrites' = ackedClientWrites,
         faultsLeft' = faultsLeft - 1,
         applyFaultsLeft' = applyFaultsLeft,
@@ -888,6 +974,7 @@ module raft_integrated {
         globalCommittedTerm' = globalCommittedTerm,
         commitConflict' = commitConflict,
         authOk' = authOk,
+        keepAuthorized,
         ackedClientWrites' = ackedClientWrites,
         faultsLeft' = faultsLeft - 1,
         applyFaultsLeft' = applyFaultsLeft,
@@ -925,6 +1012,7 @@ module raft_integrated {
       globalCommittedTerm' = globalCommittedTerm,
       commitConflict' = commitConflict,
       authOk' = authOk,
+      keepAuthorized,
       ackedClientWrites' = ackedClientWrites,
       faultsLeft' = if (isHalted) faultsLeft else faultsLeft - 1,
       applyFaultsLeft' = applyFaultsLeft,
@@ -963,7 +1051,6 @@ module raft_integrated {
       req.in(rvReqs),
       canStartTransition(n.gatePhase),
       if (nextPhase == "ready") {
-        val stepAuth = batchAuthorized("ready", d2, v2.commitIndex, batch, EvRV)
         all {
           nodes' = nodes.set(req.to, applyVolatile(n, v2)),
           rvReqs' = rvReqs.exclude(Set(req)),
@@ -976,7 +1063,7 @@ module raft_integrated {
           globalCommitted' = globalCommitted,
           globalCommittedTerm' = globalCommittedTerm,
           commitConflict' = commitConflict,
-          authOk' = (authOk and stepAuth),
+          recordAuthorizedBatch("ready", d2, v2.commitIndex, batch, EvRV),
           ackedClientWrites' = ackedClientWrites,
           faultsLeft' = faultsLeft,
           applyFaultsLeft' = applyFaultsLeft,
@@ -1133,7 +1220,7 @@ module raft_integrated {
       cmd.in(COMMANDS),
       canStartTransition(n.gatePhase),
       n.role == "leader",
-      logicalLen(n.durable) < MAX_LOG,
+      logicalLen(n.durable) + (if (n.config.inJoint) 2 else 1) <= MAX_LOG,
       nodes' = nodes.set(leader, {
         ...n,
         gatePhase: "awaiting_persist",
@@ -1191,7 +1278,7 @@ module raft_integrated {
       canStartTransition(n.gatePhase),
       canStartConfigChange(n.role == "leader", n.config.inJoint, n.commitIndex, n.lastConfigIndex),
       listToSet(n.config.oldMembers) == C_OLD,
-      logicalLen(n.durable) < MAX_LOG,
+      logicalLen(n.durable) + 2 <= MAX_LOG,
       nodes' = nodes.set(leader, { ...n, gatePhase: "awaiting_persist", hasPending: true, pending: pend }),
       keepNetwork,
       keepGhost,
@@ -1205,7 +1292,6 @@ module raft_integrated {
     val n = nodes.get(leader)
     val trackedPeer = isVotingMember(peer, n.config) or peer.in(n.catchUpRemovedPeers.keys())
     val batch = buildRepForPeer(leader, n.durable, n.durableSnapshotHistory, n.commitIndex, n.nextIndex, peer)
-    val stepAuth = batchAuthorized("ready", n.durable, n.commitIndex, batch, EvNone)
     val isNewMsg = not(batch.aeReqs.subseteq(aeReqs) and batch.snapReqs.subseteq(snapReqs))
     all {
       leader.in(ALL_NODES),
@@ -1226,7 +1312,7 @@ module raft_integrated {
       globalCommitted' = globalCommitted,
       globalCommittedTerm' = globalCommittedTerm,
       commitConflict' = commitConflict,
-      authOk' = (authOk and stepAuth),
+      recordAuthorizedBatch("ready", n.durable, n.commitIndex, batch, EvNone),
       ackedClientWrites' = ackedClientWrites,
       faultsLeft' = faultsLeft,
       applyFaultsLeft' = applyFaultsLeft,
@@ -1251,7 +1337,6 @@ module raft_integrated {
           success: false, matchIdx: 0, conflictTerm: 0, conflictIndex: 1,
         }
         val batch: OutboundBatch = { ...EMPTY_BATCH, aeResps: Set(resp) }
-        val stepAuth = batchAuthorized("ready", d1, v1.commitIndex, batch, ev)
         all {
           nodes' = nodes,
           rvReqs' = rvReqs,
@@ -1264,7 +1349,7 @@ module raft_integrated {
           globalCommitted' = globalCommitted,
           globalCommittedTerm' = globalCommittedTerm,
           commitConflict' = commitConflict,
-          authOk' = (authOk and stepAuth),
+          recordAuthorizedBatch("ready", d1, v1.commitIndex, batch, ev),
           ackedClientWrites' = ackedClientWrites,
           faultsLeft' = faultsLeft,
           applyFaultsLeft' = applyFaultsLeft,
@@ -1347,7 +1432,6 @@ module raft_integrated {
         val nextPhase = nextGatePhaseOnPropose(n.gatePhase, n.durable, outcome.dOut)
         if (nextPhase == "ready") {
           // Path 2A — Immediate Release (e.g., same-term heartbeat advancing commitIndex!)
-          val stepAuth = batchAuthorized("ready", outcome.dOut, outcome.vOut.commitIndex, batch, ev)
           val newConf = hasCommitConflict(globalCommitted, outcome.dOut, n.commitIndex, outcome.vOut.commitIndex)
           val hbCommit = req.entries.length() == 0 and outcome.vOut.commitIndex > n.commitIndex
           val reconfigDone =
@@ -1355,10 +1439,7 @@ module raft_integrated {
             listToSet(outcome.vOut.config.oldMembers) == C_NEW and
             outcome.vOut.commitIndex >= outcome.vOut.lastConfigIndex
           val recoveredPrior =
-            (n.hadPriorTermInLog and outcome.vOut.commitIndex > n.commitIndex) or
-            (n.commitIndex + 1).to(outcome.vOut.commitIndex).exists(idx =>
-              idx > outcome.dOut.snapshotIndex and idx <= logicalLen(outcome.dOut) and outcome.dOut.log[idx - outcome.dOut.snapshotIndex - 1].term < outcome.dOut.currentTerm
-            )
+            isNoopRecoveringPriorCommit(outcome.dOut, n.commitIndex, outcome.vOut.commitIndex)
           all {
             nodes' = nodes.set(req.to, applyVolatile(n, outcome.vOut)),
             rvReqs' = rvReqs,
@@ -1371,7 +1452,7 @@ module raft_integrated {
             globalCommitted' = recordCommitted(globalCommitted, outcome.dOut, n.commitIndex, outcome.vOut.commitIndex),
             globalCommittedTerm' = recordCommittedTerms(globalCommittedTerm, outcome.dOut, n.commitIndex, outcome.vOut.commitIndex),
             commitConflict' = (commitConflict or newConf),
-            authOk' = (authOk and stepAuth),
+            recordAuthorizedBatch("ready", outcome.dOut, outcome.vOut.commitIndex, batch, ev),
             ackedClientWrites' = ackedClientWrites,
             faultsLeft' = faultsLeft,
             applyFaultsLeft' = applyFaultsLeft,
@@ -1470,17 +1551,13 @@ module raft_integrated {
           val totalBatch = mergeBatches(adv.batch, followBatch)
           val nextPhase = nextGatePhaseOnPropose(n.gatePhase, n.durable, adv.durable)
           if (nextPhase == "ready") {
-            val stepAuth = batchAuthorized("ready", adv.durable, adv.volatile.commitIndex, totalBatch, EvNone)
             val newConf = hasCommitConflict(globalCommitted, adv.durable, n.commitIndex, adv.volatile.commitIndex)
             val reconfigDone =
               not(adv.volatile.config.inJoint) and
               listToSet(adv.volatile.config.oldMembers) == C_NEW and
               adv.volatile.commitIndex >= adv.volatile.lastConfigIndex
             val recoveredPrior =
-              (n.hadPriorTermInLog and adv.volatile.commitIndex > n.commitIndex) or
-              (n.commitIndex + 1).to(adv.volatile.commitIndex).exists(idx =>
-                idx > adv.durable.snapshotIndex and idx <= logicalLen(adv.durable) and adv.durable.log[idx - adv.durable.snapshotIndex - 1].term < adv.durable.currentTerm
-              )
+              isNoopRecoveringPriorCommit(adv.durable, n.commitIndex, adv.volatile.commitIndex)
             all {
               nodes' = nodes.set(resp.to, applyVolatile(n, adv.volatile)),
               rvReqs' = rvReqs,
@@ -1493,7 +1570,7 @@ module raft_integrated {
               globalCommitted' = recordCommitted(globalCommitted, adv.durable, n.commitIndex, adv.volatile.commitIndex),
               globalCommittedTerm' = recordCommittedTerms(globalCommittedTerm, adv.durable, n.commitIndex, adv.volatile.commitIndex),
               commitConflict' = (commitConflict or newConf),
-              authOk' = (authOk and stepAuth),
+              recordAuthorizedBatch("ready", adv.durable, adv.volatile.commitIndex, totalBatch, EvNone),
               ackedClientWrites' = ackedClientWrites,
               faultsLeft' = faultsLeft,
               applyFaultsLeft' = applyFaultsLeft,
@@ -1538,7 +1615,6 @@ module raft_integrated {
           val retryBatch =
             if (backed < curNext) buildRepForPeer(resp.to, n.durable, n.durableSnapshotHistory, n.commitIndex, nextM2, resp.from)
             else EMPTY_BATCH
-          val stepAuth = batchAuthorized("ready", n.durable, n.commitIndex, retryBatch, EvNone)
           all {
             nodes' = nodes.set(resp.to, { ...n, nextIndex: nextM2, matchIndex: tracked.matchIndex }),
             rvReqs' = rvReqs,
@@ -1551,7 +1627,7 @@ module raft_integrated {
             globalCommitted' = globalCommitted,
             globalCommittedTerm' = globalCommittedTerm,
             commitConflict' = commitConflict,
-            authOk' = (authOk and stepAuth),
+            recordAuthorizedBatch("ready", n.durable, n.commitIndex, retryBatch, EvNone),
             ackedClientWrites' = ackedClientWrites,
             faultsLeft' = faultsLeft,
             applyFaultsLeft' = applyFaultsLeft,
@@ -1588,7 +1664,6 @@ module raft_integrated {
       if (req.term < d1.currentTerm) {
         val resp: SnapResp = { term: d1.currentTerm, from: req.to, to: req.from, success: false, matchIdx: 0 }
         val batch: OutboundBatch = { ...EMPTY_BATCH, snapResps: Set(resp) }
-        val stepAuth = batchAuthorized("ready", d1, v1.commitIndex, batch, ev)
         all {
           nodes' = nodes,
           rvReqs' = rvReqs,
@@ -1601,7 +1676,7 @@ module raft_integrated {
           globalCommitted' = globalCommitted,
           globalCommittedTerm' = globalCommittedTerm,
           commitConflict' = commitConflict,
-          authOk' = (authOk and stepAuth),
+          recordAuthorizedBatch("ready", d1, v1.commitIndex, batch, ev),
           ackedClientWrites' = ackedClientWrites,
           faultsLeft' = faultsLeft,
           applyFaultsLeft' = applyFaultsLeft,
@@ -1644,7 +1719,6 @@ module raft_integrated {
         val batch: OutboundBatch = { ...EMPTY_BATCH, snapResps: Set(outcome.resp) }
         val nextPhase = nextGatePhaseOnPropose(n.gatePhase, n.durable, outcome.dOut)
         if (nextPhase == "ready") {
-          val stepAuth = batchAuthorized("ready", outcome.dOut, outcome.vOut.commitIndex, batch, ev)
           all {
             nodes' = nodes.set(req.to, applyVolatile(n, outcome.vOut)),
             rvReqs' = rvReqs,
@@ -1657,7 +1731,7 @@ module raft_integrated {
             globalCommitted' = globalCommitted,
             globalCommittedTerm' = globalCommittedTerm,
             commitConflict' = commitConflict,
-            authOk' = (authOk and stepAuth),
+            recordAuthorizedBatch("ready", outcome.dOut, outcome.vOut.commitIndex, batch, ev),
             ackedClientWrites' = ackedClientWrites,
             faultsLeft' = faultsLeft,
             applyFaultsLeft' = applyFaultsLeft,
@@ -1744,12 +1818,13 @@ module raft_integrated {
         val totalBatch = mergeBatches(adv.batch, followBatch)
         val nextPhase = nextGatePhaseOnPropose(n.gatePhase, n.durable, adv.durable)
         if (nextPhase == "ready") {
-          val stepAuth = batchAuthorized("ready", adv.durable, adv.volatile.commitIndex, totalBatch, EvNone)
           val newConf = hasCommitConflict(globalCommitted, adv.durable, n.commitIndex, adv.volatile.commitIndex)
           val reconfigDone =
             not(adv.volatile.config.inJoint) and
             listToSet(adv.volatile.config.oldMembers) == C_NEW and
             adv.volatile.commitIndex >= adv.volatile.lastConfigIndex
+          val recoveredPrior =
+            isNoopRecoveringPriorCommit(adv.durable, n.commitIndex, adv.volatile.commitIndex)
           all {
             nodes' = nodes.set(resp.to, applyVolatile(n, adv.volatile)),
             rvReqs' = rvReqs,
@@ -1762,7 +1837,7 @@ module raft_integrated {
             globalCommitted' = recordCommitted(globalCommitted, adv.durable, n.commitIndex, adv.volatile.commitIndex),
             globalCommittedTerm' = recordCommittedTerms(globalCommittedTerm, adv.durable, n.commitIndex, adv.volatile.commitIndex),
             commitConflict' = (commitConflict or newConf),
-            authOk' = (authOk and stepAuth),
+            recordAuthorizedBatch("ready", adv.durable, adv.volatile.commitIndex, totalBatch, EvNone),
             ackedClientWrites' = ackedClientWrites,
             faultsLeft' = faultsLeft,
             applyFaultsLeft' = applyFaultsLeft,
@@ -1774,7 +1849,7 @@ module raft_integrated {
             installSnapshotOnJoinerBeforeConfigWitness' = installSnapshotOnJoinerBeforeConfigWitness,
             joinerRefusesEmptyCompactWitness' = joinerRefusesEmptyCompactWitness,
             reconfigCompleteWitness' = (reconfigCompleteWitness or reconfigDone),
-            noopRecoversPriorCommitWitness' = noopRecoversPriorCommitWitness,
+            noopRecoversPriorCommitWitness' = (noopRecoversPriorCommitWitness or recoveredPrior),
             batchApplyWithNoOpWitness' = batchApplyWithNoOpWitness,
             clientAckWitness' = clientAckWitness,
           }
@@ -1829,6 +1904,7 @@ module raft_integrated {
         applyStatus: deriveApplyStatus(snapIdx, snapIdx),
         appliedHistory: n.durableSnapshotHistory,
         pendingProposals: keptProps,
+        batchNoopCommitTarget: if (snapIdx >= n.batchNoopCommitTarget) 0 else n.batchNoopCommitTarget,
       }),
       keepNetwork,
       keepGhost,
@@ -1851,6 +1927,7 @@ module raft_integrated {
         if (isCmd) n.appliedHistory.append({ index: nextIdx, command: EntryPayload_command(entry.payload) })
         else n.appliedHistory
       val hasProp = nextIdx.in(n.pendingProposals.keys())
+      val prop = if (hasProp) n.pendingProposals.get(nextIdx) else { index: 0, term: 0, command: "" }
       val canAck =
         hasProp and canCompleteClientProposal(
           n.gatePhase,
@@ -1858,23 +1935,32 @@ module raft_integrated {
           n.durable.snapshotIndex,
           n.commitIndex,
           n.lastApplied,
-          nextIdx,
-          n.pendingProposals.get(nextIdx).term,
-          n.pendingProposals.get(nextIdx).command,
+          prop.index,
+          prop.term,
+          prop.command,
           entry,
         )
       val nextAcks =
         if (canAck) ackedClientWrites.union(Set({
-          index: nextIdx,
-          term: entry.term,
-          command: EntryPayload_command(entry.payload),
+          index: prop.index,
+          term: prop.term,
+          command: prop.command,
         }))
         else ackedClientWrites
       val nextProps =
         if (hasProp) n.pendingProposals.keys().exclude(Set(nextIdx)).mapBy(k => n.pendingProposals.get(k))
         else n.pendingProposals
-      val nextAppliedNoop = n.appliedNoop or isNoop
-      val nextBatchHit = n.appliedCmdAfterNoop or (n.appliedNoop and isCmd)
+      val hasCommittedCmdAhead =
+        (nextIdx + 1).to(n.commitIndex).exists(k =>
+          k > n.durable.snapshotIndex and
+          k <= logicalLen(n.durable) and
+          EntryPayload_is_command(n.durable.log[k - n.durable.snapshotIndex - 1].payload)
+        )
+      val nextBatchTarget =
+        if (isNoop and hasCommittedCmdAhead) max2(n.batchNoopCommitTarget, n.commitIndex)
+        else if (nextIdx >= n.batchNoopCommitTarget) 0
+        else n.batchNoopCommitTarget
+      val batchHit = isCmd and nextIdx <= n.batchNoopCommitTarget
       val joinerEmptyRefused =
         id == "s4" and
         nextIdx > n.durable.snapshotIndex and
@@ -1885,8 +1971,7 @@ module raft_integrated {
           lastApplied: nextIdx,
           appliedHistory: nextHist,
           pendingProposals: nextProps,
-          appliedNoop: nextAppliedNoop,
-          appliedCmdAfterNoop: nextBatchHit,
+          batchNoopCommitTarget: nextBatchTarget,
         }),
         keepNetwork,
         leadersByTerm' = leadersByTerm,
@@ -1894,6 +1979,7 @@ module raft_integrated {
         globalCommittedTerm' = globalCommittedTerm,
         commitConflict' = commitConflict,
         authOk' = authOk,
+        keepAuthorized,
         ackedClientWrites' = nextAcks,
         faultsLeft' = faultsLeft,
         applyFaultsLeft' = applyFaultsLeft,
@@ -1906,7 +1992,7 @@ module raft_integrated {
         joinerRefusesEmptyCompactWitness' = (joinerRefusesEmptyCompactWitness or joinerEmptyRefused),
         reconfigCompleteWitness' = reconfigCompleteWitness,
         noopRecoversPriorCommitWitness' = noopRecoversPriorCommitWitness,
-        batchApplyWithNoOpWitness' = (batchApplyWithNoOpWitness or nextBatchHit),
+        batchApplyWithNoOpWitness' = (batchApplyWithNoOpWitness or batchHit),
         clientAckWitness' = (clientAckWitness or canAck),
       },
     }
@@ -1936,6 +2022,7 @@ module raft_integrated {
       globalCommittedTerm' = globalCommittedTerm,
       commitConflict' = commitConflict,
       authOk' = authOk,
+      keepAuthorized,
       ackedClientWrites' = ackedClientWrites,
       faultsLeft' = faultsLeft,
       applyFaultsLeft' = applyFaultsLeft - 1,
@@ -1997,65 +2084,158 @@ module raft_integrated {
 
   // ── Next-State Relation ──────────────────────────────────────
 
-  action step = any {
-    nondet id = ALL_NODES.oneOf()
-    timeout(id),
-    nondet id = ALL_NODES.oneOf()
-    persistOk(id),
-    nondet id = ALL_NODES.oneOf()
-    nondet diskWroteNew = Set(true, false).oneOf()
-    persistFail(id, diskWroteNew),
-    nondet id = ALL_NODES.oneOf()
-    nondet diskWroteNew = Set(true, false).oneOf()
-    crashBeforeConfirm(id, diskWroteNew),
-    nondet id = ALL_NODES.oneOf()
-    crashAndRecover(id),
-    all {
-      rvReqs.size() > 0,
-      nondet req = rvReqs.oneOf()
-      deliverRVReq(req),
-    },
-    all {
-      rvResps.size() > 0,
-      nondet resp = rvResps.oneOf()
-      deliverRVResp(resp),
-    },
-    nondet leader = ALL_NODES.oneOf()
-    nondet cmd = COMMANDS.oneOf()
-    proposeCmd(leader, cmd),
-    nondet leader = ALL_NODES.oneOf()
-    proposeConfig(leader),
-    nondet leader = ALL_NODES.oneOf()
-    nondet peer = ALL_NODES.oneOf()
-    sendReplication(leader, peer),
-    all {
-      aeReqs.size() > 0,
-      nondet req = aeReqs.oneOf()
-      deliverAEReq(req),
-    },
-    all {
-      aeResps.size() > 0,
-      nondet resp = aeResps.oneOf()
-      deliverAEResp(resp),
-    },
-    all {
-      snapReqs.size() > 0,
-      nondet req = snapReqs.oneOf()
-      deliverSnapReq(req),
-    },
-    all {
-      snapResps.size() > 0,
-      nondet resp = snapResps.oneOf()
-      deliverSnapResp(resp),
-    },
-    nondet id = ALL_NODES.oneOf()
-    restoreSnapshot(id),
-    nondet id = ALL_NODES.oneOf()
-    applyNext(id),
-    nondet id = ALL_NODES.oneOf()
-    failApply(id),
-    nondet id = ALL_NODES.oneOf()
-    compact(id),
+  action step = {
+    val awaiting = ALL_NODES.filter(id => nodes.get(id).gatePhase == "awaiting_persist")
+    val timeoutReady = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      n.role != "leader" and
+      canStartTransition(n.gatePhase) and
+      isVotingMember(id, n.config) and
+      n.durable.currentTerm < MAX_TERM and
+      logicalLen(n.durable) + (if (n.config.inJoint) 2 else 1) <= MAX_LOG
+    })
+    val cmdLeaders = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      canStartTransition(n.gatePhase) and
+      n.role == "leader" and
+      logicalLen(n.durable) + (if (n.config.inJoint) 2 else 1) <= MAX_LOG
+    })
+    val cfgLeaders = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      canStartTransition(n.gatePhase) and
+      canStartConfigChange(n.role == "leader", n.config.inJoint, n.commitIndex, n.lastConfigIndex) and
+      listToSet(n.config.oldMembers) == C_OLD and
+      logicalLen(n.durable) + 2 <= MAX_LOG
+    })
+    val repLeaders = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      canStartTransition(n.gatePhase) and n.role == "leader"
+    })
+    val crashReady = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      n.gatePhase == "halted" or
+      (n.gatePhase == "ready" and faultsLeft > 0 and (n.role != "follower" or logicalLen(n.disk) > 0))
+    })
+    val restoreReady = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      canRestoreSnapshot(n.gatePhase, n.applyStatus, n.durable.snapshotIndex, n.lastApplied, n.durable.snapshotIndex)
+    })
+    val applyReady = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      canApplyNextEntry(n.gatePhase, n.applyStatus, n.durable.snapshotIndex, n.commitIndex, n.lastApplied, n.lastApplied + 1)
+    })
+    val failApplyReady = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      applyFaultsLeft > 0 and n.gatePhase == "ready" and
+      (n.applyStatus == "restore_pending" or n.lastApplied < n.commitIndex)
+    })
+    val compactReady = ALL_NODES.filter(id => {
+      val n = nodes.get(id)
+      canCompactUnderGate(n.gatePhase, n.applyStatus, n.durable, n.commitIndex, n.lastApplied, n.lastApplied, n.lastApplied)
+    })
+    any {
+      all {
+        timeoutReady.size() > 0,
+        nondet id = timeoutReady.oneOf()
+        timeout(id),
+      },
+      all {
+        awaiting.size() > 0,
+        nondet id = awaiting.oneOf()
+        persistOk(id),
+      },
+      all {
+        faultsLeft > 0,
+        awaiting.size() > 0,
+        nondet id = awaiting.oneOf()
+        nondet diskWroteNew = Set(true, false).oneOf()
+        persistFail(id, diskWroteNew),
+      },
+      all {
+        faultsLeft > 0,
+        awaiting.size() > 0,
+        nondet id = awaiting.oneOf()
+        nondet diskWroteNew = Set(true, false).oneOf()
+        crashBeforeConfirm(id, diskWroteNew),
+      },
+      all {
+        crashReady.size() > 0,
+        nondet id = crashReady.oneOf()
+        crashAndRecover(id),
+      },
+      all {
+        rvReqs.size() > 0,
+        nondet req = rvReqs.oneOf()
+        deliverRVReq(req),
+      },
+      all {
+        rvResps.size() > 0,
+        nondet resp = rvResps.oneOf()
+        deliverRVResp(resp),
+      },
+      all {
+        cmdLeaders.size() > 0,
+        nondet leader = cmdLeaders.oneOf()
+        nondet cmd = COMMANDS.oneOf()
+        proposeCmd(leader, cmd),
+      },
+      all {
+        cfgLeaders.size() > 0,
+        nondet leader = cfgLeaders.oneOf()
+        proposeConfig(leader),
+      },
+      all {
+        repLeaders.size() > 0,
+        nondet leader = repLeaders.oneOf()
+        val n = nodes.get(leader)
+        val peers = allConfigMembers(n.config).union(n.catchUpRemovedPeers.keys()).exclude(Set(leader))
+        all {
+          peers.size() > 0,
+          nondet peer = peers.oneOf()
+          sendReplication(leader, peer),
+        }
+      },
+      all {
+        aeReqs.size() > 0,
+        nondet req = aeReqs.oneOf()
+        deliverAEReq(req),
+      },
+      all {
+        aeResps.size() > 0,
+        nondet resp = aeResps.oneOf()
+        deliverAEResp(resp),
+      },
+      all {
+        snapReqs.size() > 0,
+        nondet req = snapReqs.oneOf()
+        deliverSnapReq(req),
+      },
+      all {
+        snapResps.size() > 0,
+        nondet resp = snapResps.oneOf()
+        deliverSnapResp(resp),
+      },
+      all {
+        restoreReady.size() > 0,
+        nondet id = restoreReady.oneOf()
+        restoreSnapshot(id),
+      },
+      all {
+        applyReady.size() > 0,
+        nondet id = applyReady.oneOf()
+        applyNext(id),
+      },
+      all {
+        failApplyReady.size() > 0,
+        nondet id = failApplyReady.oneOf()
+        failApply(id),
+      },
+      all {
+        compactReady.size() > 0,
+        nondet id = compactReady.oneOf()
+        compact(id),
+      },
+    }
   }
 
   // ── Four Global Safety Invariants (DESIGN_VERIFICATION.md §5.2) ──
@@ -2064,15 +2244,30 @@ module raft_integrated {
     leadersByTerm.keys().forall(t => leadersByTerm.get(t).size() <= 1)
 
   val LogMatchingInv: bool =
+    ALL_NODES.forall(id => {
+      val n = nodes.get(id)
+      logicalLen(n.durable) <= MAX_LOG and
+      logicalLen(n.disk) <= MAX_LOG and
+      (n.durable.snapshotIndex == 0 implies n.durable.snapshotTerm == 0) and
+      (n.disk.snapshotIndex == 0 implies n.disk.snapshotTerm == 0) and
+      (n.durable.snapshotIndex > 0 implies (
+        n.durable.snapshotIndex.in(globalCommitted.keys()) and
+        n.durable.snapshotTerm == globalCommitted.get(n.durable.snapshotIndex).term
+      )) and
+      (n.disk.snapshotIndex > 0 implies (
+        n.disk.snapshotIndex.in(globalCommitted.keys()) and
+        n.disk.snapshotTerm == globalCommitted.get(n.disk.snapshotIndex).term
+      ))
+    }) and
     ALL_NODES.forall(a => ALL_NODES.forall(b => {
-      val na = nodes.get(a)
-      val nb = nodes.get(b)
-      val lo = max2(na.durable.snapshotIndex, nb.durable.snapshotIndex) + 1
-      val hi = min2(logicalLen(na.durable), logicalLen(nb.durable))
-      lo.to(hi).forall(idx => {
-        val ea = na.durable.log[idx - na.durable.snapshotIndex - 1]
-        val eb = nb.durable.log[idx - nb.durable.snapshotIndex - 1]
-        (ea.term == eb.term) implies logEntryEquals(ea, eb)
+      val da = nodes.get(a).durable
+      val db = nodes.get(b).durable
+      val hi = min2(logicalLen(da), logicalLen(db))
+      (a != b) implies 1.to(hi).forall(idx => {
+        val ta = logicalTermAt(da, globalCommitted, idx)
+        val tb = logicalTermAt(db, globalCommitted, idx)
+        (ta == tb and ta > 0) implies
+          1.to(idx).forall(k => logicalEntriesAgreeAt(da, db, globalCommitted, k))
       })
     }))
 
@@ -2106,6 +2301,49 @@ module raft_integrated {
 
   val EffectAuthorizationInv: bool =
     authOk and
+    // Every actual network message must appear in the durably-authorized emission ledger
+    rvReqs.subseteq(authorizedRVReqs) and
+    rvResps.subseteq(authorizedRVResps) and
+    aeReqs.subseteq(authorizedAEReqs) and
+    aeResps.subseteq(authorizedAEResps) and
+    snapReqs.subseteq(authorizedSnapReqs) and
+    snapResps.subseteq(authorizedSnapResps) and
+    // Direct state-level durability checks over actual in-flight network messages
+    rvReqs.forall(m =>
+      m.term <= nodes.get(m.from).durable.currentTerm and
+      m.term <= nodes.get(m.from).disk.currentTerm
+    ) and
+    rvResps.forall(m => {
+      val s = nodes.get(m.from)
+      m.term <= s.durable.currentTerm and
+      m.term <= s.disk.currentTerm and
+      ((m.granted and m.term == s.durable.currentTerm) implies s.durable.votedFor == m.to)
+    }) and
+    aeReqs.forall(m =>
+      m.term <= nodes.get(m.from).durable.currentTerm and
+      m.term <= nodes.get(m.from).disk.currentTerm
+    ) and
+    aeResps.forall(m => {
+      val s = nodes.get(m.from)
+      m.term <= s.durable.currentTerm and
+      m.term <= s.disk.currentTerm and
+      ((m.success and m.term == s.durable.currentTerm) implies m.matchIdx <= logicalLen(s.durable))
+    }) and
+    snapReqs.forall(m => {
+      val s = nodes.get(m.from)
+      m.term <= s.durable.currentTerm and
+      m.term <= s.disk.currentTerm and
+      isValidVotingConfig(m.config) and
+      m.lastIncludedIndex > 0 and
+      m.lastIncludedIndex.in(globalCommitted.keys()) and
+      m.lastIncludedTerm == globalCommitted.get(m.lastIncludedIndex).term
+    }) and
+    snapResps.forall(m => {
+      val s = nodes.get(m.from)
+      m.term <= s.durable.currentTerm and
+      m.term <= s.disk.currentTerm and
+      ((m.success and m.term == s.durable.currentTerm) implies m.matchIdx <= logicalLen(s.durable))
+    }) and
     ALL_NODES.forall(id => {
       val n = nodes.get(id)
       ((n.gatePhase == "awaiting_persist") == n.hasPending) and
@@ -2260,5 +2498,137 @@ module raft_integrated {
       .expect(persistFailKeepOldWitness and nodes.get("s3").gatePhase == "halted" and nodes.get("s3").disk.currentTerm == 0 and IntegratedSafety)
       .then(crashAndRecover("s3"))
       .expect(nodes.get("s3").gatePhase == "ready" and IntegratedSafety)
+  }
+
+  // Scenario 3: Observation precision — no false positives on same-term follower restart or
+  // separately committed commands, while genuine prior-term NoOp recovery sets the witness.
+  run observationPrecisionTest = {
+    init
+      .then(timeout("s1"))
+      .then(persistOk("s1"))
+      .then(deliverRVReq({ term: 1, from: "s1", to: "s2", lastLogIdx: 0, lastLogTerm: 0 }))
+      .then(persistOk("s2"))
+      .then(deliverRVResp({ term: 1, from: "s2", to: "s1", granted: true }))
+      .then(persistOk("s1"))
+      // s2 persists NoOp@1, s1 commits index 1 and applies NoOp@1 alone
+      .then(deliverAEReq({
+        term: 1, from: "s1", to: "s2", prevLogIdx: 0, prevLogTerm: 0,
+        entries: [{ term: 1, payload: Noop }], leaderCommit: 0,
+      }))
+      .then(persistOk("s2"))
+      .then(deliverAEResp({
+        term: 1, from: "s2", to: "s1", success: true, matchIdx: 1, conflictTerm: 0, conflictIndex: 1,
+      }))
+      .then(applyNext("s1"))
+      // Same-term follower restart on s2 followed by same-term heartbeat commit must NOT set noopRecoversPriorCommitWitness
+      .then(crashAndRecover("s2"))
+      .then(deliverAEReq({
+        term: 1, from: "s1", to: "s2", prevLogIdx: 1, prevLogTerm: 1,
+        entries: [], leaderCommit: 1,
+      }))
+      .expect(nodes.get("s2").commitIndex == 1 and not(noopRecoversPriorCommitWitness) and IntegratedSafety)
+      // Separately proposing, committing, and applying Command("A")@2 after NoOp@1 finished must NOT set batchApplyWithNoOpWitness
+      .then(proposeCmd("s1", "A"))
+      .then(persistOk("s1"))
+      .then(deliverAEReq({
+        term: 1, from: "s1", to: "s2", prevLogIdx: 1, prevLogTerm: 1,
+        entries: [{ term: 1, payload: Command({ command: "A" }) }], leaderCommit: 1,
+      }))
+      .then(persistOk("s2"))
+      .then(deliverAEResp({
+        term: 1, from: "s2", to: "s1", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1,
+      }))
+      .then(applyNext("s1"))
+      .expect(nodes.get("s1").lastApplied == 2 and not(batchApplyWithNoOpWitness) and IntegratedSafety)
+      // Now s2 wins Term 2 with [1:NoOp, 2:A, 3:NoOp] while s2.commitIndex == 1, replicates to s3,
+      // and commits prior-term 2:A strictly via Term-2 election NoOp@3 -> MUST set noopRecoversPriorCommitWitness!
+      .then(timeout("s2"))
+      .then(persistOk("s2"))
+      .then(deliverRVReq({ term: 2, from: "s2", to: "s3", lastLogIdx: 2, lastLogTerm: 1 }))
+      .then(persistOk("s3"))
+      .then(deliverRVResp({ term: 2, from: "s3", to: "s2", granted: true }))
+      .then(persistOk("s2"))
+      .then(deliverAEReq({
+        term: 2, from: "s2", to: "s3", prevLogIdx: 2, prevLogTerm: 1,
+        entries: [{ term: 2, payload: Noop }], leaderCommit: 1,
+      }))
+      .then(deliverAEResp({
+        term: 2, from: "s3", to: "s2", success: false, matchIdx: 0, conflictTerm: 0, conflictIndex: 1,
+      }))
+      .then(deliverAEReq({
+        term: 2, from: "s2", to: "s3", prevLogIdx: 1, prevLogTerm: 1,
+        entries: [
+          { term: 1, payload: Command({ command: "A" }) },
+          { term: 2, payload: Noop },
+        ],
+        leaderCommit: 1,
+      }))
+      .then(deliverAEResp({
+        term: 2, from: "s3", to: "s2", success: false, matchIdx: 0, conflictTerm: 0, conflictIndex: 1,
+      }))
+      .then(deliverAEReq({
+        term: 2, from: "s2", to: "s3", prevLogIdx: 0, prevLogTerm: 0,
+        entries: [
+          { term: 1, payload: Noop },
+          { term: 1, payload: Command({ command: "A" }) },
+          { term: 2, payload: Noop },
+        ],
+        leaderCommit: 1,
+      }))
+      .then(persistOk("s3"))
+      .then(deliverAEResp({
+        term: 2, from: "s3", to: "s2", success: true, matchIdx: 3, conflictTerm: 0, conflictIndex: 1,
+      }))
+      .expect(nodes.get("s2").commitIndex == 3 and noopRecoversPriorCommitWitness and IntegratedSafety)
+  }
+
+  // Scenario 4: Overwritten pending client proposal must NOT be acknowledged on applyNext.
+  run overwrittenProposalNotAckedTest = {
+    init
+      // s1 wins Term 1 (s1 + s2) -> [1:NoOp], proposes Command("A")@2 -> [1:NoOp, 1:A], never replicates A@2
+      .then(timeout("s1"))
+      .then(persistOk("s1"))
+      .then(deliverRVReq({ term: 1, from: "s1", to: "s2", lastLogIdx: 0, lastLogTerm: 0 }))
+      .then(persistOk("s2"))
+      .then(deliverRVResp({ term: 1, from: "s2", to: "s1", granted: true }))
+      .then(persistOk("s1"))
+      .then(proposeCmd("s1", "A"))
+      .then(persistOk("s1"))
+      // s2 wins Term 2 (s2 + s3, both empty logs!) -> [2:NoOp], proposes Command("B")@2 -> [2:NoOp, 2:B]
+      .then(timeout("s2"))
+      .then(persistOk("s2"))
+      .then(deliverRVReq({ term: 2, from: "s2", to: "s3", lastLogIdx: 0, lastLogTerm: 0 }))
+      .then(persistOk("s3"))
+      .then(deliverRVResp({ term: 2, from: "s3", to: "s2", granted: true }))
+      .then(persistOk("s2"))
+      .then(proposeCmd("s2", "B"))
+      .then(persistOk("s2"))
+      // s2 replicates [2:NoOp, 2:B] to s3 and commits index 2
+      .then(deliverAEReq({
+        term: 2, from: "s2", to: "s3", prevLogIdx: 0, prevLogTerm: 0,
+        entries: [{ term: 2, payload: Noop }, { term: 2, payload: Command({ command: "B" }) }],
+        leaderCommit: 0,
+      }))
+      .then(persistOk("s3"))
+      .then(deliverAEResp({
+        term: 2, from: "s3", to: "s2", success: true, matchIdx: 2, conflictTerm: 0, conflictIndex: 1,
+      }))
+      // s2 replicates [2:NoOp, 2:B] (with leaderCommit=2) to s1, overwriting s1's [1:NoOp, 1:A] while
+      // s1 still holds pendingProposals[2] = { index: 2, term: 1, command: "A" }!
+      .then(deliverAEReq({
+        term: 2, from: "s2", to: "s1", prevLogIdx: 0, prevLogTerm: 0,
+        entries: [{ term: 2, payload: Noop }, { term: 2, payload: Command({ command: "B" }) }],
+        leaderCommit: 2,
+      }))
+      .then(persistOk("s1"))
+      // s1 applies index 1 (2:NoOp) and index 2 (2:B): overwritten proposal A@t1 MUST NOT be acked!
+      .then(applyNext("s1"))
+      .then(applyNext("s1"))
+      .expect(
+        nodes.get("s1").lastApplied == 2 and
+        nodes.get("s1").appliedHistory == [{ index: 2, command: "B" }] and
+        ackedClientWrites == Set() and
+        IntegratedSafety
+      )
   }
 }
