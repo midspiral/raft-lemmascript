@@ -2,7 +2,7 @@
 // Unbounded Recovery Equivalence Proofs for `raft-lemmascript` (Zero Axioms)
 // Verified directly alongside `src/raft.dfy` via `lemmascript.json`.
 //
-// Proves Theorems 1-6 from `DESIGN_VERIFICATION.md` across arbitrary cluster
+// Proves Theorems 1-8 from `DESIGN_VERIFICATION.md` across arbitrary cluster
 // sizes N >= 1, arbitrary logical log lengths L >= 0, and arbitrary abstract
 // deterministic state machines `StateMachineSpec<S>`:
 //   1. `logEntryEquals_iff_eq`, `logEntryPrefixEquals_iff_slice_eq`, and
@@ -22,11 +22,14 @@
 //      committed prefix `G[..lastIncludedIndex]` with explicit boundary-term
 //      hypothesis from any retained uncommitted local tail `T`, plus safe
 //      overwriting of a divergent tail via `mergeLog`).
+//   7. `durabilityGate_effect_soundness` (Path 2A immediate release, Path 2B
+//      persisted release, post-persistence RPC authorization, Stage 3 sequential
+//      restore/apply/client-completion, and `failApply()` dirty-read blocking).
+//   8. `ambiguous_persist_recovery_safety` (nondeterministic `preDurable` vs.
+//      `nextDurable` disk recovery after `failPersist()` or crash before confirm).
 // ═══════════════════════════════════════════════════════════════════════════
 
 datatype IndexedCommand = IndexedCommand(index: int, command: string)
-
-datatype ApplyStatus = Synced | RestorePending
 
 datatype PhysicalState = PhysicalState(
   snapshotIndex: int,
@@ -62,13 +65,11 @@ ghost predicate CodecRoundTripFor<S>(spec: StateMachineSpec<S>, s: S) {
 lemma stringArrayEquals_iff_eq(a: seq<string>, b: seq<string>)
   ensures stringArrayEquals(a, b) <==> a == b
 {
-  stringArrayEquals_ensures(a, b);
 }
 
 lemma entryPayloadEquals_iff_eq(a: EntryPayload, b: EntryPayload)
   ensures entryPayloadEquals(a, b) <==> a == b
 {
-  entryPayloadEquals_ensures(a, b);
   if a.config? && b.config? {
     stringArrayEquals_iff_eq(a.oldMembers, b.oldMembers);
     stringArrayEquals_iff_eq(a.newMembers, b.newMembers);
@@ -78,8 +79,33 @@ lemma entryPayloadEquals_iff_eq(a: EntryPayload, b: EntryPayload)
 lemma logEntryEquals_iff_eq(a: LogEntry, b: LogEntry)
   ensures logEntryEquals(a, b) <==> a == b
 {
-  logEntryEquals_ensures(a, b);
   entryPayloadEquals_iff_eq(a.payload, b.payload);
+}
+
+lemma clusterConfigEquals_iff_eq(a: ClusterConfig, b: ClusterConfig)
+  ensures clusterConfigEquals(a, b) <==> a == b
+{
+  stringArrayEquals_iff_eq(a.oldMembers, b.oldMembers);
+  stringArrayEquals_iff_eq(a.newMembers, b.newMembers);
+}
+
+lemma logsEqual_iff_eq(a: seq<LogEntry>, b: seq<LogEntry>)
+  ensures logsEqual(a, b) <==> a == b
+{
+  if |a| == |b| {
+    forall i | 0 <= i < |a|
+      ensures logEntryEquals(a[i], b[i]) <==> a[i] == b[i]
+    {
+      logEntryEquals_iff_eq(a[i], b[i]);
+    }
+  }
+}
+
+lemma durableEquals_iff_eq(a: DurableState, b: DurableState)
+  ensures durableEquals(a, b) <==> a == b
+{
+  clusterConfigEquals_iff_eq(a.snapshotConfig, b.snapshotConfig);
+  logsEqual_iff_eq(a.log, b.log);
 }
 
 lemma logEntryPrefixEquals_iff_slice_eq(a: seq<LogEntry>, b: seq<LogEntry>, len: int)
@@ -424,8 +450,8 @@ ghost predicate AppliedMatchesLog<S>(
   appState: S
 ) {
   0 <= lastApplied <= commitIndex <= |L| &&
-  applyStatus == (if lastApplied < phys.snapshotIndex then RestorePending else Synced) &&
-  (applyStatus == Synced ==>
+  applyStatus == (if lastApplied < phys.snapshotIndex then restore_pending else synced) &&
+  (applyStatus == synced ==>
     appState == ApplyAll(spec, spec.init, ExtractIndexedCommands(L[..lastApplied], 1)))
 }
 
@@ -511,7 +537,7 @@ lemma compaction_preserves_recovery_equivalence<S>(
 )
   requires RepresentsLogicalLog(spec, phys, L, commitIndex, clusterGenesisCfg, localBootstrapCfg)
   requires phys.snapshotTerm >= 0
-  requires AppliedMatchesLog(spec, phys, L, commitIndex, lastApplied, Synced, appState)
+  requires AppliedMatchesLog(spec, phys, L, commitIndex, lastApplied, synced, appState)
   requires snapshotAppliedIndex >= 0
   requires canCompactLog(
     phys.snapshotIndex,
@@ -527,7 +553,7 @@ lemma compaction_preserves_recovery_equivalence<S>(
            ApplyAll(spec, spec.init, ExtractIndexedCommands(L[..snapshotAppliedIndex], 1))
   ensures var phys' := CompactPhysical(phys, compactTo, newSnapshotData);
           RepresentsLogicalLog(spec, phys', L, commitIndex, clusterGenesisCfg, localBootstrapCfg) &&
-          AppliedMatchesLog(spec, phys', L, commitIndex, lastApplied, Synced, appState) &&
+          AppliedMatchesLog(spec, phys', L, commitIndex, lastApplied, synced, appState) &&
           isValidVotingConfig(phys'.snapshotConfig) &&
           EffectiveConfig(phys'.snapshotConfig, phys'.logSuffix) ==
             EffectiveConfig(phys.snapshotConfig, phys.logSuffix) &&
@@ -644,7 +670,7 @@ lemma live_compaction_corollary<S>(
 )
   requires RepresentsLogicalLog(spec, phys, L, commitIndex, clusterGenesisCfg, localBootstrapCfg)
   requires phys.snapshotTerm >= 0
-  requires AppliedMatchesLog(spec, phys, L, commitIndex, lastApplied, Synced, appState)
+  requires AppliedMatchesLog(spec, phys, L, commitIndex, lastApplied, synced, appState)
   requires CodecRoundTripFor(spec, appState)
   requires canCompactLog(
     phys.snapshotIndex,
@@ -763,12 +789,12 @@ lemma applyOneEntry_preserves_AppliedMatchesLog<S>(
   localBootstrapCfg: ClusterConfig
 )
   requires RepresentsLogicalLog(spec, phys, L, commitIndex, clusterGenesisCfg, localBootstrapCfg)
-  requires AppliedMatchesLog(spec, phys, L, commitIndex, lastApplied, Synced, appState)
+  requires AppliedMatchesLog(spec, phys, L, commitIndex, lastApplied, synced, appState)
   requires lastApplied < commitIndex
   ensures var nextIdx := lastApplied + 1;
           var entry := phys.logSuffix[lastApplied - phys.snapshotIndex];
           var nextState := ApplyOneEntry(spec, appState, nextIdx, entry);
-          AppliedMatchesLog(spec, phys, L, commitIndex, nextIdx, Synced, nextState)
+          AppliedMatchesLog(spec, phys, L, commitIndex, nextIdx, synced, nextState)
 {
   var nextIdx := lastApplied + 1;
   var entry := phys.logSuffix[lastApplied - phys.snapshotIndex];
@@ -803,10 +829,10 @@ lemma restart_preserves_recovery_equivalence<S>(
   requires phys.snapshotIndex <= c <= commitIndex
   requires CodecRoundTripFor(spec, spec.init)
   ensures var initBase := if phys.snapshotIndex > 0 then spec.decode(phys.snapshotData) else spec.decode(spec.encode(spec.init));
-          AppliedMatchesLog(spec, phys, L, commitIndex, phys.snapshotIndex, Synced, initBase) &&
-          // If snapshotIndex > 0, before restoration the node is cleanly in RestorePending
+          AppliedMatchesLog(spec, phys, L, commitIndex, phys.snapshotIndex, synced, initBase) &&
+          // If snapshotIndex > 0, before restoration the node is cleanly in restore_pending
           (phys.snapshotIndex > 0 ==>
-            AppliedMatchesLog(spec, phys, L, commitIndex, 0, RestorePending, spec.init)) &&
+            AppliedMatchesLog(spec, phys, L, commitIndex, 0, restore_pending, spec.init)) &&
           // Replaying suffix entries through c recovers the exact logical history L[..c]
           RecoverState(spec, phys, c) ==
             ApplyAll(spec, spec.init, ExtractIndexedCommands(L[..c], 1)) &&
@@ -860,9 +886,9 @@ lemma installSnapshot_preserves_recovery_equivalence<S>(
           var phys' := PhysicalState(lastIncludedIndex, lastIncludedTerm, snapData, snapConfig, T);
           // 1. Representation holds unconditionally (including unconfigured joiners!)
           RepresentsLogicalLog(spec, phys', L', lastIncludedIndex, clusterGenesisCfg, localBootstrapCfg) &&
-          // 2. Before restore: cleanly in RestorePending; after restore: Synced at lastIncludedIndex
-          AppliedMatchesLog(spec, phys', L', lastIncludedIndex, lastApplied, RestorePending, oldAppState) &&
-          AppliedMatchesLog(spec, phys', L', lastIncludedIndex, lastIncludedIndex, Synced, spec.decode(snapData)) &&
+          // 2. Before restore: cleanly in restore_pending; after restore: synced at lastIncludedIndex
+          AppliedMatchesLog(spec, phys', L', lastIncludedIndex, lastApplied, restore_pending, oldAppState) &&
+          AppliedMatchesLog(spec, phys', L', lastIncludedIndex, lastIncludedIndex, synced, spec.decode(snapData)) &&
           // 3. Committed-prefix recovery equivalence
           RecoverState(spec, phys', lastIncludedIndex) ==
             ApplyAll(spec, spec.init, ExtractIndexedCommands(G[..lastIncludedIndex], 1)) &&
@@ -962,7 +988,394 @@ lemma installSnapshot_then_mergeLog_preserves_RepresentsLogicalLog<S>(
   RecoverState_matches_logical_history(spec, phys'', L'', k, clusterGenesisCfg, localBootstrapCfg, k);
 }
 
-// ── 8. Non-Vacuity Instantiation (Witnesses Satisfiability of Hypotheses) ──
+// ── 8. Three-Stage DurabilityGate & Ambiguous Disk Safety (Theorems 7–8) ──
+
+function PhysOf(d: DurableState): PhysicalState {
+  PhysicalState(d.snapshotIndex, d.snapshotTerm, d.snapshotData, d.snapshotConfig, d.log)
+}
+
+datatype PendingGate =
+  | NoPending
+  | PendingPersist(nextDurable: DurableState, nextCommitIndex: int)
+
+datatype GateState<S> = GateState(
+  phase: GatePhase,
+  durable: DurableState,
+  pending: PendingGate,
+  commitIndex: int,
+  lastApplied: int,
+  applyStatus: ApplyStatus,
+  appState: S
+)
+
+ghost predicate GateWellFormed<S>(
+  spec: StateMachineSpec<S>,
+  gs: GateState<S>,
+  L: seq<LogEntry>,
+  clusterGenesisCfg: ClusterConfig,
+  localBootstrapCfg: ClusterConfig
+) {
+  gs.durable.currentTerm >= 0 &&
+  gs.durable.snapshotTerm >= 0 &&
+  RepresentsLogicalLog(spec, PhysOf(gs.durable), L, gs.commitIndex, clusterGenesisCfg, localBootstrapCfg) &&
+  0 <= gs.lastApplied <= gs.commitIndex &&
+  (gs.phase == awaiting_persist <==> gs.pending.PendingPersist?) &&
+  (gs.pending.PendingPersist? ==> !durableEquals(gs.durable, gs.pending.nextDurable)) &&
+  (gs.phase != halted ==>
+    AppliedMatchesLog(spec, PhysOf(gs.durable), L, gs.commitIndex, gs.lastApplied, gs.applyStatus, gs.appState))
+}
+
+lemma durabilityGate_localRead_sound<S>(
+  spec: StateMachineSpec<S>,
+  gs: GateState<S>,
+  L: seq<LogEntry>,
+  clusterGenesisCfg: ClusterConfig,
+  localBootstrapCfg: ClusterConfig
+)
+  requires GateWellFormed(spec, gs, L, clusterGenesisCfg, localBootstrapCfg)
+  requires canExposeLocalRead(gs.phase, gs.applyStatus)
+  ensures gs.phase != halted && gs.applyStatus == synced
+  ensures gs.appState == ApplyAll(spec, spec.init, ExtractIndexedCommands(L[..gs.lastApplied], 1))
+{
+  canExposeLocalRead_ensures(gs.phase, gs.applyStatus);
+}
+
+lemma durabilityGate_blocked_phases_emit_zero_effects(
+  phase: GatePhase,
+  applyStatus: ApplyStatus,
+  durable: DurableState,
+  commitIndex: int,
+  lastApplied: int,
+  snapshotAppliedIndex: int,
+  compactTo: int,
+  reqPrevLogIdx: int,
+  reqPrevLogTerm: int,
+  reqEntries: seq<LogEntry>,
+  reqLastIncludedIndex: int,
+  reqConfig: ClusterConfig,
+  respTerm: int,
+  respTo: string,
+  granted: bool,
+  success: bool,
+  matchIdx: int,
+  restoreIdx: int,
+  nextIdx: int,
+  propTerm: int,
+  propCmd: string,
+  entry: LogEntry,
+  otherDurable: DurableState
+)
+  requires phase != ready
+  requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && durable.snapshotTerm >= 0
+  requires commitIndex >= durable.snapshotIndex && commitIndex <= durable.snapshotIndex + |durable.log|
+  requires 0 <= lastApplied <= commitIndex && snapshotAppliedIndex >= 0
+  requires reqPrevLogIdx >= 0 && reqPrevLogTerm >= 0 && reqLastIncludedIndex >= 0
+  requires respTerm >= 0 && matchIdx >= 0 && restoreIdx >= 0 && nextIdx >= 0 && propTerm >= 0
+  ensures !canStartTransition(phase)
+  ensures !canSendVoteResponse(phase, durable, respTerm, respTo, granted)
+  ensures !canSendAppendResponse(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx)
+  ensures !canSendInstallSnapshotResponse(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx)
+  ensures !canRestoreSnapshot(phase, applyStatus, durable.snapshotIndex, lastApplied, restoreIdx)
+  ensures !canApplyNextEntry(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx)
+  ensures !canCompleteClientProposal(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx, propTerm, propCmd, entry)
+  ensures !canCompactUnderGate(phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo)
+  ensures phase == halted ==>
+    !canConfirmPersist(phase) &&
+    !canFailPersist(phase) &&
+    nextGatePhaseOnPropose(phase, durable, otherDurable) == halted &&
+    !canExposeLocalRead(phase, applyStatus)
+{
+  canStartTransition_ensures(phase);
+  canSendVoteResponse_ensures(phase, durable, respTerm, respTo, granted);
+  canSendAppendResponse_ensures(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx);
+  canSendInstallSnapshotResponse_ensures(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx);
+  canRestoreSnapshot_ensures(phase, applyStatus, durable.snapshotIndex, lastApplied, restoreIdx);
+  canApplyNextEntry_ensures(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx);
+  canCompleteClientProposal_ensures(phase, applyStatus, durable.snapshotIndex, commitIndex, lastApplied, nextIdx, propTerm, propCmd, entry);
+  canCompactUnderGate_ensures(phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo);
+  if phase == halted {
+    canConfirmPersist_ensures(phase);
+    canFailPersist_ensures(phase);
+    nextGatePhaseOnPropose_ensures(phase, durable, otherDurable);
+    canExposeLocalRead_ensures(phase, applyStatus);
+  }
+}
+
+lemma appendResponse_requires_exact_durable_agreement(
+  phase: GatePhase,
+  durable: DurableState,
+  reqPrevLogIdx: int,
+  reqPrevLogTerm: int,
+  reqEntries: seq<LogEntry>,
+  respTerm: int,
+  matchIdx: int
+)
+  requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && durable.snapshotTerm >= 0
+  requires reqPrevLogIdx >= 0 && reqPrevLogTerm >= 0 && respTerm >= 0 && matchIdx >= 0
+  requires canSendAppendResponse(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, true, matchIdx)
+  ensures phase == ready && respTerm == durable.currentTerm
+  ensures reqPrevLogIdx + |reqEntries| <= durable.snapshotIndex ==>
+            matchIdx == durable.snapshotIndex
+  ensures reqPrevLogIdx + |reqEntries| > durable.snapshotIndex ==>
+            matchIdx == reqPrevLogIdx + |reqEntries| &&
+            matchIdx <= durable.snapshotIndex + |durable.log| &&
+            (reqPrevLogIdx >= durable.snapshotIndex ==>
+              snapPrevLogMatches(durable.snapshotIndex, durable.snapshotTerm, durable.log, reqPrevLogIdx, reqPrevLogTerm)) &&
+            (reqPrevLogIdx < durable.snapshotIndex ==>
+              reqEntries[(durable.snapshotIndex - reqPrevLogIdx) - 1].term == durable.snapshotTerm) &&
+            (forall j: int :: 0 <= j < |reqEntries| && reqPrevLogIdx + j >= durable.snapshotIndex ==>
+              durable.log[(reqPrevLogIdx + j) - durable.snapshotIndex] == reqEntries[j])
+{
+  canSendAppendResponse_ensures(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, true, matchIdx);
+  if reqPrevLogIdx + |reqEntries| > durable.snapshotIndex {
+    snapLastLogIndex_ensures(durable.snapshotIndex, durable.log);
+    appendEntriesSuffixMatchesDurable_ensures(durable, reqPrevLogIdx, reqEntries);
+    forall j | 0 <= j < |reqEntries| && reqPrevLogIdx + j >= durable.snapshotIndex
+      ensures durable.log[(reqPrevLogIdx + j) - durable.snapshotIndex] == reqEntries[j]
+    {
+      logEntryEquals_iff_eq(reqEntries[j], durable.log[(reqPrevLogIdx + j) - durable.snapshotIndex]);
+    }
+  }
+}
+
+lemma installSnapshotResponse_covers_both_branches(
+  phase: GatePhase,
+  durable: DurableState,
+  commitIndex: int,
+  reqLastIncludedIndex: int,
+  reqConfig: ClusterConfig,
+  respTerm: int,
+  matchIdx: int
+)
+  requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && commitIndex >= durable.snapshotIndex
+  requires reqLastIncludedIndex >= 0 && respTerm >= 0 && matchIdx >= 0
+  requires canSendInstallSnapshotResponse(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, true, matchIdx)
+  ensures phase == ready && respTerm == durable.currentTerm && isValidVotingConfig(reqConfig)
+  ensures (durable.snapshotIndex >= reqLastIncludedIndex &&
+           matchIdx == durable.snapshotIndex &&
+           isValidVotingConfig(durable.snapshotConfig)) ||
+          (reqLastIncludedIndex <= commitIndex &&
+           matchIdx == (if durable.snapshotIndex >= commitIndex then durable.snapshotIndex else commitIndex) &&
+           matchIdx <= durable.snapshotIndex + |durable.log|)
+{
+  canSendInstallSnapshotResponse_ensures(
+    phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, true, matchIdx
+  );
+  snapLastLogIndex_ensures(durable.snapshotIndex, durable.log);
+}
+
+lemma durabilityGate_path2A_immediate_release<S>(
+  spec: StateMachineSpec<S>,
+  gs: GateState<S>,
+  L: seq<LogEntry>,
+  nextDurable: DurableState,
+  nextCommitIndex: int,
+  clusterGenesisCfg: ClusterConfig,
+  localBootstrapCfg: ClusterConfig
+)
+  requires GateWellFormed(spec, gs, L, clusterGenesisCfg, localBootstrapCfg)
+  requires gs.phase == ready
+  requires durableEquals(gs.durable, nextDurable)
+  requires gs.commitIndex <= nextCommitIndex <= |L|
+  ensures var phase' := nextGatePhaseOnPropose(gs.phase, gs.durable, nextDurable);
+          var gs' := gs.(commitIndex := nextCommitIndex);
+          phase' == ready &&
+          nextDurable == gs.durable &&
+          GateWellFormed(spec, gs', L, clusterGenesisCfg, localBootstrapCfg) &&
+          gs'.lastApplied == gs.lastApplied &&
+          (gs'.applyStatus == synced && gs'.lastApplied < gs'.commitIndex ==>
+            canApplyNextEntry(gs'.phase, gs'.applyStatus, gs'.durable.snapshotIndex, gs'.commitIndex, gs'.lastApplied, gs'.lastApplied + 1))
+{
+  nextGatePhaseOnPropose_ensures(gs.phase, gs.durable, nextDurable);
+  durableEquals_iff_eq(gs.durable, nextDurable);
+  var gs' := gs.(commitIndex := nextCommitIndex);
+  if gs'.applyStatus == synced && gs'.lastApplied < gs'.commitIndex {
+    canApplyNextEntry_ensures(
+      gs'.phase, gs'.applyStatus, gs'.durable.snapshotIndex, gs'.commitIndex, gs'.lastApplied, gs'.lastApplied + 1
+    );
+  }
+}
+
+lemma durabilityGate_effect_soundness<S>(
+  spec: StateMachineSpec<S>,
+  gs: GateState<S>,
+  L: seq<LogEntry>,
+  nextDurable: DurableState,
+  L': seq<LogEntry>,
+  nextCommitIndex: int,
+  clusterGenesisCfg: ClusterConfig,
+  localBootstrapCfg: ClusterConfig,
+  dirtyAppState: S,
+  proposalTerm: int,
+  proposalCommand: string
+)
+  requires GateWellFormed(spec, gs, L, clusterGenesisCfg, localBootstrapCfg)
+  requires gs.phase == ready
+  requires !durableEquals(gs.durable, nextDurable)
+  requires nextDurable.currentTerm >= 0 && nextDurable.snapshotTerm >= 0
+  requires nextDurable.snapshotIndex >= gs.durable.snapshotIndex
+  requires RepresentsLogicalLog(spec, PhysOf(nextDurable), L', nextCommitIndex, clusterGenesisCfg, localBootstrapCfg)
+  requires gs.lastApplied <= nextCommitIndex
+  // Stage 1 admission guarantees no already-applied prefix is overwritten unless replaced via snapshot restore
+  requires gs.applyStatus == synced && nextDurable.snapshotIndex <= gs.lastApplied ==>
+             L'[..gs.lastApplied] == L[..gs.lastApplied]
+  requires proposalTerm >= 0
+  ensures var waitPhase := nextGatePhaseOnPropose(gs.phase, gs.durable, nextDurable);
+          var gsWait := gs.(phase := waitPhase, pending := PendingPersist(nextDurable, nextCommitIndex));
+          var confirmedStatus := deriveApplyStatus(nextDurable.snapshotIndex, gs.lastApplied);
+          var gsConfirmed := GateState(ready, nextDurable, NoPending, nextCommitIndex, gs.lastApplied, confirmedStatus, gs.appState);
+          // 1. Stage 1 -> Stage 2B enters awaiting_persist with confirmed durable untouched
+          waitPhase == awaiting_persist &&
+          canConfirmPersist(gsWait.phase) &&
+          GateWellFormed(spec, gsWait, L, clusterGenesisCfg, localBootstrapCfg) &&
+          // 2. Stage 2B confirmPersist() atomically commits nextDurable and derives applyStatus
+          GateWellFormed(spec, gsConfirmed, L', clusterGenesisCfg, localBootstrapCfg) &&
+          // 3. When snapshotIndex > lastApplied, restore_pending blocks apply/compaction/reads until restore completes
+          (nextDurable.snapshotIndex > gs.lastApplied ==>
+            gsConfirmed.applyStatus == restore_pending &&
+            !canExposeLocalRead(gsConfirmed.phase, gsConfirmed.applyStatus) &&
+            !canApplyNextEntry(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, nextCommitIndex, gs.lastApplied, gs.lastApplied + 1) &&
+            !canCompactUnderGate(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable, nextCommitIndex, gs.lastApplied, gs.lastApplied, nextDurable.snapshotIndex) &&
+            canRestoreSnapshot(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, gs.lastApplied, nextDurable.snapshotIndex) &&
+            (var gsRestored := gsConfirmed.(lastApplied := nextDurable.snapshotIndex, applyStatus := synced, appState := spec.decode(nextDurable.snapshotData));
+             GateWellFormed(spec, gsRestored, L', clusterGenesisCfg, localBootstrapCfg) &&
+             canExposeLocalRead(gsRestored.phase, gsRestored.applyStatus))) &&
+          // 4. When synced and lastApplied < commitIndex, Stage 3 applies strictly one entry at lastApplied + 1
+          (gsConfirmed.applyStatus == synced && gsConfirmed.lastApplied < gsConfirmed.commitIndex ==>
+            var nextIdx := gsConfirmed.lastApplied + 1;
+            var entry := nextDurable.log[gsConfirmed.lastApplied - nextDurable.snapshotIndex];
+            var gsApplied := gsConfirmed.(lastApplied := nextIdx, appState := ApplyOneEntry(spec, gsConfirmed.appState, nextIdx, entry));
+            canApplyNextEntry(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, nextCommitIndex, gsConfirmed.lastApplied, nextIdx) &&
+            GateWellFormed(spec, gsApplied, L', clusterGenesisCfg, localBootstrapCfg) &&
+            (canCompleteClientProposal(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, nextCommitIndex, gsConfirmed.lastApplied, nextIdx, proposalTerm, proposalCommand, entry) <==>
+              (entry.term == proposalTerm && entry.payload == command(proposalCommand)))) &&
+          // 5. Stage 3 failApply() latches halted, hides arbitrarily dirty appState from local reads,
+          //    and preserves exact recovery over any re-established committed prefix c <= nextCommitIndex
+          (var gsHalted := gsConfirmed.(phase := halted, appState := dirtyAppState);
+           GateWellFormed(spec, gsHalted, L', clusterGenesisCfg, localBootstrapCfg) &&
+           !canExposeLocalRead(gsHalted.phase, gsHalted.applyStatus) &&
+           (forall c :: nextDurable.snapshotIndex <= c <= nextCommitIndex ==>
+             RecoverState(spec, PhysOf(gsHalted.durable), c) ==
+               ApplyAll(spec, spec.init, ExtractIndexedCommands(L'[..c], 1))))
+{
+  nextGatePhaseOnPropose_ensures(gs.phase, gs.durable, nextDurable);
+  canConfirmPersist_ensures(awaiting_persist);
+  deriveApplyStatus_ensures(nextDurable.snapshotIndex, gs.lastApplied);
+
+  var confirmedStatus := deriveApplyStatus(nextDurable.snapshotIndex, gs.lastApplied);
+  var gsConfirmed := GateState(ready, nextDurable, NoPending, nextCommitIndex, gs.lastApplied, confirmedStatus, gs.appState);
+
+  if confirmedStatus == synced {
+    assert gs.applyStatus == synced;
+  }
+
+  if nextDurable.snapshotIndex > gs.lastApplied {
+    assert gsConfirmed.applyStatus == restore_pending;
+    canExposeLocalRead_ensures(gsConfirmed.phase, gsConfirmed.applyStatus);
+    canApplyNextEntry_ensures(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, nextCommitIndex, gs.lastApplied, gs.lastApplied + 1);
+    canCompactUnderGate_ensures(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable, nextCommitIndex, gs.lastApplied, gs.lastApplied, nextDurable.snapshotIndex);
+    canRestoreSnapshot_ensures(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, gs.lastApplied, nextDurable.snapshotIndex);
+    canExposeLocalRead_ensures(ready, synced);
+  }
+
+  if gsConfirmed.applyStatus == synced && gsConfirmed.lastApplied < gsConfirmed.commitIndex {
+    var nextIdx := gsConfirmed.lastApplied + 1;
+    var entry := nextDurable.log[gsConfirmed.lastApplied - nextDurable.snapshotIndex];
+    canApplyNextEntry_ensures(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, nextCommitIndex, gsConfirmed.lastApplied, nextIdx);
+    canCompleteClientProposal_ensures(gsConfirmed.phase, gsConfirmed.applyStatus, nextDurable.snapshotIndex, nextCommitIndex, gsConfirmed.lastApplied, nextIdx, proposalTerm, proposalCommand, entry);
+    applyOneEntry_preserves_AppliedMatchesLog(
+      spec,
+      PhysOf(nextDurable),
+      L',
+      nextCommitIndex,
+      gsConfirmed.lastApplied,
+      gsConfirmed.appState,
+      clusterGenesisCfg,
+      localBootstrapCfg
+    );
+  }
+
+  canExposeLocalRead_ensures(halted, gsConfirmed.applyStatus);
+  forall c | nextDurable.snapshotIndex <= c <= nextCommitIndex
+    ensures RecoverState(spec, PhysOf(nextDurable), c) ==
+            ApplyAll(spec, spec.init, ExtractIndexedCommands(L'[..c], 1))
+  {
+    RecoverState_matches_logical_history(
+      spec, PhysOf(nextDurable), L', nextCommitIndex, clusterGenesisCfg, localBootstrapCfg, c
+    );
+  }
+}
+
+lemma ambiguous_persist_recovery_safety<S>(
+  spec: StateMachineSpec<S>,
+  gsWait: GateState<S>,
+  L_pre: seq<LogEntry>,
+  nextDurable: DurableState,
+  L_next: seq<LogEntry>,
+  nextCommitIndex: int,
+  clusterGenesisCfg: ClusterConfig,
+  localBootstrapCfg: ClusterConfig,
+  diskWroteNew: bool,
+  c: int
+)
+  requires GateWellFormed(spec, gsWait, L_pre, clusterGenesisCfg, localBootstrapCfg)
+  requires gsWait.phase == awaiting_persist
+  requires gsWait.pending == PendingPersist(nextDurable, nextCommitIndex)
+  requires nextDurable.currentTerm >= 0 && nextDurable.snapshotTerm >= 0
+  requires RepresentsLogicalLog(spec, PhysOf(nextDurable), L_next, nextCommitIndex, clusterGenesisCfg, localBootstrapCfg)
+  requires CodecRoundTripFor(spec, spec.init)
+  requires var disk := if diskWroteNew then nextDurable else gsWait.durable;
+           var cBound := if diskWroteNew then nextCommitIndex else gsWait.commitIndex;
+           disk.snapshotIndex <= c <= cBound
+  ensures var disk := if diskWroteNew then nextDurable else gsWait.durable;
+          var L_disk := if diskWroteNew then L_next else L_pre;
+          var cBound := if diskWroteNew then nextCommitIndex else gsWait.commitIndex;
+          var gsHalted := gsWait.(phase := halted, pending := NoPending);
+          var bootStatus := deriveApplyStatus(disk.snapshotIndex, 0);
+          var gsBoot := GateState(ready, disk, NoPending, cBound, 0, bootStatus, spec.init);
+          var initBase := if disk.snapshotIndex > 0 then spec.decode(disk.snapshotData) else spec.decode(spec.encode(spec.init));
+          var gsSynced := GateState(ready, disk, NoPending, cBound, disk.snapshotIndex, synced, initBase);
+          // 1. failPersist() halts the node fail-closed while preserving confirmed preDurable
+          canFailPersist(gsWait.phase) &&
+          GateWellFormed(spec, gsHalted, L_pre, clusterGenesisCfg, localBootstrapCfg) &&
+          !canExposeLocalRead(gsHalted.phase, gsHalted.applyStatus) &&
+          // 2. Under EITHER ambiguous disk outcome (preDurable or nextDurable), restart is well-formed
+          GateWellFormed(spec, gsBoot, L_disk, clusterGenesisCfg, localBootstrapCfg) &&
+          (disk.snapshotIndex > 0 ==>
+            gsBoot.applyStatus == restore_pending &&
+            !canExposeLocalRead(gsBoot.phase, gsBoot.applyStatus) &&
+            canRestoreSnapshot(gsBoot.phase, gsBoot.applyStatus, disk.snapshotIndex, 0, disk.snapshotIndex)) &&
+          (disk.snapshotIndex == 0 ==>
+            gsBoot.applyStatus == synced &&
+            canExposeLocalRead(gsBoot.phase, gsBoot.applyStatus)) &&
+          // 3. After optional snapshot restore + sequential replay through re-established c, recovery is exact
+          GateWellFormed(spec, gsSynced, L_disk, clusterGenesisCfg, localBootstrapCfg) &&
+          RecoverState(spec, PhysOf(disk), c) ==
+            ApplyAll(spec, spec.init, ExtractIndexedCommands(L_disk[..c], 1)) &&
+          // 4. Effective membership is identically recovered under both disk outcomes
+          (IsConfigured(PhysOf(disk)) ==>
+            EffectiveConfig(disk.snapshotConfig, disk.log) == FoldConfig(clusterGenesisCfg, L_disk)) &&
+          (!IsConfigured(PhysOf(disk)) ==>
+            EffectiveConfig(disk.snapshotConfig, disk.log) == EmptyConfig())
+{
+  canFailPersist_ensures(gsWait.phase);
+  canExposeLocalRead_ensures(halted, gsWait.applyStatus);
+  var disk := if diskWroteNew then nextDurable else gsWait.durable;
+  var L_disk := if diskWroteNew then L_next else L_pre;
+  var cBound := if diskWroteNew then nextCommitIndex else gsWait.commitIndex;
+  deriveApplyStatus_ensures(disk.snapshotIndex, 0);
+  if disk.snapshotIndex > 0 {
+    canExposeLocalRead_ensures(ready, restore_pending);
+    canRestoreSnapshot_ensures(ready, restore_pending, disk.snapshotIndex, 0, disk.snapshotIndex);
+  } else {
+    canExposeLocalRead_ensures(ready, synced);
+  }
+  restart_preserves_recovery_equivalence(
+    spec, PhysOf(disk), L_disk, cBound, clusterGenesisCfg, localBootstrapCfg, c
+  );
+}
+
+// ── 9. Non-Vacuity Instantiation (Witnesses Satisfiability of Hypotheses) ──
 
 function EncodeInt3(s: int): string {
   if s == 0 then "0" else if s == 3 then "3" else "other"
@@ -1008,7 +1421,7 @@ lemma recovery_theorems_non_vacuous()
     assert L[1..][1..] == [L[2]];
     assert L[1..][1..][1..] == [];
   }
-  assert AppliedMatchesLog(spec, phys, L, 3, 3, Synced, 3);
+  assert AppliedMatchesLog(spec, phys, L, 3, 3, synced, 3);
   hasValidConfigAfterPrefix_ensures(EmptyConfig(), L, 3);
   isValidConfigPayload_ensures(L[1].payload);
   canCompactLog_ensures(0, 3, 3, 3, EmptyConfig(), L, 3);
@@ -1030,4 +1443,40 @@ lemma recovery_theorems_non_vacuous()
   installSnapshot_preserves_recovery_equivalence(
     spec, emptyJoiner, [], 0, 0, 0, 0, G, 1, 1, 1, "0", genesis, genesis, EmptyConfig()
   );
+
+  // 3. Exercise Theorems 7 & 8 (Path 2A heartbeat commit, Path 2B append + confirm + apply,
+  //    post-persistence AppendEntriesResp exact agreement, and both ambiguous disk outcomes)
+  var d0 := DurableState(1, "s1", 0, 0, "", genesis, [LogEntry(1, noop), LogEntry(1, command("A"))]);
+  var L0 := d0.log;
+  var gs0 := GateState(ready, d0, NoPending, 1, 1, synced, 0);
+  effectiveConfig_matches_fold(genesis, L0);
+  assert L0[..1] == [LogEntry(1, noop)];
+  assert ExtractIndexedCommands(L0[..1], 1) == [] by {
+    assert L0[..1][1..] == [];
+  }
+  assert GateWellFormed(spec, gs0, L0, genesis, genesis);
+
+  // Path 2A: heartbeat advances commitIndex 1 -> 2 with unchanged durable state
+  durableEquals_iff_eq(d0, d0);
+  durabilityGate_path2A_immediate_release(spec, gs0, L0, d0, 2, genesis, genesis);
+
+  // Post-persistence AppendEntriesResp authorization over d0
+  snapLastLogIndex_ensures(0, d0.log);
+  snapPrevLogMatches_ensures(0, 0, d0.log, 0, 0);
+  appendEntriesSuffixMatchesDurable_ensures(d0, 0, d0.log);
+  canSendAppendResponse_ensures(ready, d0, 0, 0, d0.log, 1, true, 2);
+  appendResponse_requires_exact_durable_agreement(ready, d0, 0, 0, d0.log, 1, 2);
+
+  // Path 2B: append Command("B") at index 3, confirmPersist, apply, failApply, and ambiguous disk recovery
+  var d1 := d0.(log := L0 + [LogEntry(1, command("B"))]);
+  var L1 := d1.log;
+  effectiveConfig_matches_fold(genesis, L1);
+  assert L1[..1] == L0[..1];
+  durableEquals_iff_eq(d0, d1);
+  assert !durableEquals(d0, d1);
+  durabilityGate_effect_soundness(spec, gs0, L0, d1, L1, 2, genesis, genesis, 999, 1, "A");
+
+  var gsWait := gs0.(phase := awaiting_persist, pending := PendingPersist(d1, 2));
+  ambiguous_persist_recovery_safety(spec, gsWait, L0, d1, L1, 2, genesis, genesis, false, 1);
+  ambiguous_persist_recovery_safety(spec, gsWait, L0, d1, L1, 2, genesis, genesis, true, 2);
 }

@@ -1,14 +1,17 @@
 /**
- * Async `RaftServer` runtime combining:
- *   - Sans-I/O `RaftNode` (backed by Dafny-verified `src/raft.ts`)
- *   - Durable `RaftStorage` (`FileStorage` / `MemoryStorage`)
- *   - Network `RaftTransport` (`HttpTransport` / `InMemoryTransport`)
- *   - Pluggable `StateMachine` (`KVStateMachine` or custom)
+ * Async `RaftServer` runtime — thin Stage 1 -> Stage 2 -> Stage 3 I/O driver
+ * around Sans-I/O `RaftNode` (`src/node.ts`), durable `RaftStorage`,
+ * `RaftTransport`, and pluggable `StateMachine`:
  *
- * Strictly enforces Raft's persist-before-send invariant: every outbound RPC in
- * `NodeReady.messages` is dispatched ONLY AFTER `await storage.save(ready.persist)`
- * has resolved. All node mutations are serialized through an internal async queue
- * so concurrent RPCs, ticks, and proposals never race on disk or state.
+ *   Stage 1 (Admission): `RaftNode` proposes transitions without mutating
+ *     confirmed `durable` or releasing effects when persistence is required.
+ *   Stage 2 (DurabilityGate): `await storage.save(ready.persist)` ->
+ *     `node.confirmPersist()` on success, or `node.failPersist()` + fail-closed
+ *     halt on error (never sending unauthorized outbound RPCs).
+ *   Stage 3 (Sequential Apply): `pendingSnapshotRestore()` -> `restore()` ->
+ *     `confirmSnapshotRestored()`, then `nextEntryToApply()` -> `apply()` ->
+ *     `canCompleteProposal()` -> `confirmApplied()`, latching `failApply()` +
+ *     fail-closed halt (blocking direct local reads) if the state machine throws.
  */
 
 import type { StateMachine } from "./kv";
@@ -41,7 +44,7 @@ export interface RaftServerOptions<R = unknown> {
   appendNoOpOnElection?: boolean;
   /** Raft §9.6: require Pre-Vote before incrementing term on election timeout (default: true). */
   preVote?: boolean;
-  /** Optional hook invoked if the server fails closed due to a storage persistence error. */
+  /** Optional hook invoked if the server fails closed due to a persistence or state-machine error. */
   onError?: (err: Error) => void;
   rng?: () => number;
 }
@@ -57,6 +60,7 @@ export interface ProposeResult<R = unknown> {
 interface PendingProposal<R> {
   index: number;
   term: number;
+  command: string;
   resolve: (r: ProposeResult<R>) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -88,6 +92,7 @@ export class RaftServer<R = unknown> {
   private hasStartedOnce = false;
   private initialStateSnapshot: string | null = null;
   private fatalError: Error | null = null;
+  private fatalErrorKind: string | null = null;
   private pendingProposals = new Map<number, PendingProposal<R>>();
 
   constructor(options: RaftServerOptions<R>) {
@@ -122,6 +127,28 @@ export class RaftServer<R = unknown> {
     return this.fatalError;
   }
 
+  /**
+   * True iff direct local state-machine reads are safe (`running`, no fatal halt,
+   * and `node.canReadLocalState()` holds — i.e., `gatePhase !== "halted"` and
+   * `applyStatus === "synced"`).
+   */
+  get canReadLocalState(): boolean {
+    return this.running && !this.fatalError && this._node !== null && this._node.canReadLocalState();
+  }
+
+  /**
+   * Guarded local state-machine read: refuses to expose potentially half-mutated
+   * or unrestored state after `failApply()`, `failPersist()`, or before snapshot restore.
+   */
+  readState<T>(reader: (sm: StateMachine<R>) => T): T {
+    if (!this.canReadLocalState) {
+      throw new Error(
+        this.failureReason("Local state machine unavailable (node stopped, halted, or awaiting snapshot restore)"),
+      );
+    }
+    return reader(this.stateMachine);
+  }
+
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.queue.then(fn, fn);
     this.queue = run.then(
@@ -132,18 +159,21 @@ export class RaftServer<R = unknown> {
   }
 
   private failureReason(fallback: string): string {
-    return this.fatalError ? `Persistence failure: ${this.fatalError.message}` : fallback;
+    if (!this.fatalError) return fallback;
+    const prefix = this.fatalErrorKind ?? "Persistence failure";
+    return `${prefix}: ${this.fatalError.message}`;
   }
 
-  private async failClosed(err: unknown): Promise<void> {
+  private async failClosed(err: unknown, kind = "Persistence failure"): Promise<void> {
     const error = err instanceof Error ? err : new Error(String(err));
     this.fatalError = error;
+    this.fatalErrorKind = kind;
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
-    const detail = `Persistence failure: ${error.message}`;
+    const detail = `${kind}: ${error.message}`;
     for (const p of this.pendingProposals.values()) {
       clearTimeout(p.timer);
       p.resolve({ ok: false, leaderId: null, error: detail });
@@ -156,6 +186,7 @@ export class RaftServer<R = unknown> {
   async start(): Promise<void> {
     if (this.running) return;
     this.fatalError = null;
+    this.fatalErrorKind = null;
     const persisted = await this.storage.load();
     this._node = new RaftNode({
       id: this.id,
@@ -173,23 +204,55 @@ export class RaftServer<R = unknown> {
     if (!this.hasStartedOnce && typeof this.stateMachine.reset !== "function") {
       this.initialStateSnapshot = this.stateMachine.snapshot();
     }
-    if (persisted && persisted.snapshotIndex > 0) {
-      this.stateMachine.restore(persisted.snapshotData);
-    } else if (this.hasStartedOnce) {
-      if (typeof this.stateMachine.reset === "function") {
-        this.stateMachine.reset();
-      } else if (this.initialStateSnapshot !== null) {
-        this.stateMachine.restore(this.initialStateSnapshot);
+    const priorStart = this.hasStartedOnce;
+    this.hasStartedOnce = true;
+
+    // Stage 3 startup reconstruction: restore durable snapshot if present, or
+    // cleanly reset the state machine on in-place restart (snapshotIndex === 0).
+    // Never replays uncommitted tail entries in `durable.log` — those only apply
+    // once consensus re-establishes `commitIndex`.
+    const startupSnap = this._node.pendingSnapshotRestore();
+    if (startupSnap) {
+      try {
+        this.stateMachine.restore(startupSnap.data);
+      } catch (err) {
+        this._node.failApply();
+        await this.failClosed(err, "State machine failure");
+        throw err;
+      }
+      if (!this._node.confirmSnapshotRestored(startupSnap.index)) {
+        const err = new Error(`Failed to confirm startup snapshot restoration at index ${startupSnap.index}`);
+        this._node.failApply();
+        await this.failClosed(err, "State machine failure");
+        throw err;
+      }
+    } else if (priorStart) {
+      try {
+        if (typeof this.stateMachine.reset === "function") {
+          this.stateMachine.reset();
+        } else if (this.initialStateSnapshot !== null) {
+          this.stateMachine.restore(this.initialStateSnapshot);
+        }
+      } catch (err) {
+        this._node.failApply();
+        await this.failClosed(err, "State machine failure");
+        throw err;
       }
     }
-    this.hasStartedOnce = true;
+
     this.running = true;
 
     await this.transport.start(msg => {
       if (!this.running || this.fatalError) return;
       void this.enqueue(async () => {
         if (!this.running || this.fatalError || !this._node) return;
-        const ready = this._node.stepMessage(msg);
+        let ready: NodeReady;
+        try {
+          ready = this._node.stepMessage(msg);
+        } catch (err) {
+          await this.failClosed(err, "Consensus failure");
+          return;
+        }
         await this.processReady(ready);
       });
     });
@@ -200,7 +263,13 @@ export class RaftServer<R = unknown> {
       void this.enqueue(async () => {
         try {
           if (!this.running || this.fatalError || !this._node) return;
-          const ready = this._node.tick();
+          let ready: NodeReady;
+          try {
+            ready = this._node.tick();
+          } catch (err) {
+            await this.failClosed(err, "Consensus failure");
+            return;
+          }
           await this.processReady(ready);
         } finally {
           this.tickPending = false;
@@ -227,22 +296,49 @@ export class RaftServer<R = unknown> {
   private async processReady(ready: NodeReady): Promise<boolean> {
     if (!this._node || !this.running || this.fatalError) return false;
 
-    // 1. PERSIST BEFORE SEND (Raft Figure 2 durability invariant; fail closed on any save error!)
+    // Stage 2: Persisted Release (Path 2B) or Immediate Release (Path 2A)
+    let released: NodeReady = ready;
     if (ready.persist) {
       try {
         await this.storage.save(ready.persist);
       } catch (err) {
-        await this.failClosed(err);
+        this._node.failPersist();
+        await this.failClosed(err, "Persistence failure");
         return false;
       }
-      if (!this.running || this.fatalError) return false;
+      if (!this.running || this.fatalError) {
+        this._node.failPersist();
+        return false;
+      }
+      try {
+        released = this._node.confirmPersist();
+      } catch (err) {
+        this._node.failApply();
+        await this.failClosed(err, "Consensus failure");
+        return false;
+      }
     }
 
-    // 2. Apply any installed snapshot to state machine
-    if (ready.installedSnapshot) {
-      this.stateMachine.restore(ready.installedSnapshot.data);
+    // Stage 3A: Snapshot restoration whenever `applyStatus === "restore_pending"`
+    const snapToRestore = this._node.pendingSnapshotRestore();
+    if (snapToRestore) {
+      try {
+        this.stateMachine.restore(snapToRestore.data);
+      } catch (err) {
+        this._node.failApply();
+        await this.failClosed(err, "State machine failure");
+        return false;
+      }
+      if (!this._node.confirmSnapshotRestored(snapToRestore.index)) {
+        this._node.failApply();
+        await this.failClosed(
+          new Error(`Failed to confirm snapshot restoration at index ${snapToRestore.index}`),
+          "State machine failure",
+        );
+        return false;
+      }
       for (const [idx, pending] of this.pendingProposals.entries()) {
-        if (idx <= ready.installedSnapshot.index) {
+        if (idx <= snapToRestore.index) {
           this.pendingProposals.delete(idx);
           clearTimeout(pending.timer);
           pending.resolve({
@@ -254,17 +350,36 @@ export class RaftServer<R = unknown> {
       }
     }
 
-    // 3. Apply newly committed log entries in exact index order
-    for (const entry of ready.committedEntries) {
+    // Stage 3B: Sequential entry application in exact index order (`nextEntryToApply` -> `confirmApplied`)
+    while (this.running && !this.fatalError) {
+      const entry = this._node.nextEntryToApply();
+      if (!entry) break;
       let result: R | undefined;
       if (entry.payload.tag === "command") {
-        result = this.stateMachine.apply(entry.payload.command, entry.index);
+        try {
+          result = this.stateMachine.apply(entry.payload.command, entry.index);
+        } catch (err) {
+          this._node.failApply();
+          await this.failClosed(err, "State machine failure");
+          return false;
+        }
       }
       const pending = this.pendingProposals.get(entry.index);
+      const canResolveOk =
+        pending !== undefined &&
+        this._node.canCompleteProposal(pending.index, pending.term, pending.command);
+      if (!this._node.confirmApplied(entry.index)) {
+        this._node.failApply();
+        await this.failClosed(
+          new Error(`Failed to confirm entry application at index ${entry.index}`),
+          "State machine failure",
+        );
+        return false;
+      }
       if (pending) {
         this.pendingProposals.delete(entry.index);
         clearTimeout(pending.timer);
-        if (pending.term === entry.term) {
+        if (canResolveOk) {
           pending.resolve({ ok: true, index: entry.index, result, leaderId: this._node.leaderId });
         } else {
           pending.resolve({
@@ -276,29 +391,44 @@ export class RaftServer<R = unknown> {
       }
     }
 
-    // 4. Optional automatic snapshot compaction when suffix grows past threshold
+    if (!this.running || this.fatalError) return false;
+
+    // Stage 3C: Optional automatic snapshot compaction when suffix grows past threshold
     if (
       this.snapshotThreshold > 0 &&
       this._node.log.length >= this.snapshotThreshold &&
-      this._node.lastApplied > this._node.snapshotIndex
+      this._node.lastApplied > this._node.snapshotIndex &&
+      this._node.applyStatus === "synced"
     ) {
-      const snapData = this.stateMachine.snapshot();
-      const compactRes = this._node.compact(this._node.lastApplied, snapData, this._node.lastApplied);
+      let snapData: string;
+      try {
+        snapData = this.stateMachine.snapshot();
+      } catch (err) {
+        this._node.failApply();
+        await this.failClosed(err, "State machine failure");
+        return false;
+      }
+      const appliedAtCapture = this._node.lastApplied;
+      const compactRes = this._node.compact(appliedAtCapture, snapData, appliedAtCapture);
       if (compactRes.ok && compactRes.ready.persist) {
         try {
           await this.storage.save(compactRes.ready.persist);
         } catch (err) {
-          await this.failClosed(err);
+          this._node.failPersist();
+          await this.failClosed(err, "Persistence failure");
           return false;
         }
-        if (!this.running || this.fatalError) return false;
+        if (!this.running || this.fatalError) {
+          this._node.failPersist();
+          return false;
+        }
+        this._node.confirmPersist();
       }
     }
 
-    // 5. Dispatch outbound RPCs AFTER durable persistence completes.
-    // Fire concurrently without blocking the state-machine queue on slow/unreachable peers.
-    if (ready.messages.length > 0 && this.running && !this.fatalError) {
-      for (const m of ready.messages) {
+    // Dispatch authorized outbound RPCs AFTER durable persistence and Stage 3 succeed.
+    if (released.messages.length > 0 && this.running && !this.fatalError) {
+      for (const m of released.messages) {
         void this.transport.send(m).catch(() => {});
       }
     }
@@ -312,24 +442,24 @@ export class RaftServer<R = unknown> {
           immediate: {
             ok: false,
             leaderId: null,
-            error: this.fatalError ? `Persistence failure: ${this.fatalError.message}` : "Server not running",
+            error: this.failureReason("Server not running"),
           },
         };
       }
       const res = this._node.propose(command);
-      if (!res.ok || res.index === undefined) {
+      if (!res.ok || res.index === undefined || res.term === undefined) {
         return { immediate: { ok: false, leaderId: res.leaderId, error: "Not leader" } };
       }
       const propIndex = res.index;
-      const propTerm = this._node.currentTerm;
+      const propTerm = res.term;
 
-      // Register pending promise BEFORE processReady in case single-node commits synchronously
+      // Register pending promise BEFORE processReady so single-node commits resolve inside Stage 3B.
       const wait = new Promise<ProposeResult<R>>(resolve => {
         const timer = setTimeout(() => {
           this.pendingProposals.delete(propIndex);
           resolve({ ok: false, leaderId: this._node?.leaderId ?? null, error: "Commit timeout" });
         }, timeoutMs);
-        this.pendingProposals.set(propIndex, { index: propIndex, term: propTerm, resolve, timer });
+        this.pendingProposals.set(propIndex, { index: propIndex, term: propTerm, command, resolve, timer });
       });
 
       const ok = await this.processReady(res.ready);
@@ -375,9 +505,17 @@ export class RaftServer<R = unknown> {
   async triggerSnapshot(): Promise<boolean> {
     return this.enqueue(async () => {
       if (!this.running || this.fatalError || !this._node) return false;
-      if (this._node.lastApplied <= this._node.snapshotIndex) return false;
-      const snapData = this.stateMachine.snapshot();
-      const res = this._node.compact(this._node.lastApplied, snapData, this._node.lastApplied);
+      if (!this._node.canReadLocalState() || this._node.lastApplied <= this._node.snapshotIndex) return false;
+      let snapData: string;
+      try {
+        snapData = this.stateMachine.snapshot();
+      } catch (err) {
+        this._node.failApply();
+        await this.failClosed(err, "State machine failure");
+        return false;
+      }
+      const appliedAtCapture = this._node.lastApplied;
+      const res = this._node.compact(appliedAtCapture, snapData, appliedAtCapture);
       if (!res.ok) return false;
       return await this.processReady(res.ready);
     });

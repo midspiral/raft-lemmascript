@@ -543,8 +543,8 @@ export function App() {
 
       <footer className="footer">
         <span>
-          Pure helpers &amp; recovery equivalence proved in Dafny (189 VCs, 0 axioms); bounded protocols
-          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 44 unit/integration/conformance tests.
+          Pure helpers, recovery equivalence &amp; DurabilityGate proved in Dafny (236 VCs, 0 axioms); bounded protocols
+          simulated in Quint (3,800 traces); runtime tested via MBT &amp; 52 unit/integration/conformance tests.
         </span>
         <span>
           Want real OS processes, disk <code>fsync</code> &amp; <code>SIGKILL</code>? Run{" "}

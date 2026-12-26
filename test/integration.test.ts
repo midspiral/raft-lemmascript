@@ -17,7 +17,7 @@ import { open } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { RPC_PROTOCOL_VERSION } from "../src/codec";
+import { RPC_PROTOCOL_VERSION, commandEntry } from "../src/codec";
 import { KVStateMachine, type StateMachine } from "../src/kv";
 import type { RaftMessage } from "../src/node";
 import { RaftServer } from "../src/server";
@@ -39,7 +39,7 @@ async function waitUntil(cond: () => boolean, label: string, timeoutMs = 4000): 
   throw new Error(`Timed out waiting for: ${label}`);
 }
 
-function findLeader(servers: RaftServer[]): RaftServer | undefined {
+function findLeader<R>(servers: RaftServer<R>[]): RaftServer<R> | undefined {
   const leaders = servers.filter(s => s.isRunning && s.node.role === "leader");
   if (leaders.length === 0) return undefined;
   return leaders.sort((a, b) => b.node.currentTerm - a.node.currentTerm)[0];
@@ -1214,5 +1214,277 @@ test("real HttpTransport (node:http TCP sockets) + FileStorage 3-node replicated
   } finally {
     await Promise.all([s1.stop(), s2.stop(), s3.stop()]);
     rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("Stage 3 failApply(): partial state-machine failure halts node, blocks dirty local reads, and recovery replays only re-established committed prefix", async () => {
+  const net = new InMemoryNetwork();
+  const s1Storage = new MemoryStorage();
+  const s2Storage = new MemoryStorage();
+  const s3Storage = new MemoryStorage();
+
+  // State machine for s1 that mutates dirty state BEFORE throwing on command "poison"
+  class FaultyKV implements StateMachine<string> {
+    map = new Map<string, string>();
+    failOnPoison = true;
+    apply(cmd: string): string {
+      const parsed = JSON.parse(cmd) as { op: string; key: string; value: string };
+      // Simulate non-atomic partial mutation right before throwing!
+      this.map.set(parsed.key, parsed.value);
+      if (parsed.key === "poison" && this.failOnPoison) {
+        this.map.set("__dirty_half_written__", "CORRUPT");
+        throw new Error("Injected apply() crash after partial mutation");
+      }
+      return parsed.value;
+    }
+    snapshot(): string {
+      return JSON.stringify([...this.map.entries()]);
+    }
+    restore(data: string): void {
+      this.map = new Map(JSON.parse(data) as [string, string][]);
+    }
+    reset(): void {
+      this.map.clear();
+    }
+  }
+
+  const sm1 = new FaultyKV();
+  const sm2 = new FaultyKV();
+  sm2.failOnPoison = false;
+  const sm3 = new FaultyKV();
+  sm3.failOnPoison = false;
+
+  const s1 = new RaftServer({
+    id: "s1",
+    initialMembers: ["s1", "s2", "s3"],
+    storage: s1Storage,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: sm1,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 4,
+    electionTimeoutMax: 7,
+    heartbeatInterval: 2,
+    rng: () => 0, // bias s1 to win initial election quickly
+  });
+  const s2 = new RaftServer({
+    id: "s2",
+    initialMembers: ["s1", "s2", "s3"],
+    storage: s2Storage,
+    transport: new InMemoryTransport("s2", net),
+    stateMachine: sm2,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 8,
+    electionTimeoutMax: 12,
+    heartbeatInterval: 2,
+  });
+  const s3 = new RaftServer({
+    id: "s3",
+    initialMembers: ["s1", "s2", "s3"],
+    storage: s3Storage,
+    transport: new InMemoryTransport("s3", net),
+    stateMachine: sm3,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 8,
+    electionTimeoutMax: 12,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    await Promise.all([s1.start(), s2.start(), s3.start()]);
+    await waitUntil(() => findLeader([s1, s2, s3]) !== undefined, "3-node leader elected");
+    const initLeader = findLeader([s1, s2, s3])!;
+
+    // 1. Commit a clean key "good" = "1"
+    const ok1 = await initLeader.propose(JSON.stringify({ op: "set", key: "good", value: "1" }));
+    assert.equal(ok1.ok, true);
+    await waitUntil(() => s1.readState(sm => (sm as FaultyKV).map.get("good")) === "1", "s1 applied good=1");
+
+    // 2. Commit "poison" -> s1's state machine mutates "__dirty_half_written__" and throws!
+    //    `failApply()` must halt s1 fail-closed and block readState() from exposing dirty state!
+    const poisonRes = await initLeader.propose(JSON.stringify({ op: "set", key: "poison", value: "boom" }), 1500);
+    await waitUntil(() => s1.lastError !== null && !s1.isRunning, "s1 halts fail-closed on apply() error");
+    assert.equal(s1.node.gatePhase, "halted");
+    assert.equal(s1.node.canReadLocalState(), false);
+    assert.equal(s1.canReadLocalState, false);
+    assert.equal(sm1.map.get("__dirty_half_written__"), "CORRUPT", "internal SM is indeed dirty after throw");
+    assert.throws(
+      () => s1.readState(sm => (sm as FaultyKV).map.get("__dirty_half_written__")),
+      /State machine failure/,
+      "readState() MUST refuse to expose dirty application state after failApply()",
+    );
+    // If initLeader was s2/s3, poison committed on majority {s2, s3}; if initLeader was s1, poisonRes returned ok:false
+    if (initLeader.id === "s1") {
+      assert.equal(poisonRes.ok, false);
+    }
+
+    // 3. Inject an UNCOMMITTED durable entry into s1's WAL tail (simulating a durable-but-uncommitted
+    //    command at the next index that a new leader in {s2, s3} will overwrite!).
+    const persistedS1 = await s1Storage.load();
+    assert.ok(persistedS1 !== null);
+    persistedS1.log.push({
+      term: persistedS1.currentTerm,
+      payload: { tag: "command", command: JSON.stringify({ op: "set", key: "uncommitted_phantom", value: "NEVER_APPLY" }) },
+    });
+    await s1Storage.save(persistedS1);
+
+    // Let {s2, s3} elect a healthy leader in a higher term and commit a new legitimate write "clean" = "2"
+    await waitUntil(() => findLeader([s2, s3]) !== undefined, "{s2, s3} elects healthy leader");
+    const healthyLeader = findLeader([s2, s3])!;
+    const ok2 = await healthyLeader.propose(JSON.stringify({ op: "set", key: "clean", value: "2" }));
+    assert.equal(ok2.ok, true);
+
+    // 4. Fix s1's state machine bug and restart s1 -> start() MUST reset dirty SM, replay ONLY
+    //    the re-established committed prefix, overwrite the uncommitted phantom entry, and NEVER apply it!
+    sm1.failOnPoison = false;
+    await s1.start();
+    assert.equal(s1.canReadLocalState, true);
+    assert.equal(
+      s1.readState(sm => (sm as FaultyKV).map.get("__dirty_half_written__")),
+      undefined,
+      "dirty state must be wiped on recovery",
+    );
+    assert.equal(
+      s1.readState(sm => (sm as FaultyKV).map.get("uncommitted_phantom")),
+      undefined,
+      "startup must NOT apply uncommitted WAL tail entries",
+    );
+    await waitUntil(
+      () => s1.canReadLocalState && s1.readState(sm => (sm as FaultyKV).map.get("clean")) === "2",
+      "recovered s1 catches up to healthy leader",
+    );
+    assert.equal(s1.readState(sm => (sm as FaultyKV).map.get("good")), "1");
+    assert.equal(s1.readState(sm => (sm as FaultyKV).map.get("clean")), "2");
+    assert.equal(
+      s1.readState(sm => (sm as FaultyKV).map.get("uncommitted_phantom")),
+      undefined,
+      "overwritten uncommitted WAL entry must NEVER have been applied",
+    );
+  } finally {
+    await Promise.all([s1.stop(), s2.stop(), s3.stop()]);
+  }
+});
+
+test("Theorem 8 ambiguous persistence failure: post-rename EIO halts node with zero effects, and restart safely recovers from new WAL", async () => {
+  const net = new InMemoryNetwork();
+  const baseStorage = new MemoryStorage();
+  let failAfterWrite = false;
+
+  // Simulates dirFh.sync() EIO AFTER atomic rename() has already durably persisted nextDurable to disk!
+  const ambiguousStorage: RaftStorage = {
+    load: () => baseStorage.load(),
+    async save(state: PersistedState): Promise<void> {
+      await baseStorage.save(state);
+      if (failAfterWrite) {
+        const err = Object.assign(new Error("EIO: directory fsync failed after rename"), { code: "EIO" });
+        throw err;
+      }
+    },
+  };
+
+  const kv1 = new KVStateMachine();
+  const s1 = new RaftServer({
+    id: "s1",
+    initialMembers: ["s1"],
+    storage: ambiguousStorage,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: kv1,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "single-node leader elected");
+    const r1 = await s1.propose(JSON.stringify({ op: "set", key: "k1", value: "v1" }));
+    assert.equal(r1.ok, true);
+
+    // Inject post-rename EIO on k2: disk NOW holds nextDurable (with k2), yet save() throws!
+    failAfterWrite = true;
+    const r2 = await s1.propose(JSON.stringify({ op: "set", key: "k2", value: "v2" }), 500);
+    assert.equal(r2.ok, false, "ambiguous persistence error must fail client proposal");
+    assert.match(r2.error ?? "", /Persistence failure.*EIO/);
+    assert.equal(s1.isRunning, false);
+    assert.equal(s1.node.gatePhase, "halted");
+    assert.equal(s1.canReadLocalState, false, "halted node must refuse local reads");
+    // In-memory state machine NEVER applied k2 before halting!
+    assert.equal(kv1.get("k2"), undefined);
+
+    // Clear disk fault and recover from disk (which holds nextDurable): recovers k1 AND k2 cleanly!
+    failAfterWrite = false;
+    await s1.start();
+    await waitUntil(
+      () => s1.isRunning && s1.node.role === "leader" && s1.readState(sm => (sm as KVStateMachine).get("k2")) === "v2",
+      "recovered leader replays new WAL cleanly",
+    );
+    assert.equal(s1.readState(sm => (sm as KVStateMachine).get("k1")), "v1");
+    assert.equal(s1.readState(sm => (sm as KVStateMachine).get("k2")), "v2");
+  } finally {
+    await s1.stop();
+  }
+});
+
+test("NC-4 (negative control): skipping reset on in-place restart with snapshotIndex === 0 duplicates non-idempotent effects; RaftServer prevents it", async () => {
+  // Faulty driver that skips reset/initial-snapshot restore on in-place restart MUST duplicate effects
+  // and diverge from the independent reference count (proving NC-4 detects the bug!).
+  let buggyCount = 0;
+  const applyInc = (cmd: string) => {
+    if (cmd === "inc") buggyCount += 1;
+    return buggyCount;
+  };
+  const committedLog = [commandEntry(1, "inc")];
+  // Run 1: apply committed log from index 1 -> count = 1
+  for (const e of committedLog) if (e.payload.tag === "command") applyInc(e.payload.command);
+  assert.equal(buggyCount, 1);
+  // Buggy in-place restart (snapshotIndex === 0) replays without resetting -> count becomes 2 != 1!
+  for (const e of committedLog) if (e.payload.tag === "command") applyInc(e.payload.command);
+  assert.notEqual(buggyCount, 1, "NC-4: skipping reset on snapshotIndex===0 duplicates effects");
+  assert.equal(buggyCount, 2);
+
+  // Real RaftServer with non-idempotent HistoryStateMachine (with NO reset() method) prevents duplication!
+  const net = new InMemoryNetwork();
+  const storage = new MemoryStorage();
+  const history: { index: number; command: string }[] = [];
+  const historySm: StateMachine<number> = {
+    apply(command: string, index: number): number {
+      history.push({ index, command });
+      return history.length;
+    },
+    snapshot(): string {
+      return JSON.stringify(history);
+    },
+    restore(data: string): void {
+      history.length = 0;
+      history.push(...(JSON.parse(data) as { index: number; command: string }[]));
+    },
+  };
+
+  const s1 = new RaftServer<number>({
+    id: "s1",
+    initialMembers: ["s1"],
+    storage,
+    transport: new InMemoryTransport("s1", net),
+    stateMachine: historySm,
+    tickIntervalMs: 12,
+    electionTimeoutMin: 2,
+    electionTimeoutMax: 2,
+    heartbeatInterval: 2,
+  });
+
+  try {
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader", "history leader elected");
+    const r1 = await s1.propose("A");
+    assert.equal(r1.ok, true);
+    assert.deepEqual(history, [{ index: r1.index!, command: "A" }]);
+
+    // Restart in-place with snapshotIndex === 0 -> exact index-preserving history without duplicates!
+    await s1.stop();
+    await s1.start();
+    await waitUntil(() => s1.isRunning && s1.node.role === "leader" && s1.node.lastApplied >= r1.index!, "restarted leader replays");
+    assert.deepEqual(history, [{ index: r1.index!, command: "A" }], "RaftServer must reset cleanly and never duplicate effects");
+  } finally {
+    await s1.stop();
   }
 });

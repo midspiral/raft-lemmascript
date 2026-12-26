@@ -27,6 +27,8 @@
 // ═══════════════════════════════════════════════════════════════
 
 export type Role = "follower" | "candidate" | "leader";
+export type GatePhase = "ready" | "awaiting_persist" | "halted";
+export type ApplyStatus = "synced" | "restore_pending";
 
 export interface ClusterConfig {
   oldMembers: string[];
@@ -42,6 +44,16 @@ export type EntryPayload =
 export interface LogEntry {
   term: number;
   payload: EntryPayload;
+}
+
+export interface DurableState {
+  currentTerm: number;
+  votedFor: string;
+  snapshotIndex: number;
+  snapshotTerm: number;
+  snapshotData: string;
+  snapshotConfig: ClusterConfig;
+  log: LogEntry[];
 }
 
 export interface IndexedCommand {
@@ -63,6 +75,7 @@ export function stringArrayEqualsFrom(a: string[], b: string[], idx: number): bo
   return stringArrayEqualsFrom(a, b, idx + 1);
 }
 
+//@ inline-ensures
 export function stringArrayEquals(a: string[], b: string[]): boolean {
   //@ verify
   //@ contract Exact element-wise equality on string arrays.
@@ -71,6 +84,7 @@ export function stringArrayEquals(a: string[], b: string[]): boolean {
   return stringArrayEqualsFrom(a, b, 0);
 }
 
+//@ inline-ensures
 export function entryPayloadEquals(a: EntryPayload, b: EntryPayload): boolean {
   //@ verify
   //@ contract Structural equality on semantic EntryPayload variants (command, config, noop).
@@ -87,11 +101,63 @@ export function entryPayloadEquals(a: EntryPayload, b: EntryPayload): boolean {
   return false;
 }
 
+//@ inline-ensures
 export function logEntryEquals(a: LogEntry, b: LogEntry): boolean {
   //@ verify
   //@ contract Exact semantic equality on LogEntry (term and EntryPayload).
   //@ ensures \result === (a.term === b.term && entryPayloadEquals(a.payload, b.payload))
   return a.term === b.term && entryPayloadEquals(a.payload, b.payload);
+}
+
+//@ inline-ensures
+export function clusterConfigEquals(a: ClusterConfig, b: ClusterConfig): boolean {
+  //@ verify
+  //@ contract Structural equality on ClusterConfig.
+  //@ ensures \result === (a.inJoint === b.inJoint && stringArrayEquals(a.oldMembers, b.oldMembers) && stringArrayEquals(a.newMembers, b.newMembers))
+  return (
+    a.inJoint === b.inJoint &&
+    stringArrayEquals(a.oldMembers, b.oldMembers) &&
+    stringArrayEquals(a.newMembers, b.newMembers)
+  );
+}
+
+//@ inline-ensures
+export function logsEqualInRange(a: LogEntry[], b: LogEntry[], lo: number, hi: number): boolean {
+  //@ verify
+  //@ contract Divide-and-conquer semantic log equality over [lo..hi-1] (O(log n) stack depth).
+  //@ requires a.length === b.length && 0 <= lo && lo <= hi && hi <= a.length
+  //@ decreases hi - lo
+  //@ ensures \result === forall(i, lo <= i && i < hi ==> logEntryEquals(a[i], b[i]))
+  if (lo === hi) return true;
+  if (hi - lo === 1) return logEntryEquals(a[lo], b[lo]);
+  const mid = lo + Math.floor((hi - lo) / 2);
+  if (!logsEqualInRange(a, b, lo, mid)) return false;
+  return logsEqualInRange(a, b, mid, hi);
+}
+
+//@ inline-ensures
+export function logsEqual(a: LogEntry[], b: LogEntry[]): boolean {
+  //@ verify
+  //@ contract Exact semantic equality on log arrays (O(log n) stack depth).
+  //@ ensures \result === (a.length === b.length && forall(i, 0 <= i && i < a.length ==> logEntryEquals(a[i], b[i])))
+  if (a.length !== b.length) return false;
+  return logsEqualInRange(a, b, 0, a.length);
+}
+
+//@ inline-ensures
+export function durableEquals(a: DurableState, b: DurableState): boolean {
+  //@ verify
+  //@ contract Exact structural equality on DurableState (distinguishes Path 2A immediate release from Path 2B persisted release).
+  //@ ensures \result === (a.currentTerm === b.currentTerm && a.votedFor === b.votedFor && a.snapshotIndex === b.snapshotIndex && a.snapshotTerm === b.snapshotTerm && a.snapshotData === b.snapshotData && clusterConfigEquals(a.snapshotConfig, b.snapshotConfig) && logsEqual(a.log, b.log))
+  return (
+    a.currentTerm === b.currentTerm &&
+    a.votedFor === b.votedFor &&
+    a.snapshotIndex === b.snapshotIndex &&
+    a.snapshotTerm === b.snapshotTerm &&
+    a.snapshotData === b.snapshotData &&
+    clusterConfigEquals(a.snapshotConfig, b.snapshotConfig) &&
+    logsEqual(a.log, b.log)
+  );
 }
 
 //@ inline-ensures
@@ -793,5 +859,266 @@ export function computeJointCommitIndex(
     currentTerm,
     currentCommit,
     log.length,
+  );
+}
+
+// ── 8. Three-stage DurabilityGate & effect authorization ──────
+
+export function canStartTransition(phase: GatePhase): boolean {
+  //@ verify
+  //@ contract Stage 1 admission: a new protocol transition may start only while GatePhase is ready (never while awaiting_persist or halted).
+  //@ ensures \result === (phase === "ready")
+  return phase === "ready";
+}
+
+export function canConfirmPersist(phase: GatePhase): boolean {
+  //@ verify
+  //@ contract Stage 2B persistence confirmation: confirmPersist() is permitted only while awaiting_persist.
+  //@ ensures \result === (phase === "awaiting_persist")
+  return phase === "awaiting_persist";
+}
+
+export function canFailPersist(phase: GatePhase): boolean {
+  //@ verify
+  //@ contract Stage 2B persistence failure latch: failPersist() transitions awaiting_persist into halted.
+  //@ ensures \result === (phase === "awaiting_persist")
+  return phase === "awaiting_persist";
+}
+
+export function nextGatePhaseOnPropose(
+  phase: GatePhase,
+  preDurable: DurableState,
+  nextDurable: DurableState,
+): GatePhase {
+  //@ verify
+  //@ contract Stage 1 -> Stage 2 branch: unchanged durable state stays ready (Path 2A immediate release); any durable mutation enters awaiting_persist (Path 2B persisted release); non-ready phases remain unchanged.
+  //@ ensures \result === (phase !== "ready" ? phase : (durableEquals(preDurable, nextDurable) ? "ready" : "awaiting_persist"))
+  if (phase !== "ready") return phase;
+  return durableEquals(preDurable, nextDurable) ? "ready" : "awaiting_persist";
+}
+
+export function deriveApplyStatus(snapshotIndex: number, lastApplied: number): ApplyStatus {
+  //@ verify
+  //@ contract Derives Stage 3 applyStatus: restore_pending whenever lastApplied lags snapshotIndex, synced otherwise.
+  //@ requires snapshotIndex >= 0 && lastApplied >= 0
+  //@ ensures \result === (lastApplied < snapshotIndex ? "restore_pending" : "synced")
+  return lastApplied < snapshotIndex ? "restore_pending" : "synced";
+}
+
+export function canExposeLocalRead(phase: GatePhase, applyStatus: ApplyStatus): boolean {
+  //@ verify
+  //@ contract Direct local state-machine reads are permitted only when the node is not halted and its application state is synced (never exposing dirty/unrestored state after failApply or before snapshot restore).
+  //@ ensures \result === (phase !== "halted" && applyStatus === "synced")
+  return phase !== "halted" && applyStatus === "synced";
+}
+
+export function canSendVoteResponse(
+  phase: GatePhase,
+  durable: DurableState,
+  respTerm: number,
+  respTo: string,
+  granted: boolean,
+): boolean {
+  //@ verify
+  //@ contract Post-persistence RequestVoteResp authorization: gate must be ready, response term must equal confirmed durable.currentTerm, and a granted vote requires durable.votedFor === respTo.
+  //@ requires durable.currentTerm >= 0 && respTerm >= 0
+  //@ ensures \result === (phase === "ready" && respTerm === durable.currentTerm && (!granted || durable.votedFor === respTo))
+  return phase === "ready" && respTerm === durable.currentTerm && (!granted || durable.votedFor === respTo);
+}
+
+//@ inline-ensures
+export function appendEntriesMatchInRange(
+  durableLog: LogEntry[],
+  snapshotIndex: number,
+  reqPrevLogIdx: number,
+  reqEntries: LogEntry[],
+  lo: number,
+  hi: number,
+): boolean {
+  //@ verify
+  //@ contract Divide-and-conquer verification that reqEntries[lo..hi-1] match durableLog verbatim at their logical Raft indices (O(log n) stack depth).
+  //@ requires snapshotIndex >= 0 && reqPrevLogIdx >= 0
+  //@ requires 0 <= lo && lo <= hi && hi <= reqEntries.length
+  //@ requires lo < hi ==> reqPrevLogIdx + lo >= snapshotIndex
+  //@ requires lo < hi ==> reqPrevLogIdx + hi <= snapshotIndex + durableLog.length
+  //@ decreases hi - lo
+  //@ ensures \result === forall(j, lo <= j && j < hi ==> logEntryEquals(reqEntries[j], durableLog[(reqPrevLogIdx + j) - snapshotIndex]))
+  if (lo === hi) return true;
+  if (hi - lo === 1) {
+    return logEntryEquals(reqEntries[lo], durableLog[(reqPrevLogIdx + lo) - snapshotIndex]);
+  }
+  const mid = lo + Math.floor((hi - lo) / 2);
+  if (!appendEntriesMatchInRange(durableLog, snapshotIndex, reqPrevLogIdx, reqEntries, lo, mid)) {
+    return false;
+  }
+  return appendEntriesMatchInRange(durableLog, snapshotIndex, reqPrevLogIdx, reqEntries, mid, hi);
+}
+
+export function appendEntriesSuffixMatchesDurable(
+  durable: DurableState,
+  reqPrevLogIdx: number,
+  reqEntries: LogEntry[],
+): boolean {
+  //@ verify
+  //@ contract Verifies that every entry in reqEntries past durable.snapshotIndex is durably stored in durable.log verbatim (term + EntryPayload).
+  //@ requires durable.snapshotIndex >= 0 && reqPrevLogIdx >= 0
+  //@ requires reqPrevLogIdx + reqEntries.length <= durable.snapshotIndex + durable.log.length
+  //@ ensures \result === forall(j, (reqPrevLogIdx < durable.snapshotIndex ? durable.snapshotIndex - reqPrevLogIdx : 0) <= j && j < reqEntries.length ==> logEntryEquals(reqEntries[j], durable.log[(reqPrevLogIdx + j) - durable.snapshotIndex]))
+  const startOff = reqPrevLogIdx < durable.snapshotIndex ? durable.snapshotIndex - reqPrevLogIdx : 0;
+  if (startOff >= reqEntries.length) return true;
+  return appendEntriesMatchInRange(durable.log, durable.snapshotIndex, reqPrevLogIdx, reqEntries, startOff, reqEntries.length);
+}
+
+export function canSendAppendResponse(
+  phase: GatePhase,
+  durable: DurableState,
+  reqPrevLogIdx: number,
+  reqPrevLogTerm: number,
+  reqEntries: LogEntry[],
+  respTerm: number,
+  success: boolean,
+  matchIdx: number,
+): boolean {
+  //@ verify
+  //@ contract Post-persistence AppendEntriesResp authorization: requires ready gate and term === durable.currentTerm; when success is true, either the RPC is fully covered by durable.snapshotIndex with matchIdx === durable.snapshotIndex, or matchIdx === reqPrevLogIdx + reqEntries.length <= durable last index, the boundary term matches durable, and every post-snapshot entry of reqEntries matches durable.log verbatim.
+  //@ requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && durable.snapshotTerm >= 0
+  //@ requires reqPrevLogIdx >= 0 && reqPrevLogTerm >= 0 && respTerm >= 0 && matchIdx >= 0
+  //@ ensures \result === (phase === "ready" && respTerm === durable.currentTerm && (!success || (reqPrevLogIdx + reqEntries.length <= durable.snapshotIndex ? matchIdx === durable.snapshotIndex : (matchIdx === reqPrevLogIdx + reqEntries.length && matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log) && (reqPrevLogIdx >= durable.snapshotIndex ? snapPrevLogMatches(durable.snapshotIndex, durable.snapshotTerm, durable.log, reqPrevLogIdx, reqPrevLogTerm) : reqEntries[(durable.snapshotIndex - reqPrevLogIdx) - 1].term === durable.snapshotTerm) && appendEntriesSuffixMatchesDurable(durable, reqPrevLogIdx, reqEntries)))))
+  if (phase !== "ready" || respTerm !== durable.currentTerm) return false;
+  if (!success) return true;
+  const endIdx = reqPrevLogIdx + reqEntries.length;
+  if (endIdx <= durable.snapshotIndex) {
+    return matchIdx === durable.snapshotIndex;
+  }
+  if (matchIdx !== endIdx || matchIdx > snapLastLogIndex(durable.snapshotIndex, durable.log)) {
+    return false;
+  }
+  const boundaryOk =
+    reqPrevLogIdx >= durable.snapshotIndex
+      ? snapPrevLogMatches(durable.snapshotIndex, durable.snapshotTerm, durable.log, reqPrevLogIdx, reqPrevLogTerm)
+      : reqEntries[(durable.snapshotIndex - reqPrevLogIdx) - 1].term === durable.snapshotTerm;
+  if (!boundaryOk) return false;
+  return appendEntriesSuffixMatchesDurable(durable, reqPrevLogIdx, reqEntries);
+}
+
+export function canSendInstallSnapshotResponse(
+  phase: GatePhase,
+  durable: DurableState,
+  commitIndex: number,
+  reqLastIncludedIndex: number,
+  reqConfig: ClusterConfig,
+  respTerm: number,
+  success: boolean,
+  matchIdx: number,
+): boolean {
+  //@ verify
+  //@ contract Post-persistence InstallSnapshotResp authorization: requires ready gate and term === durable.currentTerm; when success is true, reqConfig must be a valid voting config and either durable.snapshotIndex >= reqLastIncludedIndex with matchIdx === durable.snapshotIndex and valid durable.snapshotConfig (installed), or reqLastIncludedIndex <= commitIndex with matchIdx === max(durable.snapshotIndex, commitIndex) <= durable last index (already durably covered).
+  //@ requires durable.currentTerm >= 0 && durable.snapshotIndex >= 0 && commitIndex >= durable.snapshotIndex
+  //@ requires reqLastIncludedIndex >= 0 && respTerm >= 0 && matchIdx >= 0
+  //@ ensures \result === (phase === "ready" && respTerm === durable.currentTerm && (!success || (isValidVotingConfig(reqConfig) && ((durable.snapshotIndex >= reqLastIncludedIndex && matchIdx === durable.snapshotIndex && isValidVotingConfig(durable.snapshotConfig)) || (reqLastIncludedIndex <= commitIndex && matchIdx === (durable.snapshotIndex >= commitIndex ? durable.snapshotIndex : commitIndex) && matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log))))))
+  if (phase !== "ready" || respTerm !== durable.currentTerm) return false;
+  if (!success) return true;
+  if (!isValidVotingConfig(reqConfig)) return false;
+  const installedBranch =
+    durable.snapshotIndex >= reqLastIncludedIndex &&
+    matchIdx === durable.snapshotIndex &&
+    isValidVotingConfig(durable.snapshotConfig);
+  const maxBound = durable.snapshotIndex >= commitIndex ? durable.snapshotIndex : commitIndex;
+  const coveredBranch =
+    reqLastIncludedIndex <= commitIndex &&
+    matchIdx === maxBound &&
+    matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log);
+  return installedBranch || coveredBranch;
+}
+
+export function canRestoreSnapshot(
+  phase: GatePhase,
+  applyStatus: ApplyStatus,
+  durableSnapshotIndex: number,
+  lastApplied: number,
+  restoreIndex: number,
+): boolean {
+  //@ verify
+  //@ contract Stage 3 snapshot restoration guard: confirmSnapshotRestored(restoreIndex) is permitted iff gate is ready, applyStatus is restore_pending, restoreIndex === durableSnapshotIndex, and durableSnapshotIndex > lastApplied.
+  //@ requires durableSnapshotIndex >= 0 && lastApplied >= 0 && restoreIndex >= 0
+  //@ ensures \result === (phase === "ready" && applyStatus === "restore_pending" && restoreIndex === durableSnapshotIndex && durableSnapshotIndex > lastApplied)
+  return (
+    phase === "ready" &&
+    applyStatus === "restore_pending" &&
+    restoreIndex === durableSnapshotIndex &&
+    durableSnapshotIndex > lastApplied
+  );
+}
+
+export function canApplyNextEntry(
+  phase: GatePhase,
+  applyStatus: ApplyStatus,
+  durableSnapshotIndex: number,
+  commitIndex: number,
+  lastApplied: number,
+  nextIndex: number,
+): boolean {
+  //@ verify
+  //@ contract Stage 3 sequential entry application guard: nextIndex must be lastApplied + 1 <= commitIndex while gate is ready, applyStatus is synced, and durableSnapshotIndex <= lastApplied.
+  //@ requires durableSnapshotIndex >= 0 && commitIndex >= durableSnapshotIndex && lastApplied >= 0 && nextIndex >= 0
+  //@ ensures \result === (phase === "ready" && applyStatus === "synced" && durableSnapshotIndex <= lastApplied && nextIndex === lastApplied + 1 && nextIndex <= commitIndex)
+  return (
+    phase === "ready" &&
+    applyStatus === "synced" &&
+    durableSnapshotIndex <= lastApplied &&
+    nextIndex === lastApplied + 1 &&
+    nextIndex <= commitIndex
+  );
+}
+
+export function canCompleteClientProposal(
+  phase: GatePhase,
+  applyStatus: ApplyStatus,
+  durableSnapshotIndex: number,
+  commitIndex: number,
+  lastApplied: number,
+  proposalIndex: number,
+  proposalTerm: number,
+  proposalCommand: string,
+  entry: LogEntry,
+): boolean {
+  //@ verify
+  //@ contract Stage 3 client proposal completion guard: a pending proposal (proposalIndex, proposalTerm, proposalCommand) may resolve ok only during sequential application of a matching Command entry at proposalIndex.
+  //@ requires durableSnapshotIndex >= 0 && commitIndex >= durableSnapshotIndex && lastApplied >= 0 && proposalIndex >= 0 && proposalTerm >= 0
+  //@ ensures \result === (canApplyNextEntry(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex) && entry.term === proposalTerm && entry.payload.tag === "command" && entry.payload.command === proposalCommand)
+  return (
+    canApplyNextEntry(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex) &&
+    entry.term === proposalTerm &&
+    entry.payload.tag === "command" &&
+    entry.payload.command === proposalCommand
+  );
+}
+
+export function canCompactUnderGate(
+  phase: GatePhase,
+  applyStatus: ApplyStatus,
+  durable: DurableState,
+  commitIndex: number,
+  lastApplied: number,
+  snapshotAppliedIndex: number,
+  compactTo: number,
+): boolean {
+  //@ verify
+  //@ contract Gate-guarded compaction admission: requires ready gate, synced applyStatus, and canCompactLog over confirmed durable state.
+  //@ requires durable.snapshotIndex >= 0 && commitIndex >= durable.snapshotIndex && commitIndex <= durable.snapshotIndex + durable.log.length
+  //@ requires 0 <= lastApplied && lastApplied <= commitIndex && snapshotAppliedIndex >= 0
+  //@ ensures \result === (phase === "ready" && applyStatus === "synced" && canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))
+  return (
+    phase === "ready" &&
+    applyStatus === "synced" &&
+    canCompactLog(
+      durable.snapshotIndex,
+      commitIndex,
+      lastApplied,
+      snapshotAppliedIndex,
+      durable.snapshotConfig,
+      durable.log,
+      compactTo,
+    )
   );
 }

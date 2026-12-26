@@ -131,7 +131,18 @@ async function main() {
           return;
         }
         if (req.method === "GET") {
-          const val = kv.get(key);
+          if (!raft.canReadLocalState) {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: raft.lastError
+                  ? `Node halted: ${raft.lastError.message}`
+                  : "Node state machine unavailable (stopped or awaiting snapshot restore)",
+              }),
+            );
+            return;
+          }
+          const val = raft.readState(sm => (sm as KVStateMachine).get(key));
           if (val === undefined) {
             res.writeHead(404, { "content-type": "application/json" });
             res.end(JSON.stringify({ error: "Not found" }));

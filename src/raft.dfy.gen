@@ -11,11 +11,17 @@ function JSFloorDiv(a: int, b: int): int
     else -((a - 1) / (-b)) - 1
 }
 
+datatype GatePhase = ready | awaiting_persist | halted
+
+datatype ApplyStatus = synced | restore_pending
+
 datatype ClusterConfig = ClusterConfig(oldMembers: seq<string>, newMembers: seq<string>, inJoint: bool)
 
 datatype EntryPayload = command(command: string) | config(oldMembers: seq<string>, newMembers: seq<string>, inJoint: bool) | noop
 
 datatype LogEntry = LogEntry(term: int, payload: EntryPayload)
+
+datatype DurableState = DurableState(currentTerm: int, votedFor: string, snapshotIndex: int, snapshotTerm: int, snapshotData: string, snapshotConfig: ClusterConfig, log: seq<LogEntry>)
 
 function stringArrayEqualsFrom(a: seq<string>, b: seq<string>, idx: int): (res: bool)
   requires (|a| == |b|)
@@ -27,7 +33,8 @@ function stringArrayEqualsFrom(a: seq<string>, b: seq<string>, idx: int): (res: 
   ((idx == |a|) || (if (a[idx] != b[idx]) then false else stringArrayEqualsFrom(a, b, (idx + 1))))
 }
 
-function stringArrayEquals(a: seq<string>, b: seq<string>): bool
+function stringArrayEquals(a: seq<string>, b: seq<string>): (res: bool)
+  ensures (res == ((|a| == |b|) && forall i: int :: ((0 <= i) ==> (i < |a|) ==> (a[i] == b[i]))))
 {
   if (|a| != |b|) then
     false
@@ -35,29 +42,48 @@ function stringArrayEquals(a: seq<string>, b: seq<string>): bool
     stringArrayEqualsFrom(a, b, 0)
 }
 
-lemma stringArrayEquals_ensures(a: seq<string>, b: seq<string>)
-  ensures (stringArrayEquals(a, b) == ((|a| == |b|) && forall i: int :: ((0 <= i) ==> (i < |a|) ==> (a[i] == b[i]))))
-{
-}
-
-function entryPayloadEquals(a: EntryPayload, b: EntryPayload): bool
+function entryPayloadEquals(a: EntryPayload, b: EntryPayload): (res: bool)
+  ensures (res == (((a.noop? && b.noop?) || ((a.command? && b.command?) && (a.command == b.command))) || ((((a.config? && b.config?) && (a.inJoint == b.inJoint)) && stringArrayEquals(a.oldMembers, b.oldMembers)) && stringArrayEquals(a.newMembers, b.newMembers))))
 {
   ((a.noop? && b.noop?) || (if (a.command? && b.command?) then (a.command == b.command) else ((a.config? && b.config?) && (((a.inJoint == b.inJoint) && stringArrayEquals(a.oldMembers, b.oldMembers)) && stringArrayEquals(a.newMembers, b.newMembers)))))
 }
 
-lemma entryPayloadEquals_ensures(a: EntryPayload, b: EntryPayload)
-  ensures (entryPayloadEquals(a, b) == (((a.noop? && b.noop?) || ((a.command? && b.command?) && (a.command == b.command))) || ((((a.config? && b.config?) && (a.inJoint == b.inJoint)) && stringArrayEquals(a.oldMembers, b.oldMembers)) && stringArrayEquals(a.newMembers, b.newMembers))))
-{
-}
-
-function logEntryEquals(a: LogEntry, b: LogEntry): bool
+function logEntryEquals(a: LogEntry, b: LogEntry): (res: bool)
+  ensures (res == ((a.term == b.term) && entryPayloadEquals(a.payload, b.payload)))
 {
   ((a.term == b.term) && entryPayloadEquals(a.payload, b.payload))
 }
 
-lemma logEntryEquals_ensures(a: LogEntry, b: LogEntry)
-  ensures (logEntryEquals(a, b) == ((a.term == b.term) && entryPayloadEquals(a.payload, b.payload)))
+function clusterConfigEquals(a: ClusterConfig, b: ClusterConfig): (res: bool)
+  ensures (res == (((a.inJoint == b.inJoint) && stringArrayEquals(a.oldMembers, b.oldMembers)) && stringArrayEquals(a.newMembers, b.newMembers)))
 {
+  (((a.inJoint == b.inJoint) && stringArrayEquals(a.oldMembers, b.oldMembers)) && stringArrayEquals(a.newMembers, b.newMembers))
+}
+
+function logsEqualInRange(a: seq<LogEntry>, b: seq<LogEntry>, lo: int, hi: int): (res: bool)
+  requires (|a| == |b|)
+  requires (0 <= lo)
+  requires (lo <= hi)
+  requires (hi <= |a|)
+  ensures (res == forall i: int :: ((lo <= i) ==> (i < hi) ==> logEntryEquals(a[i], b[i])))
+  decreases (hi - lo)
+{
+  ((lo == hi) || (if ((hi - lo) == 1) then logEntryEquals(a[lo], b[lo]) else (var mid := (lo + JSFloorDiv((hi - lo), 2)); (if !(logsEqualInRange(a, b, lo, mid)) then false else logsEqualInRange(a, b, mid, hi)))))
+}
+
+function logsEqual(a: seq<LogEntry>, b: seq<LogEntry>): (res: bool)
+  ensures (res == ((|a| == |b|) && forall i: int :: ((0 <= i) ==> (i < |a|) ==> logEntryEquals(a[i], b[i]))))
+{
+  if (|a| != |b|) then
+    false
+  else
+    logsEqualInRange(a, b, 0, |a|)
+}
+
+function durableEquals(a: DurableState, b: DurableState): (res: bool)
+  ensures (res == (((((((a.currentTerm == b.currentTerm) && (a.votedFor == b.votedFor)) && (a.snapshotIndex == b.snapshotIndex)) && (a.snapshotTerm == b.snapshotTerm)) && (a.snapshotData == b.snapshotData)) && clusterConfigEquals(a.snapshotConfig, b.snapshotConfig)) && logsEqual(a.log, b.log)))
+{
+  (((((((a.currentTerm == b.currentTerm) && (a.votedFor == b.votedFor)) && (a.snapshotIndex == b.snapshotIndex)) && (a.snapshotTerm == b.snapshotTerm)) && (a.snapshotData == b.snapshotData)) && clusterConfigEquals(a.snapshotConfig, b.snapshotConfig)) && logsEqual(a.log, b.log))
 }
 
 function memberAbsentFrom(members: seq<string>, target: string, idx: int): (res: bool)
@@ -833,6 +859,252 @@ lemma computeJointCommitIndex_ensures(log: seq<LogEntry>, oldMatchIndices: seq<i
   ensures (computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) <= |log|)
   ensures ((computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) > currentCommit) ==> canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit)))
   ensures forall k: int :: ((computeJointCommitIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit) < k) ==> (k <= |log|) ==> !(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))
+{
+}
+
+function canStartTransition(phase: GatePhase): bool
+{
+  phase.ready?
+}
+
+lemma canStartTransition_ensures(phase: GatePhase)
+  ensures (canStartTransition(phase) == phase.ready?)
+{
+}
+
+function canConfirmPersist(phase: GatePhase): bool
+{
+  phase.awaiting_persist?
+}
+
+lemma canConfirmPersist_ensures(phase: GatePhase)
+  ensures (canConfirmPersist(phase) == phase.awaiting_persist?)
+{
+}
+
+function canFailPersist(phase: GatePhase): bool
+{
+  phase.awaiting_persist?
+}
+
+lemma canFailPersist_ensures(phase: GatePhase)
+  ensures (canFailPersist(phase) == phase.awaiting_persist?)
+{
+}
+
+function nextGatePhaseOnPropose(phase: GatePhase, preDurable: DurableState, nextDurable: DurableState): GatePhase
+{
+  if (!phase.ready?) then
+    phase
+  else
+    if durableEquals(preDurable, nextDurable) then
+      GatePhase.ready
+    else
+      GatePhase.awaiting_persist
+}
+
+lemma nextGatePhaseOnPropose_ensures(phase: GatePhase, preDurable: DurableState, nextDurable: DurableState)
+  ensures (nextGatePhaseOnPropose(phase, preDurable, nextDurable) == (if (!phase.ready?) then phase else (if durableEquals(preDurable, nextDurable) then GatePhase.ready else GatePhase.awaiting_persist)))
+{
+}
+
+function deriveApplyStatus(snapshotIndex: int, lastApplied: int): ApplyStatus
+  requires (snapshotIndex >= 0)
+  requires (lastApplied >= 0)
+{
+  if (lastApplied < snapshotIndex) then
+    ApplyStatus.restore_pending
+  else
+    ApplyStatus.synced
+}
+
+lemma deriveApplyStatus_ensures(snapshotIndex: int, lastApplied: int)
+  requires (snapshotIndex >= 0)
+  requires (lastApplied >= 0)
+  ensures (deriveApplyStatus(snapshotIndex, lastApplied) == (if (lastApplied < snapshotIndex) then ApplyStatus.restore_pending else ApplyStatus.synced))
+{
+}
+
+function canExposeLocalRead(phase: GatePhase, applyStatus: ApplyStatus): bool
+{
+  ((!phase.halted?) && applyStatus.synced?)
+}
+
+lemma canExposeLocalRead_ensures(phase: GatePhase, applyStatus: ApplyStatus)
+  ensures (canExposeLocalRead(phase, applyStatus) == ((!phase.halted?) && applyStatus.synced?))
+{
+}
+
+function canSendVoteResponse(phase: GatePhase, durable: DurableState, respTerm: int, respTo: string, granted: bool): bool
+  requires (durable.currentTerm >= 0)
+  requires (respTerm >= 0)
+{
+  ((phase.ready? && (respTerm == durable.currentTerm)) && (!(granted) || (durable.votedFor == respTo)))
+}
+
+lemma canSendVoteResponse_ensures(phase: GatePhase, durable: DurableState, respTerm: int, respTo: string, granted: bool)
+  requires (durable.currentTerm >= 0)
+  requires (respTerm >= 0)
+  ensures (canSendVoteResponse(phase, durable, respTerm, respTo, granted) == ((phase.ready? && (respTerm == durable.currentTerm)) && (!(granted) || (durable.votedFor == respTo))))
+{
+}
+
+function appendEntriesMatchInRange(durableLog: seq<LogEntry>, snapshotIndex: int, reqPrevLogIdx: int, reqEntries: seq<LogEntry>, lo: int, hi: int): (res: bool)
+  requires (snapshotIndex >= 0)
+  requires (reqPrevLogIdx >= 0)
+  requires (0 <= lo)
+  requires (lo <= hi)
+  requires (hi <= |reqEntries|)
+  requires ((lo < hi) ==> ((reqPrevLogIdx + lo) >= snapshotIndex))
+  requires ((lo < hi) ==> ((reqPrevLogIdx + hi) <= (snapshotIndex + |durableLog|)))
+  ensures (res == forall j: int :: ((lo <= j) ==> (j < hi) ==> logEntryEquals(reqEntries[j], durableLog[((reqPrevLogIdx + j) - snapshotIndex)])))
+  decreases (hi - lo)
+{
+  ((lo == hi) || (if ((hi - lo) == 1) then logEntryEquals(reqEntries[lo], durableLog[((reqPrevLogIdx + lo) - snapshotIndex)]) else (var mid := (lo + JSFloorDiv((hi - lo), 2)); (if !(appendEntriesMatchInRange(durableLog, snapshotIndex, reqPrevLogIdx, reqEntries, lo, mid)) then false else appendEntriesMatchInRange(durableLog, snapshotIndex, reqPrevLogIdx, reqEntries, mid, hi)))))
+}
+
+function appendEntriesSuffixMatchesDurable(durable: DurableState, reqPrevLogIdx: int, reqEntries: seq<LogEntry>): bool
+  requires (durable.snapshotIndex >= 0)
+  requires (reqPrevLogIdx >= 0)
+  requires ((reqPrevLogIdx + |reqEntries|) <= (durable.snapshotIndex + |durable.log|))
+{
+  var startOff := (if (reqPrevLogIdx < durable.snapshotIndex) then (durable.snapshotIndex - reqPrevLogIdx) else 0);
+  ((startOff >= |reqEntries|) || appendEntriesMatchInRange(durable.log, durable.snapshotIndex, reqPrevLogIdx, reqEntries, startOff, |reqEntries|))
+}
+
+lemma appendEntriesSuffixMatchesDurable_ensures(durable: DurableState, reqPrevLogIdx: int, reqEntries: seq<LogEntry>)
+  requires (durable.snapshotIndex >= 0)
+  requires (reqPrevLogIdx >= 0)
+  requires ((reqPrevLogIdx + |reqEntries|) <= (durable.snapshotIndex + |durable.log|))
+  ensures (appendEntriesSuffixMatchesDurable(durable, reqPrevLogIdx, reqEntries) == forall j: int :: (((if (reqPrevLogIdx < durable.snapshotIndex) then (durable.snapshotIndex - reqPrevLogIdx) else 0) <= j) ==> (j < |reqEntries|) ==> logEntryEquals(reqEntries[j], durable.log[((reqPrevLogIdx + j) - durable.snapshotIndex)])))
+{
+}
+
+function canSendAppendResponse(phase: GatePhase, durable: DurableState, reqPrevLogIdx: int, reqPrevLogTerm: int, reqEntries: seq<LogEntry>, respTerm: int, success: bool, matchIdx: int): bool
+  requires (durable.currentTerm >= 0)
+  requires (durable.snapshotIndex >= 0)
+  requires (durable.snapshotTerm >= 0)
+  requires (reqPrevLogIdx >= 0)
+  requires (reqPrevLogTerm >= 0)
+  requires (respTerm >= 0)
+  requires (matchIdx >= 0)
+{
+  if ((!phase.ready?) || (respTerm != durable.currentTerm)) then
+    false
+  else
+    (!(success) || (var endIdx := (reqPrevLogIdx + |reqEntries|); (if (endIdx <= durable.snapshotIndex) then (matchIdx == durable.snapshotIndex) else (if ((matchIdx != endIdx) || (matchIdx > snapLastLogIndex(durable.snapshotIndex, durable.log))) then false else (var boundaryOk := (if (reqPrevLogIdx >= durable.snapshotIndex) then snapPrevLogMatches(durable.snapshotIndex, durable.snapshotTerm, durable.log, reqPrevLogIdx, reqPrevLogTerm) else (reqEntries[((durable.snapshotIndex - reqPrevLogIdx) - 1)].term == durable.snapshotTerm)); (if !(boundaryOk) then false else appendEntriesSuffixMatchesDurable(durable, reqPrevLogIdx, reqEntries)))))))
+}
+
+lemma canSendAppendResponse_ensures(phase: GatePhase, durable: DurableState, reqPrevLogIdx: int, reqPrevLogTerm: int, reqEntries: seq<LogEntry>, respTerm: int, success: bool, matchIdx: int)
+  requires (durable.currentTerm >= 0)
+  requires (durable.snapshotIndex >= 0)
+  requires (durable.snapshotTerm >= 0)
+  requires (reqPrevLogIdx >= 0)
+  requires (reqPrevLogTerm >= 0)
+  requires (respTerm >= 0)
+  requires (matchIdx >= 0)
+  ensures (canSendAppendResponse(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx) == ((phase.ready? && (respTerm == durable.currentTerm)) && (!(success) || (if ((reqPrevLogIdx + |reqEntries|) <= durable.snapshotIndex) then (matchIdx == durable.snapshotIndex) else ((((matchIdx == (reqPrevLogIdx + |reqEntries|)) && (matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log))) && (if (reqPrevLogIdx >= durable.snapshotIndex) then snapPrevLogMatches(durable.snapshotIndex, durable.snapshotTerm, durable.log, reqPrevLogIdx, reqPrevLogTerm) else (reqEntries[((durable.snapshotIndex - reqPrevLogIdx) - 1)].term == durable.snapshotTerm))) && appendEntriesSuffixMatchesDurable(durable, reqPrevLogIdx, reqEntries))))))
+{
+}
+
+function canSendInstallSnapshotResponse(phase: GatePhase, durable: DurableState, commitIndex: int, reqLastIncludedIndex: int, reqConfig: ClusterConfig, respTerm: int, success: bool, matchIdx: int): bool
+  requires (durable.currentTerm >= 0)
+  requires (durable.snapshotIndex >= 0)
+  requires (commitIndex >= durable.snapshotIndex)
+  requires (reqLastIncludedIndex >= 0)
+  requires (respTerm >= 0)
+  requires (matchIdx >= 0)
+{
+  if ((!phase.ready?) || (respTerm != durable.currentTerm)) then
+    false
+  else
+    (!(success) || (if !(isValidVotingConfig(reqConfig)) then false else (var installedBranch := (((durable.snapshotIndex >= reqLastIncludedIndex) && (matchIdx == durable.snapshotIndex)) && isValidVotingConfig(durable.snapshotConfig)); (var maxBound := (if (durable.snapshotIndex >= commitIndex) then durable.snapshotIndex else commitIndex); (var coveredBranch := (((reqLastIncludedIndex <= commitIndex) && (matchIdx == maxBound)) && (matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log))); (installedBranch || coveredBranch))))))
+}
+
+lemma canSendInstallSnapshotResponse_ensures(phase: GatePhase, durable: DurableState, commitIndex: int, reqLastIncludedIndex: int, reqConfig: ClusterConfig, respTerm: int, success: bool, matchIdx: int)
+  requires (durable.currentTerm >= 0)
+  requires (durable.snapshotIndex >= 0)
+  requires (commitIndex >= durable.snapshotIndex)
+  requires (reqLastIncludedIndex >= 0)
+  requires (respTerm >= 0)
+  requires (matchIdx >= 0)
+  ensures (canSendInstallSnapshotResponse(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx) == ((phase.ready? && (respTerm == durable.currentTerm)) && (!(success) || (isValidVotingConfig(reqConfig) && ((((durable.snapshotIndex >= reqLastIncludedIndex) && (matchIdx == durable.snapshotIndex)) && isValidVotingConfig(durable.snapshotConfig)) || (((reqLastIncludedIndex <= commitIndex) && (matchIdx == (if (durable.snapshotIndex >= commitIndex) then durable.snapshotIndex else commitIndex))) && (matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log))))))))
+{
+}
+
+function canRestoreSnapshot(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, lastApplied: int, restoreIndex: int): bool
+  requires (durableSnapshotIndex >= 0)
+  requires (lastApplied >= 0)
+  requires (restoreIndex >= 0)
+{
+  (((phase.ready? && applyStatus.restore_pending?) && (restoreIndex == durableSnapshotIndex)) && (durableSnapshotIndex > lastApplied))
+}
+
+lemma canRestoreSnapshot_ensures(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, lastApplied: int, restoreIndex: int)
+  requires (durableSnapshotIndex >= 0)
+  requires (lastApplied >= 0)
+  requires (restoreIndex >= 0)
+  ensures (canRestoreSnapshot(phase, applyStatus, durableSnapshotIndex, lastApplied, restoreIndex) == (((phase.ready? && applyStatus.restore_pending?) && (restoreIndex == durableSnapshotIndex)) && (durableSnapshotIndex > lastApplied)))
+{
+}
+
+function canApplyNextEntry(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, nextIndex: int): bool
+  requires (durableSnapshotIndex >= 0)
+  requires (commitIndex >= durableSnapshotIndex)
+  requires (lastApplied >= 0)
+  requires (nextIndex >= 0)
+{
+  ((((phase.ready? && applyStatus.synced?) && (durableSnapshotIndex <= lastApplied)) && (nextIndex == (lastApplied + 1))) && (nextIndex <= commitIndex))
+}
+
+lemma canApplyNextEntry_ensures(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, nextIndex: int)
+  requires (durableSnapshotIndex >= 0)
+  requires (commitIndex >= durableSnapshotIndex)
+  requires (lastApplied >= 0)
+  requires (nextIndex >= 0)
+  ensures (canApplyNextEntry(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, nextIndex) == ((((phase.ready? && applyStatus.synced?) && (durableSnapshotIndex <= lastApplied)) && (nextIndex == (lastApplied + 1))) && (nextIndex <= commitIndex)))
+{
+}
+
+function canCompleteClientProposal(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, proposalIndex: int, proposalTerm: int, proposalCommand: string, entry: LogEntry): bool
+  requires (durableSnapshotIndex >= 0)
+  requires (commitIndex >= durableSnapshotIndex)
+  requires (lastApplied >= 0)
+  requires (proposalIndex >= 0)
+  requires (proposalTerm >= 0)
+{
+  (((canApplyNextEntry(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex) && (entry.term == proposalTerm)) && entry.payload.command?) && (entry.payload.command == proposalCommand))
+}
+
+lemma canCompleteClientProposal_ensures(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, proposalIndex: int, proposalTerm: int, proposalCommand: string, entry: LogEntry)
+  requires (durableSnapshotIndex >= 0)
+  requires (commitIndex >= durableSnapshotIndex)
+  requires (lastApplied >= 0)
+  requires (proposalIndex >= 0)
+  requires (proposalTerm >= 0)
+  ensures (canCompleteClientProposal(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex, proposalTerm, proposalCommand, entry) == (((canApplyNextEntry(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex) && (entry.term == proposalTerm)) && entry.payload.command?) && (entry.payload.command == proposalCommand)))
+{
+}
+
+function canCompactUnderGate(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): bool
+  requires (durable.snapshotIndex >= 0)
+  requires (commitIndex >= durable.snapshotIndex)
+  requires (commitIndex <= (durable.snapshotIndex + |durable.log|))
+  requires (0 <= lastApplied)
+  requires (lastApplied <= commitIndex)
+  requires (snapshotAppliedIndex >= 0)
+{
+  ((phase.ready? && applyStatus.synced?) && canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))
+}
+
+lemma canCompactUnderGate_ensures(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int)
+  requires (durable.snapshotIndex >= 0)
+  requires (commitIndex >= durable.snapshotIndex)
+  requires (commitIndex <= (durable.snapshotIndex + |durable.log|))
+  requires (0 <= lastApplied)
+  requires (lastApplied <= commitIndex)
+  requires (snapshotAppliedIndex >= 0)
+  ensures (canCompactUnderGate(phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo) == ((phase.ready? && applyStatus.synced?) && canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo)))
 {
 }
 

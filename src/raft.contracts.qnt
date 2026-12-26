@@ -2,6 +2,10 @@
 // Regenerate with: lemmascript-quint emit raft.ts
 module raft_contracts {
 
+  type GatePhase = str
+
+  type ApplyStatus = str
+
   type ClusterConfig = {
     oldMembers: List[str],
     newMembers: List[str],
@@ -24,6 +28,16 @@ module raft_contracts {
   type LogEntry = {
     term: int,
     payload: EntryPayload,
+  }
+
+  type DurableState = {
+    currentTerm: int,
+    votedFor: str,
+    snapshotIndex: int,
+    snapshotTerm: int,
+    snapshotData: str,
+    snapshotConfig: ClusterConfig,
+    log: List[LogEntry],
   }
 
   pure def stringArrayEqualsFrom_requires(a: List[str], b: List[str], idx: int): bool =
@@ -68,6 +82,49 @@ module raft_contracts {
   // Nondeterministic oracle: ALL return values permitted by logEntryEquals's LemmaScript contract
   pure def logEntryEquals_valid(a: LogEntry, b: LogEntry): Set[bool] =
     Set(true, false).filter(_r => logEntryEquals_ensures(a, b, _r))
+
+  pure def clusterConfigEquals(a: ClusterConfig, b: ClusterConfig): bool =
+    (((a.inJoint == b.inJoint) and stringArrayEquals(a.oldMembers, b.oldMembers)) and stringArrayEquals(a.newMembers, b.newMembers))
+
+  pure def clusterConfigEquals_ensures(a: ClusterConfig, b: ClusterConfig, res: bool): bool =
+    ((res == (((a.inJoint == b.inJoint) and stringArrayEquals(a.oldMembers, b.oldMembers)) and stringArrayEquals(a.newMembers, b.newMembers))))
+
+  // Nondeterministic oracle: ALL return values permitted by clusterConfigEquals's LemmaScript contract
+  pure def clusterConfigEquals_valid(a: ClusterConfig, b: ClusterConfig): Set[bool] =
+    Set(true, false).filter(_r => clusterConfigEquals_ensures(a, b, _r))
+
+  pure def logsEqualInRange_requires(a: List[LogEntry], b: List[LogEntry], lo: int, hi: int): bool =
+    ((a.length() == b.length())) and ((0 <= lo)) and ((lo <= hi)) and ((hi <= a.length()))
+
+  pure def logsEqualInRange(a: List[LogEntry], b: List[LogEntry], lo: int, hi: int): bool =
+    lo.to((hi - 1)).forall(i => logEntryEquals(a[i], b[i]))
+
+  pure def logsEqualInRange_ensures(a: List[LogEntry], b: List[LogEntry], lo: int, hi: int, res: bool): bool =
+    ((res == lo.to((hi - 1)).forall(i => logEntryEquals(a[i], b[i]))))
+
+  // Nondeterministic oracle: ALL return values permitted by logsEqualInRange's LemmaScript contract
+  pure def logsEqualInRange_valid(a: List[LogEntry], b: List[LogEntry], lo: int, hi: int): Set[bool] =
+    Set(true, false).filter(_r => logsEqualInRange_ensures(a, b, lo, hi, _r))
+
+  pure def logsEqual(a: List[LogEntry], b: List[LogEntry]): bool =
+    ((a.length() == b.length()) and a.indices().forall(i => logEntryEquals(a[i], b[i])))
+
+  pure def logsEqual_ensures(a: List[LogEntry], b: List[LogEntry], res: bool): bool =
+    ((res == ((a.length() == b.length()) and a.indices().forall(i => logEntryEquals(a[i], b[i])))))
+
+  // Nondeterministic oracle: ALL return values permitted by logsEqual's LemmaScript contract
+  pure def logsEqual_valid(a: List[LogEntry], b: List[LogEntry]): Set[bool] =
+    Set(true, false).filter(_r => logsEqual_ensures(a, b, _r))
+
+  pure def durableEquals(a: DurableState, b: DurableState): bool =
+    (((((((a.currentTerm == b.currentTerm) and (a.votedFor == b.votedFor)) and (a.snapshotIndex == b.snapshotIndex)) and (a.snapshotTerm == b.snapshotTerm)) and (a.snapshotData == b.snapshotData)) and clusterConfigEquals(a.snapshotConfig, b.snapshotConfig)) and logsEqual(a.log, b.log))
+
+  pure def durableEquals_ensures(a: DurableState, b: DurableState, res: bool): bool =
+    ((res == (((((((a.currentTerm == b.currentTerm) and (a.votedFor == b.votedFor)) and (a.snapshotIndex == b.snapshotIndex)) and (a.snapshotTerm == b.snapshotTerm)) and (a.snapshotData == b.snapshotData)) and clusterConfigEquals(a.snapshotConfig, b.snapshotConfig)) and logsEqual(a.log, b.log))))
+
+  // Nondeterministic oracle: ALL return values permitted by durableEquals's LemmaScript contract
+  pure def durableEquals_valid(a: DurableState, b: DurableState): Set[bool] =
+    Set(true, false).filter(_r => durableEquals_ensures(a, b, _r))
 
   pure def memberAbsentFrom_requires(members: List[str], target: str, idx: int): bool =
     ((0 <= idx)) and ((idx <= members.length()))
@@ -659,5 +716,177 @@ module raft_contracts {
   // Contract-backed selector (unique when computeJointCommitIndex's contract is uniquely determining)
   pure def computeJointCommitIndex(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): int =
     computeJointCommitIndex_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit).fold(-1, (_acc, _r) => _r)
+
+  pure def canStartTransition(phase: GatePhase): bool =
+    (phase == "ready")
+
+  pure def canStartTransition_ensures(phase: GatePhase, res: bool): bool =
+    ((res == (phase == "ready")))
+
+  // Nondeterministic oracle: ALL return values permitted by canStartTransition's LemmaScript contract
+  pure def canStartTransition_valid(phase: GatePhase): Set[bool] =
+    Set(true, false).filter(_r => canStartTransition_ensures(phase, _r))
+
+  pure def canConfirmPersist(phase: GatePhase): bool =
+    (phase == "awaiting_persist")
+
+  pure def canConfirmPersist_ensures(phase: GatePhase, res: bool): bool =
+    ((res == (phase == "awaiting_persist")))
+
+  // Nondeterministic oracle: ALL return values permitted by canConfirmPersist's LemmaScript contract
+  pure def canConfirmPersist_valid(phase: GatePhase): Set[bool] =
+    Set(true, false).filter(_r => canConfirmPersist_ensures(phase, _r))
+
+  pure def canFailPersist(phase: GatePhase): bool =
+    (phase == "awaiting_persist")
+
+  pure def canFailPersist_ensures(phase: GatePhase, res: bool): bool =
+    ((res == (phase == "awaiting_persist")))
+
+  // Nondeterministic oracle: ALL return values permitted by canFailPersist's LemmaScript contract
+  pure def canFailPersist_valid(phase: GatePhase): Set[bool] =
+    Set(true, false).filter(_r => canFailPersist_ensures(phase, _r))
+
+  pure def nextGatePhaseOnPropose(phase: GatePhase, preDurable: DurableState, nextDurable: DurableState): GatePhase =
+    (if ((phase != "ready")) phase else (if (durableEquals(preDurable, nextDurable)) "ready" else "awaiting_persist"))
+
+  pure def nextGatePhaseOnPropose_ensures(phase: GatePhase, preDurable: DurableState, nextDurable: DurableState, res: GatePhase): bool =
+    ((res == (if ((phase != "ready")) phase else (if (durableEquals(preDurable, nextDurable)) "ready" else "awaiting_persist"))))
+
+  pure def deriveApplyStatus_requires(snapshotIndex: int, lastApplied: int): bool =
+    ((snapshotIndex >= 0)) and ((lastApplied >= 0))
+
+  pure def deriveApplyStatus(snapshotIndex: int, lastApplied: int): ApplyStatus =
+    (if ((lastApplied < snapshotIndex)) "restore_pending" else "synced")
+
+  pure def deriveApplyStatus_ensures(snapshotIndex: int, lastApplied: int, res: ApplyStatus): bool =
+    ((res == (if ((lastApplied < snapshotIndex)) "restore_pending" else "synced")))
+
+  pure def canExposeLocalRead(phase: GatePhase, applyStatus: ApplyStatus): bool =
+    ((phase != "halted") and (applyStatus == "synced"))
+
+  pure def canExposeLocalRead_ensures(phase: GatePhase, applyStatus: ApplyStatus, res: bool): bool =
+    ((res == ((phase != "halted") and (applyStatus == "synced"))))
+
+  // Nondeterministic oracle: ALL return values permitted by canExposeLocalRead's LemmaScript contract
+  pure def canExposeLocalRead_valid(phase: GatePhase, applyStatus: ApplyStatus): Set[bool] =
+    Set(true, false).filter(_r => canExposeLocalRead_ensures(phase, applyStatus, _r))
+
+  pure def canSendVoteResponse_requires(phase: GatePhase, durable: DurableState, respTerm: int, respTo: str, granted: bool): bool =
+    ((durable.currentTerm >= 0)) and ((respTerm >= 0))
+
+  pure def canSendVoteResponse(phase: GatePhase, durable: DurableState, respTerm: int, respTo: str, granted: bool): bool =
+    (((phase == "ready") and (respTerm == durable.currentTerm)) and (not(granted) or (durable.votedFor == respTo)))
+
+  pure def canSendVoteResponse_ensures(phase: GatePhase, durable: DurableState, respTerm: int, respTo: str, granted: bool, res: bool): bool =
+    ((res == (((phase == "ready") and (respTerm == durable.currentTerm)) and (not(granted) or (durable.votedFor == respTo)))))
+
+  // Nondeterministic oracle: ALL return values permitted by canSendVoteResponse's LemmaScript contract
+  pure def canSendVoteResponse_valid(phase: GatePhase, durable: DurableState, respTerm: int, respTo: str, granted: bool): Set[bool] =
+    Set(true, false).filter(_r => canSendVoteResponse_ensures(phase, durable, respTerm, respTo, granted, _r))
+
+  pure def appendEntriesMatchInRange_requires(durableLog: List[LogEntry], snapshotIndex: int, reqPrevLogIdx: int, reqEntries: List[LogEntry], lo: int, hi: int): bool =
+    ((snapshotIndex >= 0)) and ((reqPrevLogIdx >= 0)) and ((0 <= lo)) and ((lo <= hi)) and ((hi <= reqEntries.length())) and (((lo < hi) implies ((reqPrevLogIdx + lo) >= snapshotIndex))) and (((lo < hi) implies ((reqPrevLogIdx + hi) <= (snapshotIndex + durableLog.length()))))
+
+  pure def appendEntriesMatchInRange(durableLog: List[LogEntry], snapshotIndex: int, reqPrevLogIdx: int, reqEntries: List[LogEntry], lo: int, hi: int): bool =
+    lo.to((hi - 1)).forall(j => logEntryEquals(reqEntries[j], durableLog[((reqPrevLogIdx + j) - snapshotIndex)]))
+
+  pure def appendEntriesMatchInRange_ensures(durableLog: List[LogEntry], snapshotIndex: int, reqPrevLogIdx: int, reqEntries: List[LogEntry], lo: int, hi: int, res: bool): bool =
+    ((res == lo.to((hi - 1)).forall(j => logEntryEquals(reqEntries[j], durableLog[((reqPrevLogIdx + j) - snapshotIndex)]))))
+
+  // Nondeterministic oracle: ALL return values permitted by appendEntriesMatchInRange's LemmaScript contract
+  pure def appendEntriesMatchInRange_valid(durableLog: List[LogEntry], snapshotIndex: int, reqPrevLogIdx: int, reqEntries: List[LogEntry], lo: int, hi: int): Set[bool] =
+    Set(true, false).filter(_r => appendEntriesMatchInRange_ensures(durableLog, snapshotIndex, reqPrevLogIdx, reqEntries, lo, hi, _r))
+
+  pure def appendEntriesSuffixMatchesDurable_requires(durable: DurableState, reqPrevLogIdx: int, reqEntries: List[LogEntry]): bool =
+    ((durable.snapshotIndex >= 0)) and ((reqPrevLogIdx >= 0)) and (((reqPrevLogIdx + reqEntries.length()) <= (durable.snapshotIndex + durable.log.length())))
+
+  pure def appendEntriesSuffixMatchesDurable(durable: DurableState, reqPrevLogIdx: int, reqEntries: List[LogEntry]): bool =
+    (if ((reqPrevLogIdx < durable.snapshotIndex)) (durable.snapshotIndex - reqPrevLogIdx) else 0).to((reqEntries.length() - 1)).forall(j => logEntryEquals(reqEntries[j], durable.log[((reqPrevLogIdx + j) - durable.snapshotIndex)]))
+
+  pure def appendEntriesSuffixMatchesDurable_ensures(durable: DurableState, reqPrevLogIdx: int, reqEntries: List[LogEntry], res: bool): bool =
+    ((res == (if ((reqPrevLogIdx < durable.snapshotIndex)) (durable.snapshotIndex - reqPrevLogIdx) else 0).to((reqEntries.length() - 1)).forall(j => logEntryEquals(reqEntries[j], durable.log[((reqPrevLogIdx + j) - durable.snapshotIndex)]))))
+
+  // Nondeterministic oracle: ALL return values permitted by appendEntriesSuffixMatchesDurable's LemmaScript contract
+  pure def appendEntriesSuffixMatchesDurable_valid(durable: DurableState, reqPrevLogIdx: int, reqEntries: List[LogEntry]): Set[bool] =
+    Set(true, false).filter(_r => appendEntriesSuffixMatchesDurable_ensures(durable, reqPrevLogIdx, reqEntries, _r))
+
+  pure def canSendAppendResponse_requires(phase: GatePhase, durable: DurableState, reqPrevLogIdx: int, reqPrevLogTerm: int, reqEntries: List[LogEntry], respTerm: int, success: bool, matchIdx: int): bool =
+    ((durable.currentTerm >= 0)) and ((durable.snapshotIndex >= 0)) and ((durable.snapshotTerm >= 0)) and ((reqPrevLogIdx >= 0)) and ((reqPrevLogTerm >= 0)) and ((respTerm >= 0)) and ((matchIdx >= 0))
+
+  pure def canSendAppendResponse(phase: GatePhase, durable: DurableState, reqPrevLogIdx: int, reqPrevLogTerm: int, reqEntries: List[LogEntry], respTerm: int, success: bool, matchIdx: int): bool =
+    (((phase == "ready") and (respTerm == durable.currentTerm)) and (not(success) or (if (((reqPrevLogIdx + reqEntries.length()) <= durable.snapshotIndex)) (matchIdx == durable.snapshotIndex) else ((((matchIdx == (reqPrevLogIdx + reqEntries.length())) and (matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log))) and (if ((reqPrevLogIdx >= durable.snapshotIndex)) snapPrevLogMatches(durable.snapshotIndex, durable.snapshotTerm, durable.log, reqPrevLogIdx, reqPrevLogTerm) else (reqEntries[((durable.snapshotIndex - reqPrevLogIdx) - 1)].term == durable.snapshotTerm))) and appendEntriesSuffixMatchesDurable(durable, reqPrevLogIdx, reqEntries)))))
+
+  pure def canSendAppendResponse_ensures(phase: GatePhase, durable: DurableState, reqPrevLogIdx: int, reqPrevLogTerm: int, reqEntries: List[LogEntry], respTerm: int, success: bool, matchIdx: int, res: bool): bool =
+    ((res == (((phase == "ready") and (respTerm == durable.currentTerm)) and (not(success) or (if (((reqPrevLogIdx + reqEntries.length()) <= durable.snapshotIndex)) (matchIdx == durable.snapshotIndex) else ((((matchIdx == (reqPrevLogIdx + reqEntries.length())) and (matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log))) and (if ((reqPrevLogIdx >= durable.snapshotIndex)) snapPrevLogMatches(durable.snapshotIndex, durable.snapshotTerm, durable.log, reqPrevLogIdx, reqPrevLogTerm) else (reqEntries[((durable.snapshotIndex - reqPrevLogIdx) - 1)].term == durable.snapshotTerm))) and appendEntriesSuffixMatchesDurable(durable, reqPrevLogIdx, reqEntries)))))))
+
+  // Nondeterministic oracle: ALL return values permitted by canSendAppendResponse's LemmaScript contract
+  pure def canSendAppendResponse_valid(phase: GatePhase, durable: DurableState, reqPrevLogIdx: int, reqPrevLogTerm: int, reqEntries: List[LogEntry], respTerm: int, success: bool, matchIdx: int): Set[bool] =
+    Set(true, false).filter(_r => canSendAppendResponse_ensures(phase, durable, reqPrevLogIdx, reqPrevLogTerm, reqEntries, respTerm, success, matchIdx, _r))
+
+  pure def canSendInstallSnapshotResponse_requires(phase: GatePhase, durable: DurableState, commitIndex: int, reqLastIncludedIndex: int, reqConfig: ClusterConfig, respTerm: int, success: bool, matchIdx: int): bool =
+    ((durable.currentTerm >= 0)) and ((durable.snapshotIndex >= 0)) and ((commitIndex >= durable.snapshotIndex)) and ((reqLastIncludedIndex >= 0)) and ((respTerm >= 0)) and ((matchIdx >= 0))
+
+  pure def canSendInstallSnapshotResponse(phase: GatePhase, durable: DurableState, commitIndex: int, reqLastIncludedIndex: int, reqConfig: ClusterConfig, respTerm: int, success: bool, matchIdx: int): bool =
+    (((phase == "ready") and (respTerm == durable.currentTerm)) and (not(success) or (isValidVotingConfig(reqConfig) and ((((durable.snapshotIndex >= reqLastIncludedIndex) and (matchIdx == durable.snapshotIndex)) and isValidVotingConfig(durable.snapshotConfig)) or (((reqLastIncludedIndex <= commitIndex) and (matchIdx == (if ((durable.snapshotIndex >= commitIndex)) durable.snapshotIndex else commitIndex))) and (matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log)))))))
+
+  pure def canSendInstallSnapshotResponse_ensures(phase: GatePhase, durable: DurableState, commitIndex: int, reqLastIncludedIndex: int, reqConfig: ClusterConfig, respTerm: int, success: bool, matchIdx: int, res: bool): bool =
+    ((res == (((phase == "ready") and (respTerm == durable.currentTerm)) and (not(success) or (isValidVotingConfig(reqConfig) and ((((durable.snapshotIndex >= reqLastIncludedIndex) and (matchIdx == durable.snapshotIndex)) and isValidVotingConfig(durable.snapshotConfig)) or (((reqLastIncludedIndex <= commitIndex) and (matchIdx == (if ((durable.snapshotIndex >= commitIndex)) durable.snapshotIndex else commitIndex))) and (matchIdx <= snapLastLogIndex(durable.snapshotIndex, durable.log)))))))))
+
+  // Nondeterministic oracle: ALL return values permitted by canSendInstallSnapshotResponse's LemmaScript contract
+  pure def canSendInstallSnapshotResponse_valid(phase: GatePhase, durable: DurableState, commitIndex: int, reqLastIncludedIndex: int, reqConfig: ClusterConfig, respTerm: int, success: bool, matchIdx: int): Set[bool] =
+    Set(true, false).filter(_r => canSendInstallSnapshotResponse_ensures(phase, durable, commitIndex, reqLastIncludedIndex, reqConfig, respTerm, success, matchIdx, _r))
+
+  pure def canRestoreSnapshot_requires(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, lastApplied: int, restoreIndex: int): bool =
+    ((durableSnapshotIndex >= 0)) and ((lastApplied >= 0)) and ((restoreIndex >= 0))
+
+  pure def canRestoreSnapshot(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, lastApplied: int, restoreIndex: int): bool =
+    ((((phase == "ready") and (applyStatus == "restore_pending")) and (restoreIndex == durableSnapshotIndex)) and (durableSnapshotIndex > lastApplied))
+
+  pure def canRestoreSnapshot_ensures(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, lastApplied: int, restoreIndex: int, res: bool): bool =
+    ((res == ((((phase == "ready") and (applyStatus == "restore_pending")) and (restoreIndex == durableSnapshotIndex)) and (durableSnapshotIndex > lastApplied))))
+
+  // Nondeterministic oracle: ALL return values permitted by canRestoreSnapshot's LemmaScript contract
+  pure def canRestoreSnapshot_valid(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, lastApplied: int, restoreIndex: int): Set[bool] =
+    Set(true, false).filter(_r => canRestoreSnapshot_ensures(phase, applyStatus, durableSnapshotIndex, lastApplied, restoreIndex, _r))
+
+  pure def canApplyNextEntry_requires(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, nextIndex: int): bool =
+    ((durableSnapshotIndex >= 0)) and ((commitIndex >= durableSnapshotIndex)) and ((lastApplied >= 0)) and ((nextIndex >= 0))
+
+  pure def canApplyNextEntry(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, nextIndex: int): bool =
+    (((((phase == "ready") and (applyStatus == "synced")) and (durableSnapshotIndex <= lastApplied)) and (nextIndex == (lastApplied + 1))) and (nextIndex <= commitIndex))
+
+  pure def canApplyNextEntry_ensures(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, nextIndex: int, res: bool): bool =
+    ((res == (((((phase == "ready") and (applyStatus == "synced")) and (durableSnapshotIndex <= lastApplied)) and (nextIndex == (lastApplied + 1))) and (nextIndex <= commitIndex))))
+
+  // Nondeterministic oracle: ALL return values permitted by canApplyNextEntry's LemmaScript contract
+  pure def canApplyNextEntry_valid(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, nextIndex: int): Set[bool] =
+    Set(true, false).filter(_r => canApplyNextEntry_ensures(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, nextIndex, _r))
+
+  pure def canCompleteClientProposal_requires(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, proposalIndex: int, proposalTerm: int, proposalCommand: str, entry: LogEntry): bool =
+    ((durableSnapshotIndex >= 0)) and ((commitIndex >= durableSnapshotIndex)) and ((lastApplied >= 0)) and ((proposalIndex >= 0)) and ((proposalTerm >= 0))
+
+  pure def canCompleteClientProposal(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, proposalIndex: int, proposalTerm: int, proposalCommand: str, entry: LogEntry): bool =
+    (((canApplyNextEntry(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex) and (entry.term == proposalTerm)) and EntryPayload_is_command(entry.payload)) and (EntryPayload_command(entry.payload) == proposalCommand))
+
+  pure def canCompleteClientProposal_ensures(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, proposalIndex: int, proposalTerm: int, proposalCommand: str, entry: LogEntry, res: bool): bool =
+    ((res == (((canApplyNextEntry(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex) and (entry.term == proposalTerm)) and EntryPayload_is_command(entry.payload)) and (EntryPayload_command(entry.payload) == proposalCommand))))
+
+  // Nondeterministic oracle: ALL return values permitted by canCompleteClientProposal's LemmaScript contract
+  pure def canCompleteClientProposal_valid(phase: GatePhase, applyStatus: ApplyStatus, durableSnapshotIndex: int, commitIndex: int, lastApplied: int, proposalIndex: int, proposalTerm: int, proposalCommand: str, entry: LogEntry): Set[bool] =
+    Set(true, false).filter(_r => canCompleteClientProposal_ensures(phase, applyStatus, durableSnapshotIndex, commitIndex, lastApplied, proposalIndex, proposalTerm, proposalCommand, entry, _r))
+
+  pure def canCompactUnderGate_requires(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): bool =
+    ((durable.snapshotIndex >= 0)) and ((commitIndex >= durable.snapshotIndex)) and ((commitIndex <= (durable.snapshotIndex + durable.log.length()))) and ((0 <= lastApplied)) and ((lastApplied <= commitIndex)) and ((snapshotAppliedIndex >= 0))
+
+  pure def canCompactUnderGate(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): bool =
+    (((phase == "ready") and (applyStatus == "synced")) and canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))
+
+  pure def canCompactUnderGate_ensures(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int, res: bool): bool =
+    ((res == (((phase == "ready") and (applyStatus == "synced")) and canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))))
+
+  // Nondeterministic oracle: ALL return values permitted by canCompactUnderGate's LemmaScript contract
+  pure def canCompactUnderGate_valid(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): Set[bool] =
+    Set(true, false).filter(_r => canCompactUnderGate_ensures(phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo, _r))
 
 }

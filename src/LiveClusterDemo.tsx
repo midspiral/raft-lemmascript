@@ -132,7 +132,7 @@ export function LiveClusterDemo() {
         inJoint: n ? n.config.inJoint : false,
         storageSaves: m.storage.saveCount,
         log,
-        kvEntries: Object.entries(m.kv.entries()),
+        kvEntries: m.server.canReadLocalState ? Object.entries(m.kv.entries()) : [],
       });
     }
     setNodeViews(views);

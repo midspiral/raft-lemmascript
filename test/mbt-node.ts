@@ -1,14 +1,21 @@
 /**
  * Lossless `quint-connect` MBT conformance for the real production sans-I/O
- * `RaftNode` (`src/node.ts`).
+ * `RaftNode` (`src/node.ts`) driven through its three-stage `DurabilityGate`.
  *
  * Replays 120 full 9-action asynchronous RPC traces (5,497 steps) from
  * `specs/raft.qnt` directly against 3 independent `RaftNode` instances
- * (persisting/reloading durable state on `restart` through `MemoryStorage`!),
- * exercising real `stepMessage()` handling for ALL RPCs (including both
- * successful and rejected `AppendEntriesResp` with follower conflict hints),
- * real `advanceCommit()`, `nextIndex` bounds, and EXACT set equality of all
- * emitted `rvReqs`, `rvResps`, and `aeResps` (zero synthetic response fallbacks).
+ * (persisting/reloading durable state through `MemoryStorage`), enforcing on
+ * every step:
+ *   - Stage 1 -> Stage 2B (`ready.persist !== undefined`): zero outbound RPCs
+ *     or applied entries emitted while `gatePhase === "awaiting_persist"`, then
+ *     durable save -> `confirmPersist()` -> verified post-persistence release.
+ *   - Stage 1 -> Stage 2A (`ready.persist === undefined`): `gatePhase` stays
+ *     `"ready"` with immediate authorized release.
+ *   - Stage 3: sequential `nextEntryToApply()` + `confirmApplied(index)` up to
+ *     `commitIndex`.
+ *   - Exact set equality of all emitted `rvReqs`, `rvResps`, and `aeResps`
+ *     (zero synthetic response fallbacks) plus outgoing `AppendEntriesReq`
+ *     payloads and `nextIndex` bounds.
  */
 
 import assert from "node:assert/strict";
@@ -16,9 +23,9 @@ import { existsSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RPC_PROTOCOL_VERSION } from "../src/codec";
-import { RaftNode, type RaftMessage } from "../src/node";
+import { RaftNode, type NodeReady, type RaftMessage } from "../src/node";
 import { logEntryEquals, type EntryPayload, type LogEntry } from "../src/raft";
-import { MemoryStorage } from "../src/storage";
+import { MemoryStorage, type PersistedState } from "../src/storage";
 
 const localBin = resolve("node_modules/.bin");
 if (existsSync(localBin) && !(process.env.PATH || "").includes(localBin)) {
@@ -218,6 +225,8 @@ function projectState(
 function assertLeaderNextIndexInvariants(nodes: Map<string, RaftNode>): void {
   for (const id of NODE_IDS) {
     const n = nodes.get(id)!;
+    assert.equal(n.gatePhase, "ready", `node ${id} must finish step in ready phase`);
+    assert.equal(n.applyStatus, "synced", `node ${id} must be synced (snapshotIndex === 0)`);
     if (n.role !== "leader") continue;
     const lastIdx = n.lastLogIndex();
     assert.equal(n.matchIndex.get(id), lastIdx, `leader ${id} self matchIndex mismatch`);
@@ -251,6 +260,9 @@ const stats = {
   aeRespRetrySent: 0,
   aeRespStepDown: 0,
   advanceCommitBroadcasts: 0,
+  persistedReleases: 0,
+  immediateReleases: 0,
+  stage3Applied: 0,
 };
 
 const report = await runQuintMBT({
@@ -275,7 +287,7 @@ const report = await runQuintMBT({
   createDriver() {
     const nodes = new Map<string, RaftNode>();
     const stores = new Map<string, MemoryStorage>();
-    // Strictly populated from actual `RaftNode` emitted `ready.messages` — zero synthetic reconstruction!
+    // Strictly populated from actual `RaftNode` emitted `released.messages` — zero synthetic reconstruction!
     const emittedRVReqs = new Map<string, RVReqMsg>();
     const emittedRVResps = new Map<string, RVRespMsg>();
     const emittedAEReqs = new Map<string, AEReqMsg>();
@@ -295,7 +307,7 @@ const report = await runQuintMBT({
       assert.deepEqual(seenPeers.sort(), peers, `${context}: broadcast target mismatch on ${leader.id}`);
     }
 
-    function makeNode(id: string, persisted?: import("../src/storage").PersistedState | null): RaftNode {
+    function makeNode(id: string, persisted?: PersistedState | null): RaftNode {
       return new RaftNode({
         id,
         initialMembers: NODE_IDS,
@@ -320,10 +332,34 @@ const report = await runQuintMBT({
       }
     }
 
-    async function persistIfNeeded(id: string, ready: { persist?: import("../src/storage").PersistedState }) {
+    async function driveGate(id: string, ready: NodeReady): Promise<{ released: NodeReady; appliedCount: number }> {
+      const n = nodes.get(id)!;
+      let released: NodeReady;
       if (ready.persist) {
+        assert.equal(n.gatePhase, "awaiting_persist", `node ${id} must enter awaiting_persist on durable mutation`);
+        assert.equal(ready.messages.length, 0, `node ${id} must emit zero messages before confirmPersist()`);
+        assert.equal(ready.committedEntries.length, 0, `node ${id} must emit zero committedEntries in Stage 1`);
+        assert.equal(n.nextEntryToApply(), null, `node ${id} must block Stage 3 apply while awaiting_persist`);
         await stores.get(id)!.save(ready.persist);
+        released = n.confirmPersist();
+        assert.equal(n.gatePhase, "ready", `node ${id} must return to ready after confirmPersist()`);
+        stats.persistedReleases += 1;
+      } else {
+        assert.equal(n.gatePhase, "ready", `node ${id} Path 2A must remain ready`);
+        assert.equal(ready.committedEntries.length, 0, `node ${id} must defer apply to Stage 3`);
+        released = ready;
+        stats.immediateReleases += 1;
       }
+      let appliedCount = 0;
+      let next = n.nextEntryToApply();
+      while (next !== null) {
+        assert.equal(n.confirmApplied(next.index), true);
+        appliedCount += 1;
+        stats.stage3Applied += 1;
+        next = n.nextEntryToApply();
+      }
+      assert.equal(n.lastApplied, n.commitIndex);
+      return { released, appliedCount };
     }
 
     initAll();
@@ -338,11 +374,15 @@ const report = await runQuintMBT({
           case "timeout": {
             const id = String(picks.id);
             const n = nodes.get(id)!;
+            const prevTerm = n.currentTerm;
             const ready = n.startElection();
             assert.ok(ready.persist, `timeout on ${id} must persist currentTerm/votedFor`);
+            assert.equal(n.currentTerm, prevTerm, `confirmed durable.currentTerm must not advance before confirmPersist()`);
+            const { released } = await driveGate(id, ready);
+            assert.equal(n.currentTerm, prevTerm + 1);
             const peers = NODE_IDS.filter(p => p !== id);
-            assert.equal(ready.messages.length, peers.length, `timeout on ${id} must broadcast RequestVoteReq to all peers`);
-            for (const m of ready.messages) {
+            assert.equal(released.messages.length, peers.length, `timeout on ${id} must broadcast RequestVoteReq to all peers`);
+            for (const m of released.messages) {
               assert.equal(m.type, "RequestVoteReq");
               assert.equal(m.term, n.currentTerm);
               assert.equal(m.from, id);
@@ -351,7 +391,6 @@ const report = await runQuintMBT({
               emittedRVReqs.set(rvReqKey(m.term, m.from, m.to, m.lastLogIdx, m.lastLogTerm), m);
               stats.rvReqsSent += 1;
             }
-            await persistIfNeeded(id, ready);
             break;
           }
 
@@ -372,18 +411,18 @@ const report = await runQuintMBT({
             const prevTerm = target.currentTerm;
             const prevVoted = target.votedFor;
             const ready = target.stepMessage(msg);
+            const { released } = await driveGate(msg.to, ready);
             if (target.currentTerm !== prevTerm || target.votedFor !== prevVoted) {
               assert.ok(ready.persist, `RequestVote state change on ${msg.to} must persist`);
             }
-            assert.equal(ready.messages.length, 1);
-            const resp = ready.messages[0];
+            assert.equal(released.messages.length, 1);
+            const resp = released.messages[0];
             assert.equal(resp.type, "RequestVoteResp");
             assert.equal(resp.from, msg.to);
             assert.equal(resp.to, msg.from);
             assert.equal(resp.term, target.currentTerm);
             emittedRVResps.set(rvRespKey(resp.term, resp.from, resp.to, resp.granted), resp);
             stats.rvRespsSent += 1;
-            await persistIfNeeded(msg.to, ready);
             break;
           }
 
@@ -403,20 +442,20 @@ const report = await runQuintMBT({
             const target = nodes.get(msg.to)!;
             const prevRole = target.role;
             const ready = target.stepMessage(msg);
+            const { released } = await driveGate(msg.to, ready);
             if (prevRole !== "leader" && target.role === "leader") {
               const peers = NODE_IDS.filter(p => p !== msg.to);
               for (const peer of peers) {
                 assert.equal(target.nextIndex.get(peer), target.lastLogIndex() + 1);
                 assert.equal(target.matchIndex.get(peer), 0);
               }
-              recordValidLeaderBroadcast(target, ready.messages, "deliverVoteResponse");
-              for (const m of ready.messages) {
+              recordValidLeaderBroadcast(target, released.messages, "deliverVoteResponse");
+              for (const m of released.messages) {
                 assert.equal(m.type, "AppendEntriesReq");
                 assert.equal(m.prevLogIdx, target.lastLogIndex());
                 assert.equal(m.entries.length, 0);
               }
             }
-            await persistIfNeeded(msg.to, ready);
             break;
           }
 
@@ -424,11 +463,14 @@ const report = await runQuintMBT({
             const id = String(picks.id);
             const cmd = String(picks.cmd);
             const n = nodes.get(id)!;
+            const prevLen = n.log.length;
             const res = n.propose(cmd);
             assert.equal(res.ok, true);
             assert.ok(res.ready.persist, `clientRequest on ${id} must persist appended entry`);
-            recordValidLeaderBroadcast(n, res.ready.messages, "clientRequest");
-            await persistIfNeeded(id, res.ready);
+            assert.equal(n.log.length, prevLen, `confirmed durable.log must not grow before confirmPersist()`);
+            const { released } = await driveGate(id, res.ready);
+            assert.equal(n.log.length, prevLen + 1);
+            recordValidLeaderBroadcast(n, released.messages, "clientRequest");
             break;
           }
 
@@ -475,11 +517,12 @@ const report = await runQuintMBT({
             const prevTerm = target.currentTerm;
             const prevLogLen = target.log.length;
             const ready = target.stepMessage(msg);
+            const { released } = await driveGate(msg.to, ready);
             if (target.currentTerm !== prevTerm || target.log.length !== prevLogLen) {
               assert.ok(ready.persist, `AppendEntries durable mutation on ${msg.to} must persist`);
             }
-            assert.equal(ready.messages.length, 1);
-            const resp = ready.messages[0];
+            assert.equal(released.messages.length, 1);
+            const resp = released.messages[0];
             assert.equal(resp.type, "AppendEntriesResp");
             assert.equal(resp.from, msg.to);
             assert.equal(resp.to, msg.from);
@@ -487,7 +530,6 @@ const report = await runQuintMBT({
             assert.ok(resp.conflictIndex >= 1 && resp.conflictTerm >= 0);
             emittedAEResps.set(aeRespKey(resp.term, resp.from, resp.to, resp.success, resp.matchIdx), resp);
             stats.aeRespsSent += 1;
-            await persistIfNeeded(msg.to, ready);
             break;
           }
 
@@ -511,13 +553,13 @@ const report = await runQuintMBT({
             const prevNext = target.nextIndex.get(from) ?? target.lastLogIndex() + 1;
 
             const ready = target.stepMessage(msg);
-            await persistIfNeeded(to, ready);
+            const { released } = await driveGate(to, ready);
 
             if (term > prevTerm) {
               assert.equal(target.role, "follower");
               assert.equal(target.currentTerm, term);
               assert.ok(ready.persist, `step-down on higher AppendEntriesResp term must persist`);
-              assert.equal(ready.messages.length, 0);
+              assert.equal(released.messages.length, 0);
               stats.aeRespStepDown += 1;
             } else if (prevRole === "leader" && term === prevTerm) {
               if (success) {
@@ -527,8 +569,8 @@ const report = await runQuintMBT({
                 assert.equal(curMatch, Math.max(prevMatch, matchIdx));
                 assert.ok(curNext >= curMatch + 1, `nextIndex must stay >= matchIndex + 1`);
                 if (curNext <= target.lastLogIndex()) {
-                  assert.equal(ready.messages.length, 1);
-                  const followUp = assertValidOutgoingAppendEntries(target, ready.messages[0], from);
+                  assert.equal(released.messages.length, 1);
+                  const followUp = assertValidOutgoingAppendEntries(target, released.messages[0], from);
                   emittedAEReqs.set(
                     aeReqKey(followUp.term, followUp.from, followUp.to, followUp.prevLogIdx, followUp.leaderCommit),
                     followUp,
@@ -544,8 +586,8 @@ const report = await runQuintMBT({
                 assert.ok(curNext <= prevNext, `rejected AppendEntriesResp must not increase nextIndex`);
                 if (curNext < prevNext) {
                   stats.aeRespBacktracked += 1;
-                  assert.equal(ready.messages.length, 1, `backtracked rejection must emit retry AppendEntriesReq`);
-                  const retry = assertValidOutgoingAppendEntries(target, ready.messages[0], from);
+                  assert.equal(released.messages.length, 1, `backtracked rejection must emit retry AppendEntriesReq`);
+                  const retry = assertValidOutgoingAppendEntries(target, released.messages[0], from);
                   emittedAEReqs.set(
                     aeReqKey(retry.term, retry.from, retry.to, retry.prevLogIdx, retry.leaderCommit),
                     retry,
@@ -554,7 +596,7 @@ const report = await runQuintMBT({
                   stats.aeReqEntriesVerified += retry.entries.length;
                   stats.aeRespRetrySent += 1;
                 } else {
-                  assert.equal(ready.messages.length, 0, `clamped stale rejection must not spin retries`);
+                  assert.equal(released.messages.length, 0, `clamped stale rejection must not spin retries`);
                 }
               }
             }
@@ -567,12 +609,12 @@ const report = await runQuintMBT({
             const prevCommit = n.commitIndex;
             const prevApplied = n.lastApplied;
             const ready = n.advanceCommit();
+            const { released, appliedCount } = await driveGate(id, ready);
             if (n.commitIndex > prevCommit) {
-              recordValidLeaderBroadcast(n, ready.messages, "advanceCommit");
-              assert.equal(ready.committedEntries.length, n.commitIndex - prevApplied);
+              recordValidLeaderBroadcast(n, released.messages, "advanceCommit");
+              assert.equal(appliedCount, n.commitIndex - prevApplied);
               stats.advanceCommitBroadcasts += 1;
             }
-            await persistIfNeeded(id, ready);
             break;
           }
 
@@ -604,9 +646,9 @@ const report = await runQuintMBT({
 });
 
 console.log(
-  `ok   RaftNode MBT: replayed ${report.tracesReplayed} traces (${report.totalSteps} verified steps) against 3 real RaftNode + MemoryStorage instances (exact nodes + rvReqs + rvResps + aeResps)`,
+  `ok   RaftNode MBT: replayed ${report.tracesReplayed} traces (${report.totalSteps} verified steps) against 3 real RaftNode + MemoryStorage instances (exact nodes + rvReqs + rvResps + aeResps + DurabilityGate)`,
 );
-console.log("     real RaftNode RPC & nextIndex checks:", JSON.stringify(stats));
+console.log("     real RaftNode RPC, gate & nextIndex checks:", JSON.stringify(stats));
 
 assert.ok(stats.aeReqsSent > 0, "expected RaftNode MBT to verify emitted AppendEntriesReq messages");
 assert.ok(stats.aeReqEntriesVerified > 0, "expected RaftNode MBT to verify non-empty AppendEntriesReq log payloads");
@@ -614,3 +656,6 @@ assert.ok(stats.aeRespSuccess > 0, "expected RaftNode MBT to exercise successful
 assert.ok(stats.aeRespReject > 0, "expected RaftNode MBT to exercise rejected AppendEntriesResp");
 assert.ok(stats.aeRespBacktracked > 0, "expected RaftNode MBT to exercise nextIndex backtracking on rejection");
 assert.ok(stats.advanceCommitBroadcasts > 0, "expected RaftNode MBT to exercise leader commit broadcasts");
+assert.ok(stats.persistedReleases > 0, "expected RaftNode MBT to exercise Path 2B persisted release");
+assert.ok(stats.immediateReleases > 0, "expected RaftNode MBT to exercise Path 2A immediate release");
+assert.ok(stats.stage3Applied > 0, "expected RaftNode MBT to exercise Stage 3 sequential entry application");
