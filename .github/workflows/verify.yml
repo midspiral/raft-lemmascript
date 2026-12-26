@@ -1,0 +1,76 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Dafny, Quint, Mutants, MBT, Tests & Cluster Demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Dafny
+        uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: '4.11.0'
+
+      # Select Node 24 after Dafny setup so the project runtime stays active on PATH.
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: main
+          path: .tooling/LemmaScript
+
+      - name: Build LemmaScript
+        working-directory: .tooling/LemmaScript
+        run: npm ci && npm run build
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: main
+          path: .tooling/lemmascript-quint
+
+      - name: Build lemmascript-quint
+        working-directory: .tooling/lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Run full verification pipeline
+        env:
+          LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
+        run: npm run verify:all
+
+      - name: Run 4-process OS cluster demo
+        run: npm run demo:cluster
+
+      - name: Ensure generated artifacts are current and axiom-free
+        run: |
+          git diff --exit-code -- src/raft.dfy.gen src/raft.dfy src/raft.contracts.qnt
+          ! grep -En '\b(assume|axiom)\b' src/raft.dfy
