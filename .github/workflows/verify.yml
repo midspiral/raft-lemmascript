@@ -76,4 +76,4 @@ jobs:
       - name: Ensure generated artifacts are current and axiom-free
         run: |
           git diff --exit-code -- src/raft.dfy.gen src/raft.dfy src/raft.contracts.qnt
-          ! grep -En '\b(assume|axiom)\b' src/raft.dfy
+          ! grep -En '\b(assume|axiom)\b' src/raft.dfy proofs/*.dfy

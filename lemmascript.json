@@ -1,0 +1,5 @@
+{
+  "proof-files": {
+    "src/raft.ts": ["proofs/raft_recovery.dfy"]
+  }
+}

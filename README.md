@@ -59,11 +59,12 @@ curl -X POST http://127.0.0.1:8001/cluster/reconfigure -d '{"members":["s2","s3"
 
 ## Verification Summary (What Is Proved vs. Simulated vs. Tested)
 
-1. **Deductively Proved Pure Helpers ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) — `131 verified, 0 errors`, zero axioms):**
-   - Semantic log entries (`EntryPayload`: `"command" | "config" | "noop"`), structural equality (`logEntryEquals` / `logsAgreeUpTo`), unique non-empty member validation (`hasValidMembers`, `isValidVotingConfig`), and prefix config lookup (`lastConfigOffsetInPrefix`, `hasValidConfigAfterPrefix`).
+1. **Deductively Proved Pure Helpers & Recovery Equivalence ([`src/raft.ts`](src/raft.ts) + [`src/raft.dfy`](src/raft.dfy) + [`proofs/raft_recovery.dfy`](proofs/raft_recovery.dfy) — `189 verified, 0 errors`, zero axioms):**
+   - Semantic log entries (`EntryPayload`: `"command" | "config" | "noop"`), structural equality (`logEntryEquals` / `logsAgreeUpTo`), unique non-empty member validation (`hasValidMembers`, `isValidVotingConfig`), and $O(\log n)$-stack prefix config lookup (`lastConfigOffsetInPrefix`, `hasValidConfigAfterPrefix`).
    - Constructive unbounded quorum intersection (`findQuorumOverlap`) and joint-quorum intersection (`jointQuorum_intersects_both`) for all $N \ge 1$.
-   - Safe `AppendEntries` reconciliation (`mergeLog` + `mergeLog_preserves_committed`) for all $L \ge 0$.
+   - Safe `AppendEntries` reconciliation (`mergeLog` + `mergeLog_preserves_committed` + `mergeLog_preserves_semantic_entries`) for all $L \ge 0$.
    - Snapshot offset indexing, compaction bounds (including `compactTo <= lastApplied`, `compactTo === snapshotAppliedIndex`, and post-prefix config validity), Step 6 suffix retention, `nextIndex` backtracking, and Figure 8 + Joint-Consensus commit guards.
+   - **Unbounded Recovery Equivalence ([`proofs/raft_recovery.dfy`](proofs/raft_recovery.dfy)):** index-preserving `ExtractIndexedCommands` homomorphism, `EffectiveConfig`/`FoldConfig` equivalence, and unbounded compaction, restart, step-by-step replay, and `InstallSnapshot` recovery-equivalence theorems (separating installed committed prefixes from retained uncommitted local tails) parameterized over any `StateMachineSpec<S>` satisfying the Codec Round-Trip and Reset laws.
 2. **Randomized Simulation of Bounded Quint Protocol Models ([`specs/raft.qnt`](specs/raft.qnt), [`specs/raft_snapshot.qnt`](specs/raft_snapshot.qnt), [`specs/raft_membership.qnt`](specs/raft_membership.qnt)):**
    - 6/6 `quint test` scenarios, 3,800 simulated traces across 5 protocol modules (`raft_abstract`, `raft`, `raft_snapshot`, `raft_membership`, `raft_expansion`), 0 safety violations, **18/18 non-vacuity observations** enforced (safety only; not exhaustive model checking).
 3. **Quint Contract Mutation Suite (`npm run test:mutate` — 30 clauses tested: 19 killed, 7 survived, 2 emit-error, 2 typecheck-error, 0 runtime-error):**
@@ -71,16 +72,16 @@ curl -X POST http://127.0.0.1:8001/cluster/reconfigure -d '{"members":["s2","s3"
 4. **Empirically Tested Runtime (`quint-connect` MBT + Unit & Integration Suite):**
    - `test/mbt.ts`: 60 traces / **2,160 steps** against `RaftCluster`.
    - `test/mbt-node.ts`: 120 traces / **5,497 steps** against 3 real sans-I/O `RaftNode` + `MemoryStorage` instances (exercising real `AppendEntriesResp` successes and rejections, `advanceCommit()`, outgoing messages with semantic `EntryPayload`, `nextIndex` bounds, and storage reload on `restart`).
-   - `test/raft.test.ts` & `test/integration.test.ts`: **36 unit & integration tests** covering quorum scaling ($N=1..51$), Figure 8, Figure 2 Step 5, `FileStorage` + `HttpTransport` (`node:http`), persistence failure injection (fail-closed + directory `fsync` `EIO` + retransmission + recovery), WAL v3 & RPC v2 boundary codec validation (`src/codec.ts`, NC-1a), KV `__proto__` snapshot safety, full-cluster restart recovery via §8 no-op, §7 snapshotting + empty/duplicate-member config rejection (NC-5a) + explicit-capture-index snapshot-to-index mismatch rejection (NC-5b) + 20,001-entry stack-safe recovery/compaction, §6 3→5 expansion + non-joint empty-`newMembers` precondition coverage + §9.6 Pre-Vote / leader CheckQuorum partition recovery + removed-follower lease protection, custom `StateMachine` in-place restart & entry-payload isolation, and mutation CI gate enforcement.
+   - `test/raft.test.ts`, `test/integration.test.ts` & `test/state-machine-conformance.test.ts`: **44 unit, integration & state-machine conformance tests** covering quorum scaling ($N=1..51$), Figure 8, Figure 2 Step 5, `FileStorage` + `HttpTransport` (`node:http`), persistence failure injection (fail-closed + directory `fsync` `EIO` + retransmission + recovery), WAL v3 & RPC v2 boundary codec validation (`src/codec.ts`, NC-1a), independent `KVRefModel` & `assertStateMachineContract` adversarial conformance (60 randomized traces × 35 mixed entries + prototype-key negative controls NC-2/NC-2b/NC-2c), full-cluster restart recovery via §8 no-op, §7 snapshotting + empty/duplicate-member config rejection (NC-5a) + explicit-capture-index snapshot-to-index mismatch rejection (NC-5b/NC-5) + 20,001-entry stack-safe recovery/compaction, §6 3→5 expansion + non-joint empty-`newMembers` precondition coverage + §9.6 Pre-Vote / leader CheckQuorum partition recovery + removed-follower lease protection, custom `StateMachine` in-place restart & entry-payload isolation, and mutation CI gate enforcement.
 
 ## Commands
 
 ```sh
 npm run dev           # Interactive Raft & Figure 8 visualizer (Vite)
 npm run build         # Typecheck + production bundle
-npm run verify:core   # Dafny verification of pure helpers in src/raft.ts (131 VCs, 0 errors)
+npm run verify:core   # Dafny verification of src/raft.ts + proofs/raft_recovery.dfy (189 VCs, 0 errors)
 npm run quint:check   # lemmascript-quint check + all 5 Quint protocol modules (§5, §7, §6) + 18 observations
-npm test              # 36 unit & integration tests (FileStorage, HttpTransport, WAL v3 / RPC v2, Pre-Vote, CheckQuorum, §6/§7/§8)
+npm test              # 44 unit, integration & KVRefModel conformance tests (FileStorage, HttpTransport, WAL v3 / RPC v2, NC-1a/2/5)
 npm run test:mbt      # Dual quint-connect MBT (RaftCluster + real RaftNode, 7,657 total steps)
 npm run test:mutate   # Full 3-spec Quint contract mutation suite (30 clauses: 19 killed, 7 survived, 4 emit/typecheck)
 npm run verify:all    # Everything end-to-end
