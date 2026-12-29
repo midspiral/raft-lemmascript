@@ -24,7 +24,7 @@
 //   4. ClientAckDurabilityInv
 
 module raft_integrated {
-  import raft_contracts.* from "../src/raft.contracts"
+  import search.* from "./search"
 
   pure val ALL_NODES_LIST: List[str] = ["s1", "s2", "s3", "s4"]
   pure val ALL_NODES: Set[str] = Set("s1", "s2", "s3", "s4")
@@ -1964,7 +1964,7 @@ module raft_integrated {
       val joinerEmptyRefused =
         id == "s4" and
         nextIdx > n.durable.snapshotIndex and
-        not(canCompactUnderGate("ready", "synced", n.durable, n.commitIndex, nextIdx, nextIdx, nextIdx))
+        not(canCompactUnderGate(lastConfigOffsetInPrefix, "ready", "synced", n.durable, n.commitIndex, nextIdx, nextIdx, nextIdx))
       all {
         nodes' = nodes.set(id, {
           ...n,
@@ -2037,7 +2037,7 @@ module raft_integrated {
     val compactTo = n.lastApplied
     all {
       id.in(ALL_NODES),
-      canCompactUnderGate(n.gatePhase, n.applyStatus, n.durable, n.commitIndex, n.lastApplied, compactTo, compactTo),
+      canCompactUnderGate(lastConfigOffsetInPrefix, n.gatePhase, n.applyStatus, n.durable, n.commitIndex, n.lastApplied, compactTo, compactTo),
       val newSnapTerm = snapTermAt(n.durable.snapshotIndex, n.durable.snapshotTerm, n.durable.log, compactTo)
       val count = compactTo - n.durable.snapshotIndex
       val cfgOff = lastConfigOffsetInPrefix(n.durable.log, count)
@@ -2131,7 +2131,7 @@ module raft_integrated {
     })
     val compactReady = ALL_NODES.filter(id => {
       val n = nodes.get(id)
-      canCompactUnderGate(n.gatePhase, n.applyStatus, n.durable, n.commitIndex, n.lastApplied, n.lastApplied, n.lastApplied)
+      canCompactUnderGate(lastConfigOffsetInPrefix, n.gatePhase, n.applyStatus, n.durable, n.commitIndex, n.lastApplied, n.lastApplied, n.lastApplied)
     })
     any {
       all {

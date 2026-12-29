@@ -20,14 +20,22 @@ export const MUTATION_SUITES = {
         "canAcceptAppend[0.0]",
         "canAcceptAppend[0.1]",
         "findFirstConflict[2]",
-        "findFirstConflict[3]",
         "canCommitIndex[0.1]",
         "canCommitIndex[0.2]",
         "computeCommitIndex[2]",
       ],
-      allowedSurvived: ["canCommitIndex[0.0]", "computeCommitIndex[3]"],
-      allowedEmitError: ["findFirstConflict[0]", "findFirstConflict[1]"],
-      allowedTypecheckError: ["computeCommitIndex[0]", "computeCommitIndex[1]"],
+      // - findFirstConflict[3] (no early stop before real conflict/end, §5.3) survives in
+      //   raft_abstract because atomic replicate always sends the leader's full suffix
+      //   (no out-of-order shorter AppendEntries); §5.3 reordered-append preservation is
+      //   checked directly by reorderedAppendNoTruncationTest and mergeLog unit tests.
+      allowedSurvived: ["canCommitIndex[0.0]", "computeCommitIndex[3]", "findFirstConflict[3]"],
+      allowedEmitError: [],
+      allowedTypecheckError: [
+        "findFirstConflict[0]",
+        "findFirstConflict[1]",
+        "computeCommitIndex[0]",
+        "computeCommitIndex[1]",
+      ],
     },
   },
   snapshot: {
@@ -48,15 +56,15 @@ export const MUTATION_SUITES = {
       // Redundant / defense-in-depth guards in fixed-membership raft_snapshot:
       // - canCompactLog[0.1] (`compactTo <= commitIndex`) is implied by [0.2] (`compactTo <= lastApplied`) + precondition `lastApplied <= commitIndex`.
       // - canAcceptSnapshot[0.1] (`lastIncludedIndex > snapshotIndex`) is implied by [0.2] (`lastIncludedIndex > commitIndex`) + precondition `commitIndex >= snapshotIndex`.
-      // - canCompactLog[0.4] (`hasValidConfigAfterPrefix`) and canAcceptSnapshot[0.3] (`isValidVotingConfig`) guard non-voting joiner / invalid-config snapshots (tested directly in NC-5a; integrated membership+snapshot model arrives in M4).
+      // - canCompactLog[0.4] (`hasValidConfigAfterPrefix`) drops the `model_lastConfigOffsetInPrefix` parameter from `canCompactLog_valid` (caught at typecheck) and is tested directly in NC-5a.
+      // - canAcceptSnapshot[0.3] (`isValidVotingConfig`) guards non-voting joiner / invalid-config snapshots (tested directly in NC-5a).
       allowedSurvived: [
         "canCompactLog[0.1]",
-        "canCompactLog[0.4]",
         "canAcceptSnapshot[0.1]",
         "canAcceptSnapshot[0.3]",
       ],
       allowedEmitError: [],
-      allowedTypecheckError: [],
+      allowedTypecheckError: ["canCompactLog[0.4]"],
     },
   },
   membership: {

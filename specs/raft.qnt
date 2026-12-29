@@ -469,7 +469,7 @@ module raft {
             nondet conflict = validConflict.oneOf()
             val nextLog = applyMerge(n.log, req.prevLogIdx, req.entries, conflict)
             val mergeOk = mergeLog_requires(n.log, req.prevLogIdx, req.entries) and
-                          mergeLog_ensures(n.log, req.prevLogIdx, req.entries, nextLog)
+                          mergeLog_ensures((_baseLog, _baseIdx, _incoming) => conflict, n.log, req.prevLogIdx, req.entries, nextLog)
             val oldCommitCapped = if (n.commitIndex <= nextLog.length()) n.commitIndex else nextLog.length()
             val advReq = advanceFollowerCommit_requires(oldCommitCapped, req.leaderCommit, nextLog.length())
             val nextCommit = advanceFollowerCommit(oldCommitCapped, req.leaderCommit, nextLog.length())
@@ -1125,7 +1125,7 @@ module raft_abstract {
             } else {
               val nextLog = applyMerge(t.log, prevIdx, entries, conflict)
               val mergeOk = mergeLog_requires(t.log, prevIdx, entries) and
-                            mergeLog_ensures(t.log, prevIdx, entries, nextLog)
+                            mergeLog_ensures((_baseLog, _baseIdx, _incoming) => conflict, t.log, prevIdx, entries, nextLog)
               val oldC = if (t.commitIndex <= nextLog.length()) t.commitIndex else nextLog.length()
               val nextC = advanceFollowerCommit(oldC, l.commitIndex, nextLog.length())
               val tNext: ANode = {

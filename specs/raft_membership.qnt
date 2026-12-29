@@ -16,7 +16,7 @@
 // and automatically rediscovers the Raft §6 split-brain bug!
 
 module raft_membership {
-  import raft_contracts.* from "../src/raft.contracts"
+  import search.* from "./search"
 
   pure val ALL_NODES: Set[str] = Set("s1", "s2", "s3", "s4", "s5")
   pure val C_OLD_LIST: List[str] = ["s1", "s2", "s3"]
@@ -522,7 +522,7 @@ module raft_membership {
 // commit derives its voter sets directly from the replicated `Config` log payloads.
 // ═══════════════════════════════════════════════════════════════
 module raft_expansion {
-  import raft_contracts.* from "../src/raft.contracts"
+  import search.* from "./search"
 
   pure val ALL_NODES: Set[str] = Set("s1", "s2", "s3", "s4", "s5")
   pure val C_OLD_LIST: List[str] = ["s1", "s2", "s3"]

@@ -11,7 +11,7 @@
 // stale-leader snapshot attempts.
 
 module raft_snapshot {
-  import raft_contracts.* from "../src/raft.contracts"
+  import search.* from "./search"
 
   pure val NODES: List[str] = ["s1", "s2", "s3"]
   pure val NODE_SET: Set[str] = Set("s1", "s2", "s3")
@@ -300,6 +300,7 @@ module raft_snapshot {
       compactTo,
     )
     val validCompact = canCompactLog_valid(
+      lastConfigOffsetInPrefix,
       n.snapshotIndex,
       n.commitIndex,
       n.lastApplied,
@@ -321,7 +322,7 @@ module raft_snapshot {
         val badSnapMismatch = compactTo != snapAppliedIdx
         val badConfig =
           not(badRegression) and not(badUncommitted) and
-          not(hasValidConfigAfterPrefix(n.snapshotConfig, n.log, compactTo - n.snapshotIndex))
+          not(hasValidConfigAfterPrefix(lastConfigOffsetInPrefix, n.snapshotConfig, n.log, compactTo - n.snapshotIndex))
         if (badRegression or badUncommitted or badUnapplied or badSnapMismatch or badConfig) {
           all {
             nodes' = nodes,

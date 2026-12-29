@@ -356,13 +356,20 @@ test("NC-5a: empty-config and duplicate-member compaction or snapshot install FA
   const env = { ...process.env, PATH: `${localBin}${delimiter}${process.env.PATH || ""}` };
   const origSpec = readFileSync(resolve("specs/raft_integrated.qnt"), "utf8");
   const contractsPath = resolve("src/raft.contracts");
+  const searchPath = resolve("specs/search");
   const workDir = mkdtempSync(join(tmpdir(), "raft-nc5a-"));
   try {
     const relContracts = relative(workDir, contractsPath).replace(/\\/g, "/");
-    const baseSpec = origSpec.replace(
-      'from "../src/raft.contracts"',
-      `from "${relContracts.startsWith(".") ? relContracts : `./${relContracts}`}"`,
-    );
+    const relSearch = relative(workDir, searchPath).replace(/\\/g, "/");
+    const baseSpec = origSpec
+      .replace(
+        'from "../src/raft.contracts"',
+        `from "${relContracts.startsWith(".") ? relContracts : `./${relContracts}`}"`,
+      )
+      .replace(
+        'from "./search"',
+        `from "${relSearch.startsWith(".") ? relSearch : `./${relSearch}`}"`,
+      );
 
     const cases: { name: string; targetNode: string; injectedCfg: string }[] = [
       {

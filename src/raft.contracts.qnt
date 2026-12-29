@@ -187,47 +187,39 @@ module raft_contracts {
 
   pure def lastConfigOffsetInRange_ensures(log: List[LogEntry], lo: int, hi: int, res: int): bool =
     (((res == (-1)) or ((lo <= res) and (res < hi)))) and
-    (((res >= 0) implies EntryPayload_is_config(log[res].payload))) and
-    (((res >= 0) implies (res + 1).to((hi - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))) and
-    (((res == (-1)) implies lo.to((hi - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))
+    (((res >= 0) implies ((0 <= res) and (res < log.length()))) and (((res >= 0) implies EntryPayload_is_config(log[res].payload)))) and
+    (((res >= 0) implies (res + 1).to((hi - 1)).forall(j => ((0 <= j) and (j < log.length())))) and (((res >= 0) implies (res + 1).to((hi - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))) and
+    (((res == (-1)) implies lo.to((hi - 1)).forall(j => ((0 <= j) and (j < log.length())))) and (((res == (-1)) implies lo.to((hi - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))))
 
   // Nondeterministic oracle: ALL return values permitted by lastConfigOffsetInRange's LemmaScript contract
   pure def lastConfigOffsetInRange_valid(log: List[LogEntry], lo: int, hi: int): Set[int] =
     Set((-1)).union(lo.to((hi - 1))).filter(_r => lastConfigOffsetInRange_ensures(log, lo, hi, _r))
-
-  // Contract-backed selector (unique when lastConfigOffsetInRange's contract is uniquely determining)
-  pure def lastConfigOffsetInRange(log: List[LogEntry], lo: int, hi: int): int =
-    lastConfigOffsetInRange_valid(log, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def lastConfigOffsetInPrefix_requires(log: List[LogEntry], count: int): bool =
     ((0 <= count)) and ((count <= log.length()))
 
   pure def lastConfigOffsetInPrefix_ensures(log: List[LogEntry], count: int, res: int): bool =
     (((res == (-1)) or ((0 <= res) and (res < count)))) and
-    (((res >= 0) implies EntryPayload_is_config(log[res].payload))) and
-    (((res >= 0) implies (res + 1).to((count - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))) and
-    (((res == (-1)) implies 0.to((count - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))
+    (((res >= 0) implies ((0 <= res) and (res < log.length()))) and (((res >= 0) implies EntryPayload_is_config(log[res].payload)))) and
+    (((res >= 0) implies (res + 1).to((count - 1)).forall(j => ((0 <= j) and (j < log.length())))) and (((res >= 0) implies (res + 1).to((count - 1)).forall(j => not(EntryPayload_is_config(log[j].payload)))))) and
+    (((res == (-1)) implies 0.to((count - 1)).forall(j => ((0 <= j) and (j < log.length())))) and (((res == (-1)) implies 0.to((count - 1)).forall(j => not(EntryPayload_is_config(log[j].payload))))))
 
   // Nondeterministic oracle: ALL return values permitted by lastConfigOffsetInPrefix's LemmaScript contract
   pure def lastConfigOffsetInPrefix_valid(log: List[LogEntry], count: int): Set[int] =
     Set((-1)).union(0.to((count - 1))).filter(_r => lastConfigOffsetInPrefix_ensures(log, count, _r))
 
-  // Contract-backed selector (unique when lastConfigOffsetInPrefix's contract is uniquely determining)
-  pure def lastConfigOffsetInPrefix(log: List[LogEntry], count: int): int =
-    lastConfigOffsetInPrefix_valid(log, count).fold(-1, (_acc, _r) => _r)
-
   pure def hasValidConfigAfterPrefix_requires(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): bool =
     ((0 <= count)) and ((count <= log.length()))
 
-  pure def hasValidConfigAfterPrefix(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): bool =
-    (if ((lastConfigOffsetInPrefix(log, count) < 0)) isValidVotingConfig(snapshotConfig) else isValidConfigPayload(log[lastConfigOffsetInPrefix(log, count)].payload))
+  pure def hasValidConfigAfterPrefix(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): bool =
+    (if ((model_lastConfigOffsetInPrefix(log, count) < 0)) isValidVotingConfig(snapshotConfig) else isValidConfigPayload(log[model_lastConfigOffsetInPrefix(log, count)].payload))
 
-  pure def hasValidConfigAfterPrefix_ensures(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int, res: bool): bool =
-    ((res == (if ((lastConfigOffsetInPrefix(log, count) < 0)) isValidVotingConfig(snapshotConfig) else isValidConfigPayload(log[lastConfigOffsetInPrefix(log, count)].payload))))
+  pure def hasValidConfigAfterPrefix_ensures(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, snapshotConfig: ClusterConfig, log: List[LogEntry], count: int, res: bool): bool =
+    ((res == (if ((model_lastConfigOffsetInPrefix(log, count) < 0)) isValidVotingConfig(snapshotConfig) else isValidConfigPayload(log[model_lastConfigOffsetInPrefix(log, count)].payload))))
 
   // Nondeterministic oracle: ALL return values permitted by hasValidConfigAfterPrefix's LemmaScript contract
-  pure def hasValidConfigAfterPrefix_valid(snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): Set[bool] =
-    Set(true, false).filter(_r => hasValidConfigAfterPrefix_ensures(snapshotConfig, log, count, _r))
+  pure def hasValidConfigAfterPrefix_valid(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, snapshotConfig: ClusterConfig, log: List[LogEntry], count: int): Set[bool] =
+    Set(true, false).filter(_r => hasValidConfigAfterPrefix_ensures(model_lastConfigOffsetInPrefix, snapshotConfig, log, count, _r))
 
   pure def lastLogIndex(log: List[LogEntry]): int =
     log.length()
@@ -318,26 +310,18 @@ module raft_contracts {
   pure def countBothVotes_valid(a: List[bool], b: List[bool]): Set[int] =
     0.to(a.length()).filter(_r => countBothVotes_ensures(a, b, _r))
 
-  // Contract-backed selector (unique when countBothVotes's contract is uniquely determining)
-  pure def countBothVotes(a: List[bool], b: List[bool]): int =
-    countBothVotes_valid(a, b).fold(-1, (_acc, _r) => _r)
-
   pure def findQuorumOverlapFrom_requires(a: List[bool], b: List[bool], idx: int): bool =
     ((a.length() == b.length())) and ((0 <= idx)) and ((idx <= a.length()))
 
   pure def findQuorumOverlapFrom_ensures(a: List[bool], b: List[bool], idx: int, res: int): bool =
     (((res == (-1)) or ((idx <= res) and (res < a.length())))) and
-    (((res >= 0) implies (a[res] and b[res]))) and
-    (((res >= 0) implies idx.to((res - 1)).forall(i => not((a[i] and b[i]))))) and
-    (((res == (-1)) implies idx.to((a.length() - 1)).forall(i => not((a[i] and b[i])))))
+    (((res >= 0) implies (((0 <= res) and (res < a.length())) and (a[res] implies ((0 <= res) and (res < b.length()))))) and (((res >= 0) implies (a[res] and b[res])))) and
+    (((res >= 0) implies idx.to((res - 1)).forall(i => (((0 <= i) and (i < a.length())) and (a[i] implies ((0 <= i) and (i < b.length())))))) and (((res >= 0) implies idx.to((res - 1)).forall(i => not((a[i] and b[i])))))) and
+    (((res == (-1)) implies idx.to((a.length() - 1)).forall(i => (((0 <= i) and (i < a.length())) and (a[i] implies ((0 <= i) and (i < b.length())))))) and (((res == (-1)) implies idx.to((a.length() - 1)).forall(i => not((a[i] and b[i]))))))
 
   // Nondeterministic oracle: ALL return values permitted by findQuorumOverlapFrom's LemmaScript contract
   pure def findQuorumOverlapFrom_valid(a: List[bool], b: List[bool], idx: int): Set[int] =
     Set((-1)).union(idx.to((a.length() - 1))).filter(_r => findQuorumOverlapFrom_ensures(a, b, idx, _r))
-
-  // Contract-backed selector (unique when findQuorumOverlapFrom's contract is uniquely determining)
-  pure def findQuorumOverlapFrom(a: List[bool], b: List[bool], idx: int): int =
-    findQuorumOverlapFrom_valid(a, b, idx).fold(-1, (_acc, _r) => _r)
 
   pure def findQuorumOverlap_requires(a: List[bool], b: List[bool]): bool =
     ((a.length() >= 1)) and ((a.length() == b.length())) and (isQuorum(countVotes(a), a.length())) and (isQuorum(countVotes(b), b.length()))
@@ -345,17 +329,13 @@ module raft_contracts {
   pure def findQuorumOverlap_ensures(a: List[bool], b: List[bool], res: int): bool =
     ((0 <= res)) and
     ((res < a.length())) and
-    (a[res]) and
-    (b[res]) and
-    (0.to((res - 1)).forall(i => not((a[i] and b[i]))))
+    (((0 <= res) and (res < a.length())) and (a[res])) and
+    (((0 <= res) and (res < b.length())) and (b[res])) and
+    (0.to((res - 1)).forall(i => (((0 <= i) and (i < a.length())) and (a[i] implies ((0 <= i) and (i < b.length()))))) and (0.to((res - 1)).forall(i => not((a[i] and b[i])))))
 
   // Nondeterministic oracle: ALL return values permitted by findQuorumOverlap's LemmaScript contract
   pure def findQuorumOverlap_valid(a: List[bool], b: List[bool]): Set[int] =
     a.indices().filter(_r => findQuorumOverlap_ensures(a, b, _r))
-
-  // Contract-backed selector (unique when findQuorumOverlap's contract is uniquely determining)
-  pure def findQuorumOverlap(a: List[bool], b: List[bool]): int =
-    findQuorumOverlap_valid(a, b).fold(-1, (_acc, _r) => _r)
 
   pure def countReplicatedAt(matchIndices: List[int], targetIndex: int): int =
     matchIndices.foldl(0, (_acc, _el) => _acc + ((if ((_el >= targetIndex)) 1 else 0)))
@@ -423,16 +403,12 @@ module raft_contracts {
   pure def findFirstConflictInRange_ensures(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], lo: int, hi: int, res: int): bool =
     ((lo <= res)) and
     ((res <= hi)) and
-    (lo.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) and (log[(prevLogIndex + j)].term == entries[j].term)))) and
-    (((res < hi) implies (((prevLogIndex + res) >= log.length()) or (log[(prevLogIndex + res)].term != entries[res].term))))
+    (lo.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) implies (((0 <= (prevLogIndex + j)) and ((prevLogIndex + j) < log.length())) and ((0 <= j) and (j < entries.length()))))) and (lo.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) and (log[(prevLogIndex + j)].term == entries[j].term))))) and
+    (((res < hi) implies (((prevLogIndex + res) >= log.length()) or (((0 <= (prevLogIndex + res)) and ((prevLogIndex + res) < log.length())) and ((0 <= res) and (res < entries.length()))))) and (((res < hi) implies (((prevLogIndex + res) >= log.length()) or (log[(prevLogIndex + res)].term != entries[res].term)))))
 
   // Nondeterministic oracle: ALL return values permitted by findFirstConflictInRange's LemmaScript contract
   pure def findFirstConflictInRange_valid(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], lo: int, hi: int): Set[int] =
     lo.to(hi).filter(_r => findFirstConflictInRange_ensures(log, prevLogIndex, entries, lo, hi, _r))
-
-  // Contract-backed selector (unique when findFirstConflictInRange's contract is uniquely determining)
-  pure def findFirstConflictInRange(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], lo: int, hi: int): int =
-    findFirstConflictInRange_valid(log, prevLogIndex, entries, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def findFirstConflict_requires(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry]): bool =
     ((0 <= prevLogIndex)) and ((prevLogIndex <= log.length()))
@@ -440,16 +416,12 @@ module raft_contracts {
   pure def findFirstConflict_ensures(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], res: int): bool =
     ((0 <= res)) and
     ((res <= entries.length())) and
-    (0.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) and (log[(prevLogIndex + j)].term == entries[j].term)))) and
-    (((res < entries.length()) implies (((prevLogIndex + res) >= log.length()) or (log[(prevLogIndex + res)].term != entries[res].term))))
+    (0.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) implies (((0 <= (prevLogIndex + j)) and ((prevLogIndex + j) < log.length())) and ((0 <= j) and (j < entries.length()))))) and (0.to((res - 1)).forall(j => (((prevLogIndex + j) < log.length()) and (log[(prevLogIndex + j)].term == entries[j].term))))) and
+    (((res < entries.length()) implies (((prevLogIndex + res) >= log.length()) or (((0 <= (prevLogIndex + res)) and ((prevLogIndex + res) < log.length())) and ((0 <= res) and (res < entries.length()))))) and (((res < entries.length()) implies (((prevLogIndex + res) >= log.length()) or (log[(prevLogIndex + res)].term != entries[res].term)))))
 
   // Nondeterministic oracle: ALL return values permitted by findFirstConflict's LemmaScript contract
   pure def findFirstConflict_valid(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry]): Set[int] =
     0.to(entries.length()).filter(_r => findFirstConflict_ensures(log, prevLogIndex, entries, _r))
-
-  // Contract-backed selector (unique when findFirstConflict's contract is uniquely determining)
-  pure def findFirstConflict(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry]): int =
-    findFirstConflict_valid(log, prevLogIndex, entries).fold(-1, (_acc, _r) => _r)
 
   pure def takePrefix_requires(log: List[LogEntry], count: int): bool =
     ((0 <= count)) and ((count <= log.length()))
@@ -473,11 +445,11 @@ module raft_contracts {
   pure def mergeLog_requires(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry]): bool =
     ((0 <= prevLogIndex)) and ((prevLogIndex <= log.length()))
 
-  pure def mergeLog_ensures(log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], res: List[LogEntry]): bool =
-    (((findFirstConflict(log, prevLogIndex, entries) == entries.length()) implies ((res.length() == log.length()) and log.indices().forall(i => (res[i] == log[i]))))) and
-    (((findFirstConflict(log, prevLogIndex, entries) < entries.length()) implies (res.length() == (prevLogIndex + entries.length())))) and
-    (0.to(((prevLogIndex + findFirstConflict(log, prevLogIndex, entries)) - 1)).forall(i => (res[i] == log[i]))) and
-    (((findFirstConflict(log, prevLogIndex, entries) < entries.length()) implies findFirstConflict(log, prevLogIndex, entries).to((entries.length() - 1)).forall(j => (res[(prevLogIndex + j)] == entries[j]))))
+  pure def mergeLog_ensures(model_findFirstConflict: (List[LogEntry], int, List[LogEntry]) => int, log: List[LogEntry], prevLogIndex: int, entries: List[LogEntry], res: List[LogEntry]): bool =
+    (((model_findFirstConflict(log, prevLogIndex, entries) == entries.length()) implies ((res.length() == log.length()) and log.indices().forall(i => (res[i] == log[i]))))) and
+    (((model_findFirstConflict(log, prevLogIndex, entries) < entries.length()) implies (res.length() == (prevLogIndex + entries.length())))) and
+    (0.to(((prevLogIndex + model_findFirstConflict(log, prevLogIndex, entries)) - 1)).forall(i => (res[i] == log[i]))) and
+    (((model_findFirstConflict(log, prevLogIndex, entries) < entries.length()) implies model_findFirstConflict(log, prevLogIndex, entries).to((entries.length() - 1)).forall(j => (res[(prevLogIndex + j)] == entries[j]))))
 
   pure def canCommitIndex_requires(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, idx: int): bool =
     ((clusterSize >= 1)) and ((currentCommit >= 0)) and ((1 <= idx)) and ((idx <= log.length()))
@@ -498,16 +470,12 @@ module raft_contracts {
   pure def computeCommitIndexInRange_ensures(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int, res: int): bool =
     ((lo <= res)) and
     ((res <= hi)) and
-    (((res > lo) implies canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, res))) and
-    ((res + 1).to(hi).forall(k => not(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))))
+    (((res > lo) implies canCommitIndex_requires(log, matchIndices, clusterSize, currentTerm, currentCommit, res)) and (((res > lo) implies canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, res)))) and
+    ((res + 1).to(hi).forall(k => canCommitIndex_requires(log, matchIndices, clusterSize, currentTerm, currentCommit, k)) and ((res + 1).to(hi).forall(k => not(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k)))))
 
   // Nondeterministic oracle: ALL return values permitted by computeCommitIndexInRange's LemmaScript contract
   pure def computeCommitIndexInRange_valid(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int): Set[int] =
     lo.to(hi).filter(_r => computeCommitIndexInRange_ensures(log, matchIndices, clusterSize, currentTerm, currentCommit, lo, hi, _r))
-
-  // Contract-backed selector (unique when computeCommitIndexInRange's contract is uniquely determining)
-  pure def computeCommitIndexInRange(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, lo: int, hi: int): int =
-    computeCommitIndexInRange_valid(log, matchIndices, clusterSize, currentTerm, currentCommit, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def computeCommitIndex_requires(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int): bool =
     ((clusterSize >= 1)) and ((0 <= currentCommit)) and ((currentCommit <= log.length()))
@@ -515,16 +483,12 @@ module raft_contracts {
   pure def computeCommitIndex_ensures(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int, res: int): bool =
     ((currentCommit <= res)) and
     ((res <= log.length())) and
-    (((res > currentCommit) implies canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, res))) and
-    ((res + 1).to(log.length()).forall(k => not(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k))))
+    (((res > currentCommit) implies canCommitIndex_requires(log, matchIndices, clusterSize, currentTerm, currentCommit, res)) and (((res > currentCommit) implies canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, res)))) and
+    ((res + 1).to(log.length()).forall(k => canCommitIndex_requires(log, matchIndices, clusterSize, currentTerm, currentCommit, k)) and ((res + 1).to(log.length()).forall(k => not(canCommitIndex(log, matchIndices, clusterSize, currentTerm, currentCommit, k)))))
 
   // Nondeterministic oracle: ALL return values permitted by computeCommitIndex's LemmaScript contract
   pure def computeCommitIndex_valid(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int): Set[int] =
     currentCommit.to(log.length()).filter(_r => computeCommitIndex_ensures(log, matchIndices, clusterSize, currentTerm, currentCommit, _r))
-
-  // Contract-backed selector (unique when computeCommitIndex's contract is uniquely determining)
-  pure def computeCommitIndex(log: List[LogEntry], matchIndices: List[int], clusterSize: int, currentTerm: int, currentCommit: int): int =
-    computeCommitIndex_valid(log, matchIndices, clusterSize, currentTerm, currentCommit).fold(-1, (_acc, _r) => _r)
 
   pure def advanceFollowerCommit_requires(currentCommit: int, leaderCommit: int, logLen: int): bool =
     ((0 <= currentCommit)) and ((currentCommit <= logLen)) and ((leaderCommit >= 0))
@@ -594,15 +558,15 @@ module raft_contracts {
   pure def canCompactLog_requires(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): bool =
     ((snapshotIndex >= 0)) and ((commitIndex >= snapshotIndex)) and ((commitIndex <= (snapshotIndex + log.length()))) and ((0 <= lastApplied)) and ((lastApplied <= commitIndex)) and ((snapshotAppliedIndex >= 0))
 
-  pure def canCompactLog(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): bool =
-    (((((compactTo > snapshotIndex) and (compactTo <= commitIndex)) and (compactTo <= lastApplied)) and (compactTo == snapshotAppliedIndex)) and hasValidConfigAfterPrefix(snapshotConfig, log, (compactTo - snapshotIndex)))
+  pure def canCompactLog(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): bool =
+    (((((compactTo > snapshotIndex) and (compactTo <= commitIndex)) and (compactTo <= lastApplied)) and (compactTo == snapshotAppliedIndex)) and hasValidConfigAfterPrefix(model_lastConfigOffsetInPrefix, snapshotConfig, log, (compactTo - snapshotIndex)))
 
-  pure def canCompactLog_ensures(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int, res: bool): bool =
-    ((res == (((((compactTo > snapshotIndex) and (compactTo <= commitIndex)) and (compactTo <= lastApplied)) and (compactTo == snapshotAppliedIndex)) and hasValidConfigAfterPrefix(snapshotConfig, log, (compactTo - snapshotIndex)))))
+  pure def canCompactLog_ensures(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int, res: bool): bool =
+    ((res == (((((compactTo > snapshotIndex) and (compactTo <= commitIndex)) and (compactTo <= lastApplied)) and (compactTo == snapshotAppliedIndex)) and hasValidConfigAfterPrefix(model_lastConfigOffsetInPrefix, snapshotConfig, log, (compactTo - snapshotIndex)))))
 
   // Nondeterministic oracle: ALL return values permitted by canCompactLog's LemmaScript contract
-  pure def canCompactLog_valid(snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): Set[bool] =
-    Set(true, false).filter(_r => canCompactLog_ensures(snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, snapshotConfig, log, compactTo, _r))
+  pure def canCompactLog_valid(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, snapshotIndex: int, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, snapshotConfig: ClusterConfig, log: List[LogEntry], compactTo: int): Set[bool] =
+    Set(true, false).filter(_r => canCompactLog_ensures(model_lastConfigOffsetInPrefix, snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, snapshotConfig, log, compactTo, _r))
 
   pure def compactLogSuffix_requires(snapshotIndex: int, log: List[LogEntry], compactTo: int): bool =
     ((snapshotIndex >= 0)) and ((snapshotIndex <= compactTo)) and ((compactTo <= (snapshotIndex + log.length())))
@@ -689,16 +653,12 @@ module raft_contracts {
   pure def computeJointCommitIndexInRange_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int, res: int): bool =
     ((lo <= res)) and
     ((res <= hi)) and
-    (((res > lo) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res))) and
-    ((res + 1).to(hi).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))))
+    (((res > lo) implies canCommitJointIndex_requires(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res)) and (((res > lo) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res)))) and
+    ((res + 1).to(hi).forall(k => canCommitJointIndex_requires(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)) and ((res + 1).to(hi).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))))
 
   // Nondeterministic oracle: ALL return values permitted by computeJointCommitIndexInRange's LemmaScript contract
   pure def computeJointCommitIndexInRange_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int): Set[int] =
     lo.to(hi).filter(_r => computeJointCommitIndexInRange_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, lo, hi, _r))
-
-  // Contract-backed selector (unique when computeJointCommitIndexInRange's contract is uniquely determining)
-  pure def computeJointCommitIndexInRange(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, lo: int, hi: int): int =
-    computeJointCommitIndexInRange_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, lo, hi).fold(-1, (_acc, _r) => _r)
 
   pure def computeJointCommitIndex_requires(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): bool =
     ((oldSize >= 1)) and ((not(inJoint) or (newSize >= 1))) and ((0 <= currentCommit)) and ((currentCommit <= log.length()))
@@ -706,16 +666,12 @@ module raft_contracts {
   pure def computeJointCommitIndex_ensures(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int, res: int): bool =
     ((currentCommit <= res)) and
     ((res <= log.length())) and
-    (((res > currentCommit) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res))) and
-    ((res + 1).to(log.length()).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k))))
+    (((res > currentCommit) implies canCommitJointIndex_requires(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res)) and (((res > currentCommit) implies canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, res)))) and
+    ((res + 1).to(log.length()).forall(k => canCommitJointIndex_requires(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)) and ((res + 1).to(log.length()).forall(k => not(canCommitJointIndex(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, k)))))
 
   // Nondeterministic oracle: ALL return values permitted by computeJointCommitIndex's LemmaScript contract
   pure def computeJointCommitIndex_valid(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): Set[int] =
     currentCommit.to(log.length()).filter(_r => computeJointCommitIndex_ensures(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit, _r))
-
-  // Contract-backed selector (unique when computeJointCommitIndex's contract is uniquely determining)
-  pure def computeJointCommitIndex(log: List[LogEntry], oldMatchIndices: List[int], oldSize: int, newMatchIndices: List[int], newSize: int, inJoint: bool, currentTerm: int, currentCommit: int): int =
-    computeJointCommitIndex_valid(log, oldMatchIndices, oldSize, newMatchIndices, newSize, inJoint, currentTerm, currentCommit).fold(-1, (_acc, _r) => _r)
 
   pure def canStartTransition(phase: GatePhase): bool =
     (phase == "ready")
@@ -879,14 +835,14 @@ module raft_contracts {
   pure def canCompactUnderGate_requires(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): bool =
     ((durable.snapshotIndex >= 0)) and ((commitIndex >= durable.snapshotIndex)) and ((commitIndex <= (durable.snapshotIndex + durable.log.length()))) and ((0 <= lastApplied)) and ((lastApplied <= commitIndex)) and ((snapshotAppliedIndex >= 0))
 
-  pure def canCompactUnderGate(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): bool =
-    (((phase == "ready") and (applyStatus == "synced")) and canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))
+  pure def canCompactUnderGate(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): bool =
+    (((phase == "ready") and (applyStatus == "synced")) and canCompactLog(model_lastConfigOffsetInPrefix, durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))
 
-  pure def canCompactUnderGate_ensures(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int, res: bool): bool =
-    ((res == (((phase == "ready") and (applyStatus == "synced")) and canCompactLog(durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))))
+  pure def canCompactUnderGate_ensures(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int, res: bool): bool =
+    ((res == (((phase == "ready") and (applyStatus == "synced")) and canCompactLog(model_lastConfigOffsetInPrefix, durable.snapshotIndex, commitIndex, lastApplied, snapshotAppliedIndex, durable.snapshotConfig, durable.log, compactTo))))
 
   // Nondeterministic oracle: ALL return values permitted by canCompactUnderGate's LemmaScript contract
-  pure def canCompactUnderGate_valid(phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): Set[bool] =
-    Set(true, false).filter(_r => canCompactUnderGate_ensures(phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo, _r))
+  pure def canCompactUnderGate_valid(model_lastConfigOffsetInPrefix: (List[LogEntry], int) => int, phase: GatePhase, applyStatus: ApplyStatus, durable: DurableState, commitIndex: int, lastApplied: int, snapshotAppliedIndex: int, compactTo: int): Set[bool] =
+    Set(true, false).filter(_r => canCompactUnderGate_ensures(model_lastConfigOffsetInPrefix, phase, applyStatus, durable, commitIndex, lastApplied, snapshotAppliedIndex, compactTo, _r))
 
 }
